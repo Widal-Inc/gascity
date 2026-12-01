@@ -97,7 +97,11 @@ var (
 //     claim the seat's work_started cell or execution_claim_started stamp
 //     names is kept (PHASE1-2 §6.5), unless it is on a dispatch hold: the ack
 //     is no proof it never ran, and giving it back lost started work
-//     (mc-ilr3b);
+//     (mc-ilr3b). Under the legacy reconciler the ack does not give the
+//     claims back itself: the seat still runs, so it marks them
+//     (ReleaseOpts.HoldFor, gc.release_on_stop) and this same policy releases
+//     them once the seat's runtime is confirmed stopped (releaseHeldForStop),
+//     recording the move on each bead;
 //   - the cascade, the stranded repair, both orphan releases and the
 //     retired-session sweep (`gc session close`, a removed named session)
 //     give back started work too: the seat is gone;
@@ -243,6 +247,18 @@ type ReleaseOpts struct {
 	// released, and the outcome is Refused with those claims Kept. A seat's
 	// own drain-ack uses it: it must finish such work before it acks.
 	RefuseStarted bool
+	// HoldFor, a session's bead ID, holds the release for that session's
+	// stop: each claim the policy would give back keeps its status and
+	// assignee, is marked gc.release_on_stop with the ID, and is listed in
+	// the outcome's Held. The legacy reconciler's drain-ack uses it: the
+	// seat's runtime still runs, so the claim moves only once that runtime is
+	// confirmed stopped (releaseHeldForStop).
+	HoldFor string
+	// Record is metadata a release writes on each claim it gives back, in the
+	// release's own write: the move record of a release that waited for a
+	// stop (gc.released_from, gc.released_at). The orphan (pool) write, which
+	// no such release uses, does not carry it.
+	Record map[string]string
 }
 
 // ReleaseOutcome is what a release did with each claim.
@@ -251,6 +267,9 @@ type ReleaseOutcome struct {
 	Why                    map[string]string // by bead ID, for Kept and Failed
 	Route                  map[string]string // by bead ID, for a claim kept unserved: the route it would take
 	Refused                bool              // RefuseStarted refused the release: Kept are the started claims
+	// Held are the claims ReleaseOpts.HoldFor marked for release at the seat's
+	// stop: still assigned, as they were read.
+	Held []seatWorkHit
 }
 
 // strandedClaim is one claim kept because no lane serves it.
@@ -350,7 +369,16 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 			out.Why[c.bead.ID] = failedBudget
 			continue
 		}
-		switch kept, err := releaseServed(c, workAssignmentForStore(beads.WorkStore{Store: c.store}), p, fallback); {
+		if holder := strings.TrimSpace(opts.HoldFor); holder != "" {
+			if err := holdForStop(c, holder); err != nil {
+				out.Failed = append(out.Failed, c)
+				out.Why[c.bead.ID] = err.Error()
+				continue
+			}
+			out.Held = append(out.Held, c)
+			continue
+		}
+		switch kept, err := releaseServed(c, workAssignmentForStore(beads.WorkStore{Store: c.store}).withRecord(opts.Record), p, fallback); {
 		case kept != "":
 			keep(c, kept)
 		case err != nil:
@@ -371,7 +399,8 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 // its probe attests the runtime dead. Every release clears the claim's
 // gc.detached in its one write: a probe left on the reopened bead would ride
 // into the claim's next assignment, where once its socket is gone it holds
-// the work for good.
+// the work for good. A wa that carries a record (workAssignment.withRecord)
+// writes it with a release outside the pool.
 func releaseServed(c seatWorkHit, wa workAssignment, p releasePolicy, fallback string) (string, error) {
 	if p.pool && !liveWorkAssignmentStillReleasable(c.store, c.bead.ID, c.bead.Status, strings.TrimSpace(c.bead.Assignee)) {
 		return keptMoved, nil
@@ -392,6 +421,78 @@ func releaseServed(c seatWorkHit, wa workAssignment, p releasePolicy, fallback s
 		return "", wa.ReleaseDetachedWorkBead(c.bead, fallback)
 	}
 	return "", wa.ReleaseWorkBead(c.bead, fallback)
+}
+
+// holdForStop marks claim c for release once session holder's runtime is
+// confirmed stopped (ReleaseOpts.HoldFor): gc.release_on_stop, and nothing
+// else. The claim keeps its status and assignee, so no other session can take
+// it while the seat's runtime still runs. A claim already marked for holder
+// is left as it is, so a drain-ack run again writes nothing.
+func holdForStop(c seatWorkHit, holder string) error {
+	if strings.TrimSpace(c.bead.Metadata[beadmeta.ReleaseOnStopMetadataKey]) == holder {
+		return nil
+	}
+	if c.store == nil {
+		return errors.New("no store to mark the claim in")
+	}
+	if err := c.store.SetMetadata(c.bead.ID, beadmeta.ReleaseOnStopMetadataKey, holder); err != nil {
+		return fmt.Errorf("marking it for release at the session's stop: %w", err)
+	}
+	return nil
+}
+
+// heldForStopBy accepts the claims marked for release at sessionID's stop
+// (gc.release_on_stop names it): a seatWorkQuery's only.
+func heldForStopBy(sessionID string) func(beads.Bead) bool {
+	sessionID = strings.TrimSpace(sessionID)
+	return func(b beads.Bead) bool {
+		return sessionID != "" && strings.TrimSpace(b.Metadata[beadmeta.ReleaseOnStopMetadataKey]) == sessionID
+	}
+}
+
+// releaseHeldForStop gives back the claims info's seat holds for its stop:
+// the in_progress claims its own drain-ack gave up while its runtime still
+// ran (holdDrainAckClaimsForStop), which gc.release_on_stop names it on. The
+// caller has confirmed that runtime stopped (the legacy drain-ack finalize),
+// which is what the claims waited for: until then they stayed assigned, so no
+// other session could take them.
+//
+// The release is the drain-ack's (releaseDrainAck), decided again on the seat
+// as it is now: a claim its started records name since the ack stays its
+// work. Each claim given back carries the move in the release's own write:
+// gc.released_from (the seat) and gc.released_at (now). Each claim is read
+// live before it is judged (SeatWork.match), and each release is fenced on
+// its row's status and assignee, so a claim that moved since is left alone.
+// Best effort, as the ack's release was: a claim it cannot release stays
+// assigned, and the close gate that follows reads it as the seat's work.
+func releaseHeldForStop(sw *SeatWork, info sessionpkg.Info, now time.Time, stderr io.Writer) {
+	if stderr == nil {
+		stderr = io.Discard
+	}
+	cfg := sw.Legs().cfg
+	if cfg == nil || strings.TrimSpace(info.ID) == "" {
+		return
+	}
+	scope := releaseScope(info, cfg)
+	held, err := sw.match(seatWorkQuery{scope: scope, statuses: startedOnly, only: heldForStopBy(info.ID)}, false)
+	if len(held) == 0 {
+		// Nothing read as held. An unreadable leg is the close gate's to
+		// report: it reads the same legs next and fails closed on them.
+		return
+	}
+	out := releaseListed(held, releaseDrainAck, releaseSeatOfInfo(info), cfg, ReleaseOpts{Record: map[string]string{
+		beadmeta.ReleasedFromMetadataKey: info.ID,
+		beadmeta.ReleasedAtMetadataKey:   now.UTC().Format(time.RFC3339),
+	}})
+	logRelease(stderr, "stopped", info.ID, out, err)
+	for _, c := range out.Released {
+		fmt.Fprintf(stderr, "session beads: released claim %s from session %s: its drain-ack gave the claim up, and its runtime is now confirmed stopped\n", c.bead.ID, info.ID) //nolint:errcheck
+	}
+	for _, c := range out.Kept {
+		if out.Why[c.bead.ID] == keptStarted {
+			fmt.Fprintf(stderr, "session beads: stopped session %s keeps claim %s: it started the claim after its drain-ack gave it up\n", info.ID, c.bead.ID) //nolint:errcheck
+		}
+	}
 }
 
 // releaseRoute is the lane a released claim is demanded and claimed through,
