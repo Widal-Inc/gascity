@@ -227,6 +227,79 @@ exit 0
 	}
 }
 
+// TestCrossRigDepsLookbackOfOnlyOrderRecordsCostsTheQueryAlone is the closed
+// set made only of order records, at the size one small deployment measured:
+// about 150 tracking beads closed inside the lookback. The records have the
+// shape `bd query --json` prints for them on bd 1.3.4 (taken from a
+// single-store city): a no-history task labeled order-run:<order> and
+// order-tracking, plus exec-failed when the run failed. Before the filter such
+// a lookback cost a rig listing and one dependency read per record, 151 gc
+// calls on top of the query, each of which starts a bd. It must cost the
+// query alone.
+func TestCrossRigDepsLookbackOfOnlyOrderRecordsCostsTheQueryAlone(t *testing.T) {
+	const records = 150
+	type orderRecord struct {
+		ID          string   `json:"id"`
+		Title       string   `json:"title"`
+		Status      string   `json:"status"`
+		IssueType   string   `json:"issue_type"`
+		CreatedBy   string   `json:"created_by"`
+		ClosedAt    string   `json:"closed_at"`
+		CloseReason string   `json:"close_reason"`
+		Labels      []string `json:"labels"`
+		NoHistory   bool     `json:"no_history"`
+	}
+	orders := []string{"gate-sweep", "beads-health", "order-tracking-sweep", "cross-rig-deps"}
+	closed := make([]orderRecord, 0, records)
+	for i := 0; i < records; i++ {
+		order := orders[i%len(orders)]
+		labels := []string{"order-run:" + order, "order-tracking"}
+		if i%10 == 0 {
+			labels = append([]string{"exec-failed"}, labels...)
+		}
+		closed = append(closed, orderRecord{
+			ID:          fmt.Sprintf("ga-wisp-%03d", i),
+			Title:       "order:" + order,
+			Status:      "closed",
+			IssueType:   "task",
+			CreatedBy:   "controller",
+			ClosedAt:    "2026-01-02T03:04:05Z",
+			CloseReason: "order dispatch completed: tracking bead lifecycle finished",
+			Labels:      labels,
+			NoHistory:   true,
+		})
+	}
+	closedJSON, err := json.Marshal(closed)
+	if err != nil {
+		t.Fatalf("marshal closed set: %v", err)
+	}
+	closedFile := filepath.Join(t.TempDir(), "closed.json")
+	if err := os.WriteFile(closedFile, closedJSON, 0o644); err != nil {
+		t.Fatalf("write closed set: %v", err)
+	}
+
+	binDir, logPath := fakeGCBin(t, `case "$*" in
+bd\ query\ status=closed*) cat '`+closedFile+`' ;;
+esac
+exit 0
+`)
+	out, err := runCrossRigDeps(t, binDir)
+	if err != nil {
+		t.Fatalf("cross-rig-deps.sh failed: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "resolved") {
+		t.Fatalf("order records block nothing, so nothing is resolved, got:\n%s", out)
+	}
+	logged, readErr := os.ReadFile(logPath)
+	if readErr != nil {
+		t.Fatalf("read gc log: %v", readErr)
+	}
+	calls := strings.Split(strings.TrimSpace(string(logged)), "\n")
+	if len(calls) != 1 || !strings.HasPrefix(calls[0], "gc bd query status=closed AND closed>") {
+		t.Fatalf("a lookback of %d order records must cost the query alone, got %d gc calls:\n%s", records, len(calls), logged)
+	}
+}
+
 // TestCrossRigDepsBatchesTheDependentsRead pins the batched read: when no
 // closed bead has an external dependent, one dep list over every closed bead
 // answers the run, and tracking beads are not in it.
