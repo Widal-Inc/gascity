@@ -466,7 +466,7 @@ func holdForStop(c seatWorkHit, holder string) error {
 		return errors.New("no store to mark the claim in")
 	}
 	if err := c.store.SetMetadata(c.bead.ID, beadmeta.ReleaseOnStopMetadataKey, holder); err != nil {
-		return fmt.Errorf("marking it for release at the session's stop: %w", err)
+		return fmt.Errorf("writing %s: %w", beadmeta.ReleaseOnStopMetadataKey, err)
 	}
 	return nil
 }
@@ -478,6 +478,19 @@ func heldForStopBy(sessionID string) func(beads.Bead) bool {
 	return func(b beads.Bead) bool {
 		return sessionID != "" && strings.TrimSpace(b.Metadata[beadmeta.ReleaseOnStopMetadataKey]) == sessionID
 	}
+}
+
+// gaveUp reports whether b is a claim the seat's drain-ack gave up and the
+// seat has not started since: in progress, marked for release at the seat's
+// stop (holdForStop), and named by none of its started records
+// (keepsStarted). It is the claim releaseHeldForStop gives back once the
+// seat's runtime is confirmed stopped. While that stop is pending the claim
+// stays assigned, so no other session takes it, yet it is not work the seat
+// holds: it does not stand in the way of ending the seat (the stop's
+// escalation), and nothing holds the seat to executing it (the execution
+// backstop).
+func (s releaseSeat) gaveUp(b beads.Bead) bool {
+	return b.Status == "in_progress" && heldForStopBy(s.id)(b) && !s.keepsStarted(b)
 }
 
 // releaseHeldForStop gives back the claims info's seat holds for its stop:

@@ -1390,11 +1390,15 @@ func drainAckClaims(legs WorkLegs, sessionBead beads.Bead, refuseStarted, hold b
 	if hold {
 		opts.HoldFor = sessionBead.ID
 	}
+	report := logRelease
+	if hold {
+		report = logHeldForStop
+	}
 	out, err := ReleaseClaims(sw, scope, releaseSeatOfBead(sessionBead), releaseDrainAck, opts)
 	if out.Refused {
 		// The refusal releases nothing, but a leg read that failed alongside
 		// it is still a fault worth naming.
-		logRelease(stderr, "draining", sessionBead.ID, out, err)
+		report(stderr, "draining", sessionBead.ID, out, err)
 		held := make([]string, 0, len(out.Kept))
 		for _, c := range out.Kept {
 			held = append(held, c.bead.ID)
@@ -1404,7 +1408,7 @@ func drainAckClaims(legs WorkLegs, sessionBead beads.Bead, refuseStarted, hold b
 	if slices.ContainsFunc(out.Failed, func(c seatWorkHit) bool { return out.Why[c.bead.ID] == failedBudget }) {
 		spent()
 	}
-	logRelease(stderr, "draining", sessionBead.ID, out, err)
+	report(stderr, "draining", sessionBead.ID, out, err)
 	if len(out.Held) > 0 {
 		ids := make([]string, 0, len(out.Held))
 		for _, c := range out.Held {
@@ -1424,6 +1428,26 @@ func logRelease(stderr io.Writer, kind, sessionID string, out ReleaseOutcome, er
 	for _, c := range out.Failed {
 		fmt.Fprintf(stderr, "session beads: releasing claim %s held by %s session %s: %s\n", c.bead.ID, kind, sessionID, out.Why[c.bead.ID]) //nolint:errcheck
 	}
+	logUnserved(stderr, kind, sessionID, out)
+}
+
+// logHeldForStop is logRelease for the pass that holds a seat's claims for
+// its stop (ReleaseOpts.HoldFor). That pass releases nothing, so what it
+// could not do is not a release that failed: a claim it could not mark stays
+// on the seat as it was claimed, through the stop and after it, like any work
+// an ack did not give up.
+func logHeldForStop(stderr io.Writer, kind, sessionID string, out ReleaseOutcome, err error) {
+	if err != nil {
+		fmt.Fprintf(stderr, "session beads: reading the claims %s session %s gives up at its stop: %v\n", kind, sessionID, err) //nolint:errcheck
+	}
+	for _, c := range out.Failed {
+		fmt.Fprintf(stderr, "session beads: claim %s is not marked for release at the stop of %s session %s and stays on the seat: %s\n", c.bead.ID, kind, sessionID, out.Why[c.bead.ID]) //nolint:errcheck
+	}
+	logUnserved(stderr, kind, sessionID, out)
+}
+
+// logUnserved reports the claims a pass kept because no lane serves them.
+func logUnserved(stderr io.Writer, kind, sessionID string, out ReleaseOutcome) {
 	for _, c := range out.Unserved() {
 		fmt.Fprintf(stderr, "session beads: %s session %s keeps claim %s: no lane serves route %q\n", kind, sessionID, c.id, c.route) //nolint:errcheck
 	}

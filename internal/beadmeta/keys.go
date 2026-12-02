@@ -284,18 +284,6 @@ const (
 	PerDispatchModelMetadataKey         = "gc.per_dispatch_model"
 	RalphStepIDMetadataKey              = "gc.ralph_step_id"
 	ReasoningMetadataKey                = "gc.reasoning"
-	RequiredArtifactMetadataKey         = "gc.required_artifact"
-	RequiredArtifactsMetadataKey        = "gc.required_artifacts"
-	ReviewGateMetadataKey               = "gc.review_gate"
-	RetryAttemptMetadataKey             = "gc.retry_attempt" // see attempt.go
-	RetryCountMetadataKey               = "gc.retry_count"
-	RetryFromMetadataKey                = "gc.retry_from"
-	RetrySessionRecycledMetadataKey     = "gc.retry_session_recycled"
-	RetryStateMetadataKey               = "gc.retry_state"
-	RigRootMetadataKey                  = "gc.rig_root"
-	RootBeadIDMetadataKey               = "gc.root_bead_id"
-	RootSettleFailedAtMetadataKey       = "gc.root_settle_failed_at"
-	RootSettleFailedMetadataKey         = "gc.root_settle_failed"
 	// ReleaseOnStopMetadataKey, on a claimed work bead, names the session
 	// (its bead ID) whose drain-ack gave the claim up while its runtime
 	// still ran. The claim stays in_progress and assigned to that session,
@@ -308,9 +296,21 @@ const (
 	// every release clears it (SessionAffinityMetadataKeys). The two record
 	// keys are for people and tools: no dispatch path reads them, and they
 	// stay on the bead until the next such release overwrites them.
-	ReleaseOnStopMetadataKey = "gc.release_on_stop"
-	ReleasedAtMetadataKey    = "gc.released_at"
-	ReleasedFromMetadataKey  = "gc.released_from"
+	ReleaseOnStopMetadataKey        = "gc.release_on_stop"
+	ReleasedAtMetadataKey           = "gc.released_at"
+	ReleasedFromMetadataKey         = "gc.released_from"
+	RequiredArtifactMetadataKey     = "gc.required_artifact"
+	RequiredArtifactsMetadataKey    = "gc.required_artifacts"
+	ReviewGateMetadataKey           = "gc.review_gate"
+	RetryAttemptMetadataKey         = "gc.retry_attempt" // see attempt.go
+	RetryCountMetadataKey           = "gc.retry_count"
+	RetryFromMetadataKey            = "gc.retry_from"
+	RetrySessionRecycledMetadataKey = "gc.retry_session_recycled"
+	RetryStateMetadataKey           = "gc.retry_state"
+	RigRootMetadataKey              = "gc.rig_root"
+	RootBeadIDMetadataKey           = "gc.root_bead_id"
+	RootSettleFailedAtMetadataKey   = "gc.root_settle_failed_at"
+	RootSettleFailedMetadataKey     = "gc.root_settle_failed"
 	// RootStoreRefMetadataKey records the SCOPE a graph tree runs in:
 	// city:<name> or rig:<name>. It is never a location. On a split city every
 	// graph bead lives in the city binding whatever its scope (the S4
