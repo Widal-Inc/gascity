@@ -637,7 +637,7 @@ func TestRuntimeDrainAckV2RealReleaseBeforeRowCAS(t *testing.T) {
 // serves stays assigned. A v2 city gives them back at the ack. A legacy city's
 // ack holds them on the seat, marked gc.release_on_stop, while the seat's
 // runtime still runs, and the release its finalize makes at the confirmed stop
-// gives them back the same way (HER-579). Kills: drain-ack without the seat's
+// gives them back the same way. Kills: drain-ack without the seat's
 // route (the routeless claim kept, the seat asleep holding it), a legacy ack
 // that releases under a running seat, and a release at the stop that drops the
 // seat's route.

@@ -156,20 +156,26 @@ func (e *heldClaimEnv) bead(id string) beads.Bead {
 	return got
 }
 
-// stillHeldBySeat fails unless work is exactly as the seat claimed it: no
-// other session can be served it, and the pool counts no demand for it.
+// stillHeldBySeat fails unless work is exactly as the seat claimed it.
 func (e *heldClaimEnv) stillHeldBySeat(work beads.Bead, when string) {
 	e.t.Helper()
-	got := e.bead(work.ID)
-	if got.Status != "in_progress" || got.Assignee != e.name {
-		e.t.Fatalf("%s: claim %s is status=%q assignee=%q, want in_progress and still assigned to %s: it moved while the seat's runtime lives; journal:\n%s",
-			when, work.ID, got.Status, got.Assignee, e.name, e.out.String())
+	mustStillBeHeldBy(e.t, e.cfg, e.bead(work.ID), e.name, when, e.out.String())
+}
+
+// mustStillBeHeldBy fails unless claim got is exactly as seat claimed it: no
+// other session can be served it, the pool counts no demand for it, and it
+// records no move. journal is the controller's output so far.
+func mustStillBeHeldBy(t *testing.T, cfg *config.City, got beads.Bead, seat, when, journal string) {
+	t.Helper()
+	if got.Status != "in_progress" || got.Assignee != seat {
+		t.Fatalf("%s: claim %s is status=%q assignee=%q, want in_progress and still assigned to %s: it moved while the seat's runtime lives; journal:\n%s",
+			when, got.ID, got.Status, got.Assignee, seat, journal)
 	}
-	if template, servable := demandServableForTemplates(e.cfg, got, map[string]struct{}{heldClaimTemplate: {}}); servable {
-		e.t.Fatalf("%s: claim %s is demand for %q while its seat still runs: the pool would mint a second session for it", when, work.ID, template)
+	if template, servable := demandServableForTemplates(cfg, got, map[string]struct{}{heldClaimTemplate: {}}); servable {
+		t.Fatalf("%s: claim %s is demand for %q while its seat still runs: the pool would mint a second session for it", when, got.ID, template)
 	}
 	if got.Metadata[beadmeta.ReleasedFromMetadataKey] != "" || got.Metadata[beadmeta.ReleasedAtMetadataKey] != "" {
-		e.t.Fatalf("%s: claim %s records a move (%q at %q) that has not happened", when, work.ID,
+		t.Fatalf("%s: claim %s records a move (%q at %q) that has not happened", when, got.ID,
 			got.Metadata[beadmeta.ReleasedFromMetadataKey], got.Metadata[beadmeta.ReleasedAtMetadataKey])
 	}
 }
@@ -203,6 +209,36 @@ func TestLegacyDrainAckHoldsItsClaimForTheSeatsStop(t *testing.T) {
 		t.Fatalf("the repeated ack was refused: %s", refusal)
 	}
 	e.stillHeldBySeat(work, "after a repeated ack")
+}
+
+// A mark the store refuses. The pass has released nothing, so its report must
+// not read as a release that failed: the claim is as the seat claimed it,
+// unmarked, and stays on the seat through its stop and after it. Kills the
+// release's own wording on the pass that holds.
+func TestLegacyDrainAckSaysWhichClaimItCouldNotMark(t *testing.T) {
+	e := newHeldClaimEnv(t, runtime.ProfileTmux)
+	work := e.claim("claimed and never started")
+
+	refusal := releaseUnexecutedClaimsForSessionStore(e.cityPath, e.cfg, readOnlyMetadataStore{e.store}, nil, e.name, drainAckCaller{holdForStop: true}, e.out)
+	if refusal != "" {
+		t.Fatalf("the ack was refused: %s", refusal)
+	}
+
+	e.stillHeldBySeat(work, "after the mark failed")
+	if mark := e.bead(work.ID).Metadata[beadmeta.ReleaseOnStopMetadataKey]; mark != "" {
+		t.Fatalf("%s = %q on a store that refused the write: the fixture's store did not stand in the pass's way", beadmeta.ReleaseOnStopMetadataKey, mark)
+	}
+	journal := e.out.String()
+	want := "claim " + work.ID + " is not marked for release at the stop of draining session " + e.seat.ID + " and stays on the seat: "
+	if !strings.Contains(journal, want) || !strings.Contains(journal, "attempt to write a readonly database") {
+		t.Errorf("the pass does not say which claim it could not mark, and why; stderr:\n%s", journal)
+	}
+	if strings.Contains(journal, "releasing") {
+		t.Errorf("the pass that holds a claim reports a release; stderr:\n%s", journal)
+	}
+	if strings.Contains(journal, "until its runtime has stopped") {
+		t.Errorf("the pass says it kept for the stop a claim it could not mark; stderr:\n%s", journal)
+	}
 }
 
 // Control: the v2 path's pass still releases at the ack, as its own finalize
@@ -485,4 +521,309 @@ func TestEscalationGateCountsAHeldClaimOnlyOnceItIsStarted(t *testing.T) {
 	if !has {
 		t.Error("a held claim the seat started since does not refuse the kill: the escalation would end a turn in flight")
 	}
+}
+
+// From the agent's own ack to its stop.
+//
+// Every test above starts from a seat already parked stop-pending. The tests
+// below start a tick earlier, from an active pool seat holding a claim it
+// never started, and run what production runs, in its order: the command
+// (doRuntimeDrainAck: the claim pass, then the flag), then the controller's
+// ticks. A tick here is the session reconcile, whose drain-ack arm parks the
+// seat (markDrainAckStopPending) and queues its stop, and whose later passes
+// re-queue the stop or, once the runtime is gone, finalize; then the
+// execution backstop, over the rows as the reconcile left them and the work
+// as the tick first read it.
+
+// ackToStopClaimNudge is the claim nudge the pool's agent configures: what
+// the execution backstop re-delivers to a seat it holds to its claim.
+const ackToStopClaimNudge = "gc hook --claim --drain-ack --json"
+
+// ackToStopCity is a legacy city's controller over one active pool seat.
+type ackToStopCity struct {
+	t      *testing.T
+	env    *reconcilerTestEnv
+	name   string
+	seat   beads.Bead
+	dops   drainOps
+	out    *synchronizedBuffer
+	rec    *capturingRecorder
+	drains []string // the seats the execution backstop asked to drain
+}
+
+// newAckToStopCity builds the seat, running and quiet for half an hour, in
+// its pool's desired set or (wanted false) out of it.
+func newAckToStopCity(t *testing.T, wanted bool) *ackToStopCity {
+	t.Helper()
+	const name = "worker-1"
+	env := newReconcilerTestEnv(t)
+	env.cfg = servingCity(heldClaimTemplate)
+	env.cfg.Agents[0].Nudge = ackToStopClaimNudge
+	if wanted {
+		env.addDesired(name, heldClaimTemplate, false)
+	}
+	if err := env.sp.Start(context.Background(), name, runtime.Config{Command: "test-cmd"}); err != nil {
+		t.Fatalf("starting the runtime: %v", err)
+	}
+	seat := env.createSessionBead(name, heldClaimTemplate)
+	env.markSessionActive(&seat)
+	env.setSessionMetadata(&seat, map[string]string{"pool_managed": "true"})
+	mustSetMeta(t, env.sp, name, "GC_SESSION_ID", seat.ID)
+	env.sp.SetActivity(name, env.clk.Now().Add(-30*time.Minute))
+
+	// The command reaches the city's stores and its controller through these
+	// seams, and the stop's confirm-dead loop would add seconds per tick at
+	// its production bounds. Tests using this city therefore must not call
+	// t.Parallel.
+	prevRelease, prevPoke, prevStopPoke := drainAckReleaseHeldClaims, drainAckPokeController, drainAckAsyncStopPokeController
+	prevTimeout, prevPoll := drainAckStopConfirmDeadTimeout, drainAckStopConfirmDeadPoll
+	drainAckReleaseHeldClaims = func(cityPath, sn string, caller drainAckCaller, stderr io.Writer) string {
+		return releaseUnexecutedClaimsForSessionStore(cityPath, env.cfg, env.store, nil, sn, caller, stderr)
+	}
+	drainAckPokeController = func(string, reconcilekey.Key) error { return nil }
+	drainAckAsyncStopPokeController = func(string, reconcilekey.Key) error { return nil }
+	drainAckStopConfirmDeadTimeout, drainAckStopConfirmDeadPoll = 20*time.Millisecond, 5*time.Millisecond
+	t.Cleanup(func() {
+		drainAckReleaseHeldClaims, drainAckPokeController, drainAckAsyncStopPokeController = prevRelease, prevPoke, prevStopPoke
+		drainAckStopConfirmDeadTimeout, drainAckStopConfirmDeadPoll = prevTimeout, prevPoll
+	})
+
+	return &ackToStopCity{
+		t: t, env: env, name: name, seat: seat, dops: newDrainOps(env.sp),
+		out: &synchronizedBuffer{}, rec: &capturingRecorder{},
+	}
+}
+
+// claim seeds a work bead the seat holds in_progress, routed to its pool.
+func (c *ackToStopCity) claim(title string) beads.Bead {
+	c.t.Helper()
+	return mustCreateDrainAckBead(c.t, c.env.store, beads.Bead{
+		Title: title, Type: "task", Metadata: map[string]string{beadmeta.RoutedToMetadataKey: heldClaimTemplate},
+	}, "in_progress", c.name)
+}
+
+// ack is the seat's agent running `gc runtime drain-ack`: the legacy command
+// itself, over this city's store and runtime.
+func (c *ackToStopCity) ack() {
+	c.t.Helper()
+	var stdout, stderr strings.Builder
+	if code := doRuntimeDrainAck(c.dops, c.env.city, heldClaimTemplate, c.name, c.seat.ID, drainAckCaller{}, false, &stdout, &stderr); code != 0 {
+		c.t.Fatalf("gc runtime drain-ack = %d, want 0; stderr:\n%s", code, stderr.String())
+	}
+	if !c.acked() {
+		c.t.Fatal("after the command the runtime carries no drain-ack")
+	}
+}
+
+func (c *ackToStopCity) acked() bool {
+	c.t.Helper()
+	acked, err := c.dops.isDrainAcked(c.name)
+	if err != nil {
+		c.t.Fatalf("reading the drain-ack: %v", err)
+	}
+	return acked
+}
+
+func (c *ackToStopCity) bead(id string) beads.Bead {
+	c.t.Helper()
+	got, err := c.env.store.Get(id)
+	if err != nil {
+		c.t.Fatalf("reading %s: %v", id, err)
+	}
+	return got
+}
+
+// parked reports whether the seat's row is parked for its stop.
+func (c *ackToStopCity) parked() bool {
+	c.t.Helper()
+	return isDrainAckStopPendingInfo(c.env.sessionInfo(c.seat.ID))
+}
+
+// tick is one controller tick at the city's clock. It waits for the stop the
+// reconcile queued, so the backstop and the assertions see a settled world.
+func (c *ackToStopCity) tick() {
+	c.t.Helper()
+	e := c.env
+	work, err := e.store.List(beads.ListQuery{Status: "in_progress"})
+	if err != nil {
+		c.t.Fatalf("reading the tick's assigned work: %v", err)
+	}
+	poolDesired := make(map[string]int)
+	for _, tp := range e.desiredState {
+		poolDesired[tp.TemplateName]++
+	}
+	reconcileSessionBeadsAtPath(
+		context.Background(), e.city, []beads.Bead{c.bead(c.seat.ID)}, e.desiredState,
+		configuredSessionNames(e.cfg, "", e.store), e.cfg, e.sp, e.store, c.dops,
+		nil, nil, nil, e.dt, poolDesired, false, nil, "", nil, e.clk, c.rec, 0, 0, c.out, c.out,
+		e.startOptions...,
+	)
+	waitAsyncStopsForTest(c.t, e.stops)
+
+	rows, err := loadSessionBeads(e.store)
+	if err != nil {
+		c.t.Fatalf("reading the session rows: %v", err)
+	}
+	stores, refs := make([]beads.Store, len(work)), make([]string, len(work))
+	for i := range work {
+		stores[i] = e.store
+	}
+	nudgeStalledPoolExecution(e.sp, e.cfg, e.store, rows, work, stores, refs, false, e.clk.Now(), c.rec,
+		func(row beads.Bead) error { c.drains = append(c.drains, row.ID); return nil }, c.out)
+}
+
+func (c *ackToStopCity) stillHeldBySeat(work beads.Bead, when string) {
+	c.t.Helper()
+	mustStillBeHeldBy(c.t, c.env.cfg, c.bead(work.ID), c.name, when, c.out.String())
+}
+
+// claimNudges counts the claim nudges the runtime received.
+func (c *ackToStopCity) claimNudges() int {
+	n := 0
+	for _, call := range c.env.sp.SnapshotCalls() {
+		if call.Method == "Nudge" && strings.Contains(call.Message, "gc hook --claim") {
+			n++
+		}
+	}
+	return n
+}
+
+// backstopSilent fails if the execution backstop has acted on the seat: a
+// claim nudge, a stalled claim reported, or a drain asked for.
+func (c *ackToStopCity) backstopSilent(when string) {
+	c.t.Helper()
+	if n := c.claimNudges(); n != 0 {
+		c.t.Fatalf("%s: the seat was nudged %d time(s) to execute the claim it gave up; journal:\n%s", when, n, c.out.String())
+	}
+	if stalled := c.rec.eventsOfType(events.ExecutionStepStalled); len(stalled) != 0 {
+		c.t.Fatalf("%s: the claim was reported stalled (%d events) on a seat that is being stopped; journal:\n%s", when, len(stalled), c.out.String())
+	}
+	if len(c.drains) != 0 {
+		c.t.Fatalf("%s: a drain was asked for (%v) of a seat whose stop is already pending; journal:\n%s", when, c.drains, c.out.String())
+	}
+}
+
+// THE PATH, END TO END. The agent's ack marks its claim and leaves it
+// assigned; the reconcile parks the seat with the claim still on it; through a
+// stop that does not land the claim does not move and nothing tells the seat
+// to execute it; and the tick that finds the runtime gone gives the claim
+// back, with the move written on the bead. Both of the reconcile's drain-ack
+// arms run it: the seat its pool still wants, and the one it no longer does.
+func TestAgentDrainAckKeepsItsClaimFromTheAckToTheStop(t *testing.T) {
+	for name, wanted := range map[string]bool{
+		"a seat its pool still wants":     true,
+		"a seat its pool no longer wants": false,
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := newAckToStopCity(t, wanted)
+			work := c.claim("claimed and never started")
+
+			c.ack()
+			c.stillHeldBySeat(work, "after the ack")
+			if got := c.bead(work.ID).Metadata[beadmeta.ReleaseOnStopMetadataKey]; got != c.seat.ID {
+				t.Fatalf("%s = %q after the ack, want the seat %q: the command's claim pass did not mark the claim",
+					beadmeta.ReleaseOnStopMetadataKey, got, c.seat.ID)
+			}
+			if c.parked() {
+				t.Fatal("the seat's row is parked before any tick: the fixture did not start from an active seat")
+			}
+
+			// The next tick sees the ack, parks the seat and queues its stop. The
+			// stop does not land, as on the remote runtime of the incident.
+			c.env.sp.StopErrors[c.name] = errors.New("the host service did not release the box: no answer in time")
+			c.tick()
+			if !c.parked() {
+				t.Fatalf("the tick after the ack did not park the seat for its stop; journal:\n%s", c.out.String())
+			}
+			c.stillHeldBySeat(work, "after the tick that parked the seat")
+
+			for tick := 1; tick <= idleClaimNudgeMaxAttempts+3; tick++ {
+				c.env.clk.Time = c.env.clk.Time.Add(idleClaimNudgeGrace + idleClaimNudgeBackoff)
+				c.tick()
+				when := fmt.Sprintf("tick %d of the failing stop", tick)
+				if !c.env.sp.IsRunning(c.name) {
+					t.Fatalf("%s: the fixture's runtime stopped; the stop was meant to fail", when)
+				}
+				if !c.parked() || c.bead(c.seat.ID).Status == "closed" {
+					t.Fatalf("%s: the seat's row left its pending stop over a live runtime; journal:\n%s", when, c.out.String())
+				}
+				c.stillHeldBySeat(work, when)
+				c.backstopSilent(when)
+			}
+
+			// The stop lands. The next tick observes the runtime gone, and only
+			// now does the claim move.
+			delete(c.env.sp.StopErrors, c.name)
+			if err := c.env.sp.Stop(c.name); err != nil {
+				t.Fatalf("stopping the runtime: %v", err)
+			}
+			stoppedAt := c.env.clk.Time.Add(time.Minute)
+			c.env.clk.Time = stoppedAt
+			c.tick()
+
+			got := c.bead(work.ID)
+			if got.Status != "open" || got.Assignee != "" {
+				t.Fatalf("after the confirmed stop the claim is status=%q assignee=%q, want open and unassigned; journal:\n%s", got.Status, got.Assignee, c.out.String())
+			}
+			if from := got.Metadata[beadmeta.ReleasedFromMetadataKey]; from != c.seat.ID {
+				t.Errorf("%s = %q, want the seat %q", beadmeta.ReleasedFromMetadataKey, from, c.seat.ID)
+			}
+			if at := got.Metadata[beadmeta.ReleasedAtMetadataKey]; at != stoppedAt.UTC().Format(time.RFC3339) {
+				t.Errorf("%s = %q, want the tick that confirmed the stop, %s", beadmeta.ReleasedAtMetadataKey, at, stoppedAt.UTC().Format(time.RFC3339))
+			}
+			if mark := got.Metadata[beadmeta.ReleaseOnStopMetadataKey]; mark != "" {
+				t.Errorf("the released claim still carries %s=%q", beadmeta.ReleaseOnStopMetadataKey, mark)
+			}
+			if _, servable := demandServableForTemplates(c.env.cfg, got, map[string]struct{}{heldClaimTemplate: {}}); !servable {
+				t.Error("the released claim is not demand for its pool: no fresh seat would take it")
+			}
+			if status := c.bead(c.seat.ID).Status; status != "closed" {
+				t.Errorf("the seat's row is %q after its stop and the release, want closed; journal:\n%s", status, c.out.String())
+			}
+			c.backstopSilent("after the stop")
+		})
+	}
+}
+
+// An ack the reconciler cancels. The reconcile's assigned-work lens cancels a
+// drain it began itself (a seat it no longer wanted) once the seat holds work,
+// and it reads a claim the seat's ack has just given up as such work: the ack
+// is cleared and the seat lives on. That can only happen to a claim that
+// reached the seat after that drain began, and it must leave two things true.
+// The claim has not moved, since the runtime lives. And the seat is not left
+// holding it unwatched: no stop is pending, so the execution backstop holds
+// the seat to the claim again, and an agent that answers by acknowledging once
+// more is parked, its claim still on it.
+func TestDrainAckCanceledForAssignedWorkLeavesTheSeatToTheBackstop(t *testing.T) {
+	c := newAckToStopCity(t, false)
+	if !beginSessionDrainInfo(c.env.sessionInfo(c.seat.ID), c.env.sp, c.env.dt, "orphaned", c.env.clk, time.Hour) {
+		t.Fatal("the reconciler's own drain of the unwanted seat did not begin")
+	}
+	work := c.claim("assigned to the seat after its drain began")
+	c.ack()
+
+	c.tick()
+	if !strings.Contains(c.out.String(), "Canceled drain-acked session '"+c.name+"' (assigned work)") {
+		t.Fatalf("the reconcile did not cancel the drain for the seat's assigned work; journal:\n%s", c.out.String())
+	}
+	if c.parked() || c.acked() || !c.env.sp.IsRunning(c.name) {
+		t.Fatalf("after the cancel: parked=%v acked=%v running=%v, want a live seat with no ack and no pending stop",
+			c.parked(), c.acked(), c.env.sp.IsRunning(c.name))
+	}
+	c.stillHeldBySeat(work, "after the canceled ack")
+
+	c.env.clk.Time = c.env.clk.Time.Add(idleClaimNudgeGrace + idleClaimNudgeBackoff)
+	c.tick()
+	c.stillHeldBySeat(work, "a tick after the canceled ack")
+	if n := c.claimNudges(); n != 1 {
+		t.Fatalf("claim nudges = %d, want 1: nothing else brings a seat whose ack was canceled back to the claim it still holds; journal:\n%s", n, c.out.String())
+	}
+
+	c.env.sp.StopErrors[c.name] = errors.New("the host service did not release the box: no answer in time")
+	c.ack()
+	c.tick()
+	if !c.parked() {
+		t.Fatalf("the second ack was not honored: the seat is not parked for its stop; journal:\n%s", c.out.String())
+	}
+	c.stillHeldBySeat(work, "after the second ack parked the seat")
 }

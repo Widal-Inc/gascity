@@ -202,8 +202,13 @@ func (w workAssignment) ReleaseDetachedWorkBead(item beads.Bead, runTargetFallba
 // withRecord is w whose releases also write record on each bead they give
 // back: the move record of a release that waited for its seat's stop
 // (ReleaseOpts.Record). The record names no routing key, so it rides
-// whichever write carries the release's metadata clear, and lands only where
-// the release does. A nil record is w as it was.
+// whichever write carries the release's metadata clear. Where the release is
+// one write (the revision-guarded update, the fenced write) the record lands
+// with it or not at all. Under the store's conditional release (tier 1) it
+// rides the second write, which is made only once the release has landed: a
+// bead that had moved on gets no record, and a second write that fails
+// leaves a released bead without one, which the returned error names and
+// nothing retries. A nil record is w as it was.
 func (w workAssignment) withRecord(record map[string]string) workAssignment {
 	w.record = record
 	return w

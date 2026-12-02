@@ -148,6 +148,19 @@ process on this host, `holds_assigned_work` for a seat that still owns work
 the ack did not give up). The work moves when the runtime stops, never
 before.
 
+While that stop is pending, the claim is not a stalled claim either. The
+execution backstop (`cmd/gc/execution_backstop.go`) holds a pool seat to an
+`in_progress` claim it never executed: bounded claim nudges, then an
+`execution.step_stalled` event and a drain. A claim the ack gave up has
+exactly that shape, so the backstop leaves it out for as long as the seat is
+parked for its stop (`pendingStopReleases`): the seat is not told to execute
+what it gave up, and no second drain is requested for a seat that is already
+being stopped. The exclusion ends with the pending stop. A seat whose ack
+the reconciler canceled (one kept warm at a `min_active_sessions` floor, or
+one whose own drain was canceled for assigned work) runs on with the marked
+claim, and the backstop holds it to that claim like any other seat: nothing
+else would bring it back.
+
 The v2 reconciler still releases at the ack: its stop effect holds no release
 capability for an acked row. The mark and the release at the stop are the
 legacy path's.

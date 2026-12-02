@@ -230,18 +230,15 @@ func drainAckAssigneeIdentities(info sessionpkg.Info, cfg *config.City) []string
 // holding a claim: the rows this pass exists for, which it reached before the
 // ack held its claims, because the ack then released them on the spot. A
 // held claim the seat's started records name since the ack is its work again
-// (releaseSeat.keepsStarted, the rule the release at the stop applies) and
-// refuses like any other.
+// and refuses like any other (releaseSeat.gaveUp: the rule the release at the
+// stop applies, and the one the execution backstop reads for the same seat).
 func sessionHasOpenAssignedWorkForEscalation(sw *SeatWork, info sessionpkg.Info) (bool, error) {
 	seat := releaseSeatOfInfo(info)
-	givenUp := heldForStopBy(info.ID)
 	return sw.has(seatWorkQuery{
 		scope:    refuseScope(info, sw.Legs().cfg),
 		statuses: seatWorkStatuses,
 		keep:     notOwnDrainStep,
-		only: func(b beads.Bead) bool {
-			return !givenUp(b) || b.Status != "in_progress" || seat.keepsStarted(b)
-		},
+		only:     func(b beads.Bead) bool { return !seat.gaveUp(b) },
 	})
 }
 
@@ -381,6 +378,15 @@ func drainAckEscalationQuietHold(sp runtime.Provider, name string, now time.Time
 // due, quiet and unattended, and still owns work, gets no force and one event
 // an interval (drainAckEscalationHeldWork). Its pacing is the escalation's
 // own, so the gates in front of it answer the ticks in between.
+//
+// That shared pace has a price, taken on purpose. A seat whose last work goes
+// away just after a report is not forced on the next tick: the force waits
+// until the report's interval has passed, up to
+// drainAckEscalationRetryInterval, with the ordinary stop still re-issued on
+// every tick in between. A marker of the report's own would end that wait
+// and bring back what the shared one removes: the cross-store probe on every
+// tick for as long as a row that holds work stays wedged, which on a runtime
+// whose stop cannot land is for good.
 func escalateWedgedDrainAckStopPending(
 	cityPath string,
 	cfg *config.City,
@@ -475,8 +481,9 @@ func escalateWedgedDrainAckStopPending(
 		// nobody told. On a runtime whose stop cannot land that is for good.
 		// So the refusal is reported as an outcome like any other, at the
 		// escalation's own pace, which also keeps the cross-store probe above
-		// to one read an interval for a row that holds work. The caller still
-		// queues the ordinary stop: nothing was started here.
+		// to one read an interval for a row that holds work (and makes a force
+		// wait out that interval too: the function comment says why). The
+		// caller still queues the ordinary stop: nothing was started here.
 		attempt, paced := recordDrainAckEscalationAttempt(store, bead, now)
 		if !paced {
 			fmt.Fprintf(stderr, "%s: %s still holds assigned work; not escalating (and the report could not be paced, so none was raised)\n", drainAckEscalationLabel, name) //nolint:errcheck
