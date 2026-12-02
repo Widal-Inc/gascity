@@ -4,6 +4,7 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -277,5 +278,58 @@ exit 0
 	}
 	if !strings.Contains(string(logged), "gc bd dep add external:dep-9 external:ga-b --type=related") {
 		t.Fatalf("expected the per-bead walk to convert ga-b's dependent, got:\n%s", logged)
+	}
+}
+
+// TestCrossRigDepsKeepsSuspendedRigOutOfTheBatchedRead pins the suspended-rig
+// filter in front of the batched read. A suspended rig is left cold: any bd
+// read restarts its retired proxy, so a close of one of its beads must not
+// reach the batched dep list. The suspended prefix is listed first among more
+// prefixes than a pipe buffer holds, the shape in which a `printf | grep -q`
+// membership check under pipefail reads a match as a miss: grep exits on the
+// early match while printf is still writing, and printf's SIGPIPE fails the
+// pipeline.
+func TestCrossRigDepsKeepsSuspendedRigOutOfTheBatchedRead(t *testing.T) {
+	type rigRow struct {
+		Name      string `json:"name"`
+		Suspended bool   `json:"suspended"`
+		Prefix    string `json:"prefix"`
+	}
+	rigs := []rigRow{{Name: "parked-first", Suspended: true, Prefix: "ga"}}
+	for i := 0; i < 3000; i++ {
+		rigs = append(rigs, rigRow{
+			Name:      fmt.Sprintf("parked-%04d", i),
+			Suspended: true,
+			Prefix:    fmt.Sprintf("parked-rig-prefix-%04d-%020d", i, i),
+		})
+	}
+	rigJSON, err := json.Marshal(map[string][]rigRow{"rigs": rigs})
+	if err != nil {
+		t.Fatalf("marshal rig list: %v", err)
+	}
+	rigListFile := filepath.Join(t.TempDir(), "rig-list.json")
+	if err := os.WriteFile(rigListFile, rigJSON, 0o644); err != nil {
+		t.Fatalf("write rig list: %v", err)
+	}
+
+	binDir, logPath := fakeGCBin(t, `case "$*" in
+bd\ query\ status=closed*) printf '[{"id":"ga-parked","status":"closed"},{"id":"hq-live","status":"closed"}]\n' ;;
+rig\ list*) cat '`+rigListFile+`' ;;
+bd\ dep\ list*) printf '[]\n' ;;
+esac
+exit 0
+`)
+	out, err := runCrossRigDeps(t, binDir)
+	if err != nil {
+		t.Fatalf("cross-rig-deps.sh failed: %v\n%s", err, out)
+	}
+	logged, readErr := os.ReadFile(logPath)
+	if readErr != nil {
+		t.Fatalf("read gc log: %v", readErr)
+	}
+	lists := regexp.MustCompile(`(?m)^gc bd dep list .*$`).FindAllString(string(logged), -1)
+	want := "gc bd dep list hq-live --direction=up --type=blocks --json"
+	if len(lists) != 1 || lists[0] != want {
+		t.Fatalf("want one batched dep list over hq-live alone (ga is suspended), got %q", lists)
 	}
 }
