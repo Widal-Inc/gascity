@@ -904,11 +904,12 @@ func claimStampedAtPass(t *testing.T, work beads.Store, status, assignee string)
 	}
 }
 
-// passRowKey is the census key of the row admittedBeginOn begins on: the one
-// row named drainRowSessionName. The census also holds the asleep seed row
-// that stampedMem creates, so a hook that writes one row's id into a bead
-// picks this row by name. Taking whichever row a range over the census
-// visits last names the seed row in about one run of eight.
+// passRowKey returns the census key of the row named drainRowSessionName,
+// and fails the test unless exactly one row has that name. A world hook
+// does not get the key admittedBeginOn holds, so it finds the pass's row by
+// name. That name picks the row admittedBeginOn begins on because drainRow
+// is the only row that has it: the asleep seed row that stampedMem creates
+// beside it is named s-1.
 func passRowKey(t *testing.T, w *World) rowKey {
 	t.Helper()
 	var keys []rowKey
