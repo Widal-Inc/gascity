@@ -835,21 +835,24 @@ func TestSignalIdleAndAckReadNoWork(t *testing.T) {
 // TestOrphanedSignalConsultsTheLiveClaimVeto (v5.10a B, DRAIN-005's veto).
 // Kills an orphaned signal that skips the live-claim veto: a pool seat's
 // stamped claim on a bead its assignee spelling hides from the assigned-work
-// read refuses has-work; a claim the bead no longer holds, or a seat the veto
+// read refuses has-work; a claim the bead no longer holds (closed, or handed
+// to another identity with the stamps left as they were), or a seat the veto
 // does not cover (not pool-managed), lands.
 func TestOrphanedSignalConsultsTheLiveClaimVeto(t *testing.T) {
 	pool := append(intentBegunAt(drainOrphaned, time.Minute), "pool_managed", "true")
 	for _, c := range []struct {
-		name   string
-		meta   []string
-		status string
-		want   string
+		name     string
+		meta     []string
+		status   string
+		assignee string
+		want     string
 	}{
-		{"pool seat, claim held", pool, "in_progress", causeHasWork},
-		{"pool seat, claim closed", pool, "closed", ""},
-		{"not pool-managed, claim held", intentBegunAt(drainOrphaned, time.Minute), "in_progress", ""},
+		{"pool seat, claim held", pool, "in_progress", signalClaimPoolRoute, causeHasWork},
+		{"pool seat, claim closed", pool, "closed", signalClaimPoolRoute, ""},
+		{"pool seat, claim handed to another identity", pool, "open", "reviewer", ""},
+		{"not pool-managed, claim held", intentBegunAt(drainOrphaned, time.Minute), "in_progress", signalClaimPoolRoute, ""},
 	} {
-		p, it, _, _ := admittedBeginOn(t, c.meta, undesired(drainOrphaned), claimStampedAtPass(t, nil, c.status))
+		p, it, _, _ := admittedBeginOn(t, c.meta, undesired(drainOrphaned), claimStampedAtPass(t, nil, c.status, c.assignee))
 		if it.Kind != intentSignal {
 			t.Fatalf("%s: decided %+v, want the signal", c.name, it)
 		}
@@ -860,17 +863,26 @@ func TestOrphanedSignalConsultsTheLiveClaimVeto(t *testing.T) {
 	}
 }
 
+// signalClaimPoolRoute is the pool route name a claim can be assigned under:
+// the row's template (drainRow), which the seat answers to but the awake read
+// does not match, so only the live-claim veto finds a claim held under it.
+const signalClaimPoolRoute = "worker"
+
 // claimStampedAtPass stamps a claim on the pass's row before the pass reads
-// it, as `gc hook --claim` does (the work bead in progress under an assignee
-// the awake read does not match, then current_claim_bead_id on the row), so
+// it, as `gc hook --claim` does (the work bead under assignee, with
+// gc.session_id naming the row, then current_claim_bead_id on the row), so
 // the pass and the effect see the same stamp and only the live-claim veto
 // can find the claim. The bead lives in work, or the sessions store when
-// work is nil; closed closes it after the stamp.
-func claimStampedAtPass(t *testing.T, work beads.Store, status string) func(*World) {
+// work is nil, in status; closed closes it after the stamp.
+func claimStampedAtPass(t *testing.T, work beads.Store, status, assignee string) func(*World) {
 	return func(w *World) {
 		t.Helper()
 		store := cmp.Or[beads.Store](work, w.SessionsStore)
-		b, err := store.Create(beads.Bead{Title: "w", Type: "task", Status: "in_progress", Assignee: "worker-elsewhere"})
+		created := status
+		if status == "closed" {
+			created = "in_progress"
+		}
+		b, err := store.Create(beads.Bead{Title: "w", Type: "task", Status: created, Assignee: assignee})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -880,6 +892,9 @@ func claimStampedAtPass(t *testing.T, work beads.Store, status string) func(*Wor
 			}
 		}
 		for k := range w.Census.Rows {
+			if err := store.SetMetadata(b.ID, beadmeta.SessionIDMetadataKey, k.ID); err != nil {
+				t.Fatal(err)
+			}
 			if err := w.SessionsStore.SetMetadata(k.ID, beadmeta.CurrentClaimBeadIDMetadataKey, b.ID); err != nil {
 				t.Fatal(err)
 			}
@@ -943,7 +958,7 @@ func TestOrphanedSignalVetoHonoursSuspension(t *testing.T) {
 		{"not suspended", suspensionstate.State{}, causeHasWork},
 	} {
 		st := c.st
-		p, it, _, _ := admittedBeginOn(t, pool, undesired(drainOrphaned), claimStampedAtPass(t, nil, "in_progress"), func(w *World) { w.Suspension = st })
+		p, it, _, _ := admittedBeginOn(t, pool, undesired(drainOrphaned), claimStampedAtPass(t, nil, "in_progress", signalClaimPoolRoute), func(w *World) { w.Suspension = st })
 		if it.Kind != intentSignal {
 			t.Fatalf("%s: decided %+v, want the signal", c.name, it)
 		}
@@ -972,7 +987,7 @@ func TestOrphanedSignalVetoOnASplitCity(t *testing.T) {
 		split := func(w *World) { w.WorkLegs = testWorkLegs(w.CityPath, w.Env.Cfg, work, nil) }
 		hooks := []func(*World){split}
 		if c.stamp {
-			hooks = append(hooks, claimStampedAtPass(t, work, "in_progress"))
+			hooks = append(hooks, claimStampedAtPass(t, work, "in_progress", signalClaimPoolRoute))
 		}
 		p, it, _, _ := admittedBeginOn(t, pool, undesired(drainOrphaned), hooks...)
 		if it.Kind != intentSignal {
