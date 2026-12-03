@@ -139,11 +139,15 @@ func TestDoHookCurrentExitsOneOnAnUnreadableSession(t *testing.T) {
 // "its" bead through `$(gc hook current --id-only)` would then close the other
 // agent's bead, so the stamp is judged against the bead and refused, saying
 // why. A bead released to the queue, or claimed by another session since, has
-// left the session too.
+// left the session too, and so has a closed one another session claimed
+// before it closed it: a step writing to "its" bead would write to the other
+// agent's.
 func TestDoHookCurrentRefusesAClaimThatLeftTheSession(t *testing.T) {
 	released := hookCurrentClaim("open", "")
 	takenSince := hookCurrentClaim("in_progress", hookCurrentSessionID)
 	takenSince.Metadata[beadmeta.SessionIDMetadataKey] = "mc-sess2"
+	closedByItsNewHolder := hookCurrentClaim("closed", hookCurrentOtherIdentity)
+	closedByItsNewHolder.Metadata[beadmeta.SessionIDMetadataKey] = "mc-sess2"
 	for _, tc := range []struct {
 		name string
 		work beads.Bead
@@ -153,6 +157,7 @@ func TestDoHookCurrentRefusesAClaimThatLeftTheSession(t *testing.T) {
 		{name: "handed to another identity, in progress", work: hookCurrentClaim("in_progress", hookCurrentOtherIdentity), why: "assigned to " + hookCurrentOtherIdentity},
 		{name: "released to the queue", work: released, why: "released to the queue"},
 		{name: "claimed by another session since", work: takenSince, why: "session mc-sess2 has claimed it since"},
+		{name: "handed on, then claimed and closed by another session", work: closedByItsNewHolder, why: "session mc-sess2 has claimed it since"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, idOnly := range []bool{true, false} {
@@ -204,9 +209,11 @@ func TestDoHookCurrentPrintsAClaimUnderEachOwnIdentity(t *testing.T) {
 }
 
 // TestDoHookCurrentPrintsAClosedClaim: a closed claim is finished, not taken,
-// and is printed whoever it was last assigned to. A step that runs after the
-// close (a drain step naming its workflow root from the claim, say) still
-// reads it, as it did before the stamp was judged against the bead.
+// and is printed whoever it was last assigned to, while its gc.session_id
+// still names the session (one another session claimed before it closed is
+// refused: TestDoHookCurrentRefusesAClaimThatLeftTheSession). A step that runs
+// after the close (a drain step naming its workflow root from the claim, say)
+// still reads it, as it did before the stamp was judged against the bead.
 func TestDoHookCurrentPrintsAClosedClaim(t *testing.T) {
 	for _, assignee := range []string{"", hookCurrentSessionID, hookCurrentOtherIdentity} {
 		t.Run("assignee="+assignee, func(t *testing.T) {
@@ -244,6 +251,90 @@ func TestDoHookCurrentExitsOneWhenTheClaimCannotBeRead(t *testing.T) {
 		}
 		if stdout.Len() != 0 || !strings.Contains(stderr.String(), "rig store unreachable") {
 			t.Fatalf("stdout = %q, stderr = %q; want no output and the read error", stdout.String(), stderr.String())
+		}
+	})
+}
+
+// hookCurrentCommonNameBack is hookCurrentBack for a session whose row names
+// its agent only in common_name, as an older row does: no field of the row
+// holds the agent's qualified name, rig/worker, and only the city config
+// resolves the row to it (claimOwnAssignees). The row's stamp names work.
+func hookCurrentCommonNameBack(t *testing.T, work beads.Bead) claimBackChannel {
+	t.Helper()
+	sessionBead := beads.Bead{
+		ID:     hookCurrentSessionID,
+		Type:   session.BeadType,
+		Status: "open",
+		Title:  "session",
+		Labels: []string{session.LabelSession},
+		Metadata: map[string]string{
+			"state":                                string(session.StateActive),
+			"common_name":                          "rig/worker",
+			beadmeta.CurrentClaimBeadIDMetadataKey: work.ID,
+		},
+	}
+	store := beads.NewMemStoreFrom(1, []beads.Bead{sessionBead, work}, nil)
+	return claimBackChannel{
+		sessions: session.NewStore(beads.SessionStore{Store: store}),
+		claimed:  store.Get,
+	}
+}
+
+// TestDoHookCurrentNamesTheConfigThatDidNotLoad: the city config names some of
+// the forms a session answers to (here the agent its row names only in
+// common_name), so while it does not load, a claim assigned to a name none of
+// the other forms match cannot be told from a hand-off. gc hook current still
+// exits 1, but says it cannot tell and names the config error, instead of
+// calling the claim someone else's. A claim under a form the row itself
+// holds, and one its status or gc.session_id ended, is judged as without the
+// error.
+func TestDoHookCurrentNamesTheConfigThatDidNotLoad(t *testing.T) {
+	cfg := &config.City{Agents: []config.Agent{{Name: "worker", Dir: "rig", MaxActiveSessions: intPtr(4)}}}
+	cfgErr := errors.New("city.toml: expected '=' after a key")
+	underTheConfigForm := hookCurrentClaim("in_progress", "rig/worker")
+
+	t.Run("loaded, the config form is the session's", func(t *testing.T) {
+		back := hookCurrentCommonNameBack(t, underTheConfigForm)
+		back.cfg = cfg
+		var stdout, stderr bytes.Buffer
+		if code := doHookCurrent(back, hookCurrentSessionID, true, &stdout, &stderr); code != 0 || stdout.String() != "gcg-42\n" {
+			t.Fatalf("code=%d stdout=%q stderr=%q, want exit 0 printing gcg-42", code, stdout.String(), stderr.String())
+		}
+	})
+	t.Run("not loaded, a claim under the config form names the error", func(t *testing.T) {
+		back := hookCurrentCommonNameBack(t, underTheConfigForm)
+		back.cfgErr = cfgErr
+		var stdout, stderr bytes.Buffer
+		if code := doHookCurrent(back, hookCurrentSessionID, true, &stdout, &stderr); code != 1 || stdout.Len() != 0 {
+			t.Fatalf("code=%d stdout=%q, want exit 1 and no output", code, stdout.String())
+		}
+		msg := stderr.String()
+		for _, want := range []string{"cannot tell whether gcg-42 is still session mc-sess1's claim", "assigned to rig/worker", cfgErr.Error()} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("stderr = %q, want it to say %q", msg, want)
+			}
+		}
+		if strings.Contains(msg, "none of this session's identities") {
+			t.Errorf("stderr = %q, want no verdict that the claim is someone else's while the config is unread", msg)
+		}
+	})
+	t.Run("not loaded, a claim under the session's bead id prints", func(t *testing.T) {
+		back := hookCurrentCommonNameBack(t, hookCurrentClaim("in_progress", hookCurrentSessionID))
+		back.cfgErr = cfgErr
+		var stdout, stderr bytes.Buffer
+		if code := doHookCurrent(back, hookCurrentSessionID, true, &stdout, &stderr); code != 0 || stdout.String() != "gcg-42\n" {
+			t.Fatalf("code=%d stdout=%q stderr=%q, want exit 0 printing gcg-42", code, stdout.String(), stderr.String())
+		}
+	})
+	t.Run("not loaded, a released claim is refused as released", func(t *testing.T) {
+		back := hookCurrentCommonNameBack(t, hookCurrentClaim("open", ""))
+		back.cfgErr = cfgErr
+		var stdout, stderr bytes.Buffer
+		if code := doHookCurrent(back, hookCurrentSessionID, true, &stdout, &stderr); code != 1 || stdout.Len() != 0 {
+			t.Fatalf("code=%d stdout=%q, want exit 1 and no output", code, stdout.String())
+		}
+		if msg := stderr.String(); !strings.Contains(msg, "released to the queue") || strings.Contains(msg, cfgErr.Error()) {
+			t.Errorf("stderr = %q, want the release named and not the config error, which cannot change it", msg)
 		}
 	})
 }
@@ -298,7 +389,11 @@ func TestCmdHookCurrentReadsTheCallingSessionFromEnv(t *testing.T) {
 // the claim protocol writes is printed while the session holds the bead, and
 // refused once the bead is handed to another identity the way `gc bd update
 // <bead> --status=open --assignee=<other>` hands it on, which leaves the
-// stamp and the bead's gc.session_id as they were.
+// stamp and the bead's gc.session_id as they were. Each run composes the city
+// config once: the store open, the session front door and the claim's read
+// share that load.
+//
+// Not parallel: composedCityConfigLoads is process-wide.
 func TestCmdHookCurrentJudgesTheStampInACityOnDisk(t *testing.T) {
 	clearGCEnv(t)
 	disableManagedDoltRecoveryForTest(t)
@@ -326,24 +421,32 @@ func TestCmdHookCurrentJudgesTheStampInACityOnDisk(t *testing.T) {
 	}
 	t.Setenv("GC_CITY", cityDir)
 	t.Setenv("GC_SESSION_ID", sessionID)
+	run := func() (code int, stdout, stderr string) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		before := composedCityConfigLoads.Load()
+		code = cmdHookCurrent(true, &out, &errOut)
+		if loads := composedCityConfigLoads.Load() - before; loads != 1 {
+			t.Errorf("gc hook current composed the city config %d times, want 1", loads)
+		}
+		return code, out.String(), errOut.String()
+	}
 
-	var stdout, stderr bytes.Buffer
-	if code := cmdHookCurrent(true, &stdout, &stderr); code != 0 || stdout.String() != claim.ID+"\n" {
-		t.Fatalf("held claim: code=%d stdout=%q stderr=%q, want exit 0 printing %s", code, stdout.String(), stderr.String(), claim.ID)
+	if code, stdout, stderr := run(); code != 0 || stdout != claim.ID+"\n" {
+		t.Fatalf("held claim: code=%d stdout=%q stderr=%q, want exit 0 printing %s", code, stdout, stderr, claim.ID)
 	}
 
 	open, other := "open", hookCurrentOtherIdentity
 	if err := work.Update(claim.ID, beads.UpdateOpts{Status: &open, Assignee: &other}); err != nil {
 		t.Fatalf("hand the bead on: %v", err)
 	}
-	stdout.Reset()
-	stderr.Reset()
-	if code := cmdHookCurrent(true, &stdout, &stderr); code != 1 || stdout.Len() != 0 {
-		t.Fatalf("handed-off claim: code=%d stdout=%q stderr=%q, want exit 1 and no output", code, stdout.String(), stderr.String())
+	code, stdout, stderr := run()
+	if code != 1 || stdout != "" {
+		t.Fatalf("handed-off claim: code=%d stdout=%q stderr=%q, want exit 1 and no output", code, stdout, stderr)
 	}
 	for _, want := range []string{claim.ID + " is no longer session " + sessionID + "'s claim", "assigned to " + other} {
-		if !strings.Contains(stderr.String(), want) {
-			t.Fatalf("stderr = %q, want it to say %q", stderr.String(), want)
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("stderr = %q, want it to say %q", stderr, want)
 		}
 	}
 }
