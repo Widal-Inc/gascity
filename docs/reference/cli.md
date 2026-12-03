@@ -2345,7 +2345,8 @@ gc hook [agent] [flags]
 
 ## gc hook current
 
-Prints the work bead this session most recently claimed with gc hook --claim.
+Prints the work bead this session most recently claimed with gc hook --claim,
+while that bead is still the session's own.
 
 The claim protocol stamps the claimed bead id onto the calling session's own
 bead, because the environment cannot name it: $GC_BEAD_ID exists only in the
@@ -2357,9 +2358,18 @@ it is running reads the stamp back here:
 
     BEAD_ID="$&#123;GC_BEAD_ID:-$(gc hook current --id-only)&#125;"
 
+The stamp is checked against the bead it names before it is printed. Handing
+the bead on (gc bd update &lt;bead&gt; --status=open --assignee=&lt;other&gt;) does not
+clear the stamp, so a bead that is no longer the session's own is refused: one
+assigned to an identity that is none of the session's, one released to the
+queue (open, with no assignee), and one another session has claimed since. A
+closed claim is still printed: it is finished, not taken.
+
 The calling session is taken from $GC_SESSION_ID. Exits 1 when there is no
-session identity and when the session has claimed nothing, so a caller that
-cannot name its bead fails loudly instead of skipping its own work.
+session identity, when the session has claimed nothing, when the claimed bead
+cannot be read, and when it is no longer the session's own, so a caller that
+cannot name its bead fails loudly instead of skipping its own work or closing
+someone else's.
 
 ```
 gc hook current [flags]
