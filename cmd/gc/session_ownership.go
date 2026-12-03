@@ -170,8 +170,8 @@ func claimLeftReason(work beads.Bead, sessionID string, own []string) string {
 //   - it is closed;
 //   - it was released back to the queue (status open, no assignee);
 //   - another session claimed it since (gc.session_id names a different
-//     session), the stale-stamp fence for a release path that could not
-//     clear this session's stamp.
+//     session: claimTakenReason), the stale-stamp fence for a release path
+//     that could not clear this session's stamp.
 //
 // It does not judge the assignee, so a bead handed to another identity has not
 // ended here (claimLeftReason judges that). A reader that cannot name every
@@ -184,6 +184,16 @@ func claimEndedReason(work beads.Bead, sessionID string) string {
 	case work.Status == "open" && strings.TrimSpace(work.Assignee) == "":
 		return "it was released to the queue (open, with no assignee)"
 	}
+	return claimTakenReason(work, sessionID)
+}
+
+// claimTakenReason says why work, a bead sessionID claimed, has been claimed
+// by another session since: its gc.session_id names a different session. It
+// returns "" while gc.session_id names sessionID or no session. It holds
+// whatever the bead's status, so it also tells a closed claim the session
+// finished itself from one it handed on, whose new holder claimed and closed
+// it (doHookCurrent).
+func claimTakenReason(work beads.Bead, sessionID string) string {
 	if owner := strings.TrimSpace(work.Metadata[beadmeta.SessionIDMetadataKey]); owner != "" && owner != sessionID {
 		return fmt.Sprintf("session %s has claimed it since (its gc.session_id)", owner)
 	}
