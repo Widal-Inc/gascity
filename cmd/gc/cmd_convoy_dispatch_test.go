@@ -9999,6 +9999,28 @@ func TestWaitForRelevantWorkflowWakeFallsThroughIrrelevantEventsToTimer(t *testi
 	}
 }
 
+// TestWaitForRelevantWorkflowWakeIgnoresWorkQueryFailures pins the part of the
+// deep-idle behavior that TestRunWorkflowServeFollowDeepIdlesUnderSustainedTransientFailures
+// stubs out: the SessionWorkQueryFailed event that a failed drain publishes
+// does not wake the --follow loop. The wait reads it, ignores it and ends on
+// its timer (eventWake=false), so idleSweeps keeps counting toward the
+// deep-idle cap.
+func TestWaitForRelevantWorkflowWakeIgnoresWorkQueryFailures(t *testing.T) {
+	eventCh := make(chan workflowWatchResult, 1)
+	eventCh <- workflowWatchResult{evt: events.Event{Type: events.SessionWorkQueryFailed, Subject: "control-dispatcher"}}
+
+	eventWake, err := waitForRelevantWorkflowWakeWithTrace(eventCh, 10*time.Millisecond, workflowServeDeepIdleThreshold)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if eventWake {
+		t.Fatal("eventWake = true, want false: a failed work query must not reset the idle backoff")
+	}
+	if len(eventCh) != 0 {
+		t.Fatalf("%d event(s) still queued, want the failure event read and ignored", len(eventCh))
+	}
+}
+
 func TestWaitForRelevantWorkflowWakeReturnsWatcherErr(t *testing.T) {
 	eventCh := make(chan workflowWatchResult, 1)
 	eventCh <- workflowWatchResult{err: os.ErrDeadlineExceeded}

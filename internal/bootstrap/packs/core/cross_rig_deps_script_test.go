@@ -354,6 +354,136 @@ exit 0
 	}
 }
 
+// TestCrossRigDepsWalksEachBeadWhenTheBatchSkipsAnID pins the fallback for a
+// batched read that leaves a bead out. Given more than one id, bd's dep list
+// (1.3.4, on a store it reaches directly) skips an id it cannot resolve, or one
+// with no issue, with a warning on stderr, and still exits 0 with the other
+// ids' dependents. That answer says nothing about the skipped bead, so it must
+// not end the run: the per-bead walk reads each bead, and the skipped one's
+// external dependent is converted in this run, not in a later one. A proxied
+// bd fails the whole batch instead, which the test above covers.
+func TestCrossRigDepsWalksEachBeadWhenTheBatchSkipsAnID(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		warning string
+	}{
+		{"unresolved id", `warning: resolving ga-b: dial tcp 127.0.0.1:3307: connect: connection refused (skipped)`},
+		{"no issue", `warning: no issue found: ga-b (skipped)`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binDir, logPath := fakeGCBin(t, `case "$*" in
+bd\ query\ status=closed*) printf '[{"id":"ga-a","status":"closed"},{"id":"ga-b","status":"closed"}]\n' ;;
+rig\ list*) printf '{"rigs":[]}\n' ;;
+bd\ dep\ list\ ga-a\ ga-b*)
+    echo '`+tc.warning+`' >&2
+    printf '[{"id":"ga-local-dependent","status":"open"}]\n'
+    ;;
+bd\ dep\ list\ ga-b*) printf '[{"id":"external:dep-7"}]\n' ;;
+bd\ dep\ list*) printf '[{"id":"ga-local-dependent","status":"open"}]\n' ;;
+esac
+exit 0
+`)
+			out, err := runCrossRigDeps(t, binDir)
+			if err != nil {
+				t.Fatalf("cross-rig-deps.sh failed: %v\n%s", err, out)
+			}
+			if !strings.Contains(out, "resolved 1 cross-rig dependencies") {
+				t.Fatalf("expected the skipped bead's dependent to be resolved in this run, got:\n%s", out)
+			}
+			logged, readErr := os.ReadFile(logPath)
+			if readErr != nil {
+				t.Fatalf("read gc log: %v", readErr)
+			}
+			if !strings.Contains(string(logged), "gc bd dep add external:dep-7 external:ga-b --type=related") {
+				t.Fatalf("expected the per-bead walk to convert ga-b's dependent, got:\n%s", logged)
+			}
+		})
+	}
+}
+
+// TestCrossRigDepsWalksEachBeadWhenGCRefusesAClassOwnedID pins the batch that
+// holds a bead the class binding owns (a graph bead, under the reserved gcg-
+// prefix). On a split city gc does not serve a dep list of more than one id
+// when the binding owns one of them: it refuses with exit 1 and asks for each
+// id on its own (refuseUnservedClassRead in cmd/gc). The run goes on with the
+// per-bead walk, which reads the owned bead by itself as well.
+func TestCrossRigDepsWalksEachBeadWhenGCRefusesAClassOwnedID(t *testing.T) {
+	binDir, logPath := fakeGCBin(t, `case "$*" in
+bd\ query\ status=closed*) printf '[{"id":"ga-a","status":"closed"},{"id":"gcg-step","status":"closed"}]\n' ;;
+rig\ list*) printf '{"rigs":[]}\n' ;;
+bd\ dep\ list\ ga-a\ gcg-step*)
+    echo 'gc bd: gcg-step is owned by the graph class binding, and gc bd dep list with more than one id is not served in process; read each id on its own' >&2
+    exit 1
+    ;;
+bd\ dep\ list\ ga-a*) printf '[{"id":"external:dep-5"}]\n' ;;
+bd\ dep\ list\ gcg-step*) printf '[]\n' ;;
+esac
+exit 0
+`)
+	out, err := runCrossRigDeps(t, binDir)
+	if err != nil {
+		t.Fatalf("cross-rig-deps.sh failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "resolved 1 cross-rig dependencies") {
+		t.Fatalf("expected one resolved dependency, got:\n%s", out)
+	}
+	logged, readErr := os.ReadFile(logPath)
+	if readErr != nil {
+		t.Fatalf("read gc log: %v", readErr)
+	}
+	for _, want := range []string{
+		"gc bd dep list gcg-step --direction=up --type=blocks --json",
+		"gc bd dep add external:dep-5 external:ga-a --type=related",
+	} {
+		if !strings.Contains(string(logged), want) {
+			t.Fatalf("expected %q after gc refused the batch, got:\n%s", want, logged)
+		}
+	}
+}
+
+// TestCrossRigDepsWalksEachBeadWhenTheBatchFindsAnExternalDependent pins the
+// other way past the batch: a batched read that succeeds but lists an external
+// dependent cannot say which closed bead it hangs off, so the per-bead walk
+// runs and converts that dependent against the bead it waits on, and against
+// no other.
+func TestCrossRigDepsWalksEachBeadWhenTheBatchFindsAnExternalDependent(t *testing.T) {
+	binDir, logPath := fakeGCBin(t, `case "$*" in
+bd\ query\ status=closed*) printf '[{"id":"ga-a","status":"closed"},{"id":"ga-b","status":"closed"}]\n' ;;
+rig\ list*) printf '{"rigs":[]}\n' ;;
+bd\ dep\ list\ ga-a\ ga-b*) printf '[{"id":"ga-local-dependent","status":"open"},{"id":"external:dep-3"}]\n' ;;
+bd\ dep\ list\ ga-b*) printf '[{"id":"external:dep-3"}]\n' ;;
+bd\ dep\ list*) printf '[{"id":"ga-local-dependent","status":"open"}]\n' ;;
+esac
+exit 0
+`)
+	out, err := runCrossRigDeps(t, binDir)
+	if err != nil {
+		t.Fatalf("cross-rig-deps.sh failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "resolved 1 cross-rig dependencies") {
+		t.Fatalf("expected one resolved dependency, got:\n%s", out)
+	}
+	logged, readErr := os.ReadFile(logPath)
+	if readErr != nil {
+		t.Fatalf("read gc log: %v", readErr)
+	}
+	lists := regexp.MustCompile(`(?m)^gc bd dep list .*$`).FindAllString(string(logged), -1)
+	wantLists := []string{
+		"gc bd dep list ga-a ga-b --direction=up --type=blocks --json",
+		"gc bd dep list ga-a --direction=up --type=blocks --json",
+		"gc bd dep list ga-b --direction=up --type=blocks --json",
+	}
+	if strings.Join(lists, "\n") != strings.Join(wantLists, "\n") {
+		t.Fatalf("want the batched read, then one read per bead, got:\n%s", logged)
+	}
+	if !strings.Contains(string(logged), "gc bd dep add external:dep-3 external:ga-b --type=related") {
+		t.Fatalf("expected ga-b's external dependent to be converted, got:\n%s", logged)
+	}
+	if strings.Contains(string(logged), "external:ga-a") {
+		t.Fatalf("ga-a has no external dependent, so nothing may be converted against it, got:\n%s", logged)
+	}
+}
+
 // TestCrossRigDepsKeepsSuspendedRigOutOfTheBatchedRead pins the suspended-rig
 // filter in front of the batched read. A suspended rig is left cold: any bd
 // read restarts its retired proxy, so a close of one of its beads must not
