@@ -88,7 +88,7 @@ SUSPENDED_PREFIXES=$(gc rig list --json 2>/dev/null \
     | jq -r '(.rigs // [])[] | select(.hq != true and .suspended == true) | .prefix' 2>/dev/null) || SUSPENDED_PREFIXES=""
 if [ -n "$SUSPENDED_PREFIXES" ]; then
     CLOSED_IDS=$(printf '%s\n' "$CLOSED_IDS" | while IFS= read -r closed_id; do
-        printf '%s\n' "$SUSPENDED_PREFIXES" | grep -qxF "${closed_id%%-*}" || printf '%s\n' "$closed_id"
+        grep -qxF -- "${closed_id%%-*}" <<<"$SUSPENDED_PREFIXES" || printf '%s\n' "$closed_id"
     done)
     [ -n "$CLOSED_IDS" ] || exit 0
 fi
