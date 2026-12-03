@@ -3,13 +3,18 @@
 package core
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 // crossRigDepsScriptPath is the on-disk copy of the cross-rig-deps order's
@@ -327,12 +332,16 @@ exit 0
 
 // TestCrossRigDepsWalksEachBeadWhenTheBatchReadFails pins the fallback: a bd
 // that refuses the multi-id read (or any failure of it) leaves the per-bead
-// walk to do the work.
+// walk to do the work. The run's output says so, with gc's own stderr, so a
+// refused batch leaves a trace in the order log.
 func TestCrossRigDepsWalksEachBeadWhenTheBatchReadFails(t *testing.T) {
 	binDir, logPath := fakeGCBin(t, `case "$*" in
 bd\ query\ status=closed*) printf '[{"id":"ga-a","status":"closed"},{"id":"ga-b","status":"closed"}]\n' ;;
 rig\ list*) printf '{"rigs":[]}\n' ;;
-bd\ dep\ list\ ga-a\ ga-b*) exit 1 ;;
+bd\ dep\ list\ ga-a\ ga-b*)
+    echo 'Error: dep list: storage unavailable' >&2
+    exit 1
+    ;;
 bd\ dep\ list\ ga-b*) printf '[{"id":"external:dep-9"}]\n' ;;
 bd\ dep\ list*) printf '[]\n' ;;
 esac
@@ -345,6 +354,14 @@ exit 0
 	if !strings.Contains(out, "resolved 1 cross-rig dependencies") {
 		t.Fatalf("expected one resolved dependency, got:\n%s", out)
 	}
+	for _, want := range []string{
+		"Error: dep list: storage unavailable",
+		"cross-rig-deps: the batched dependents read gave no usable answer (exit 1); reading each closed bead",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("a failed batched read must leave %q in the order log, got:\n%s", want, out)
+		}
+	}
 	logged, readErr := os.ReadFile(logPath)
 	if readErr != nil {
 		t.Fatalf("read gc log: %v", readErr)
@@ -354,28 +371,40 @@ exit 0
 	}
 }
 
-// TestCrossRigDepsWalksEachBeadWhenTheBatchSkipsAnID pins the fallback for a
-// batched read that leaves a bead out. Given more than one id, bd's dep list
-// (1.3.4, on a store it reaches directly) skips an id it cannot resolve, or one
-// with no issue, with a warning on stderr, and still exits 0 with the other
-// ids' dependents. That answer says nothing about the skipped bead, so it must
-// not end the run: the per-bead walk reads each bead, and the skipped one's
-// external dependent is converted in this run, not in a later one. A proxied
-// bd fails the whole batch instead, which the test above covers.
-func TestCrossRigDepsWalksEachBeadWhenTheBatchSkipsAnID(t *testing.T) {
+// TestCrossRigDepsReadsTheBeadsTheBatchSkipped pins the fallback for a batched
+// read that leaves a bead out. Given more than one id, bd's dep list (1.3.4, on
+// a store it reaches directly) skips an id it cannot resolve, or one with no
+// issue, with a warning on stderr, and still exits 0 with the other ids'
+// dependents. That answer says nothing about the skipped bead, so it must not
+// end the run: the skipped bead's external dependent is converted in this run,
+// not in a later one. The batch did answer for the other beads, so when every
+// line of bd's stderr is a one-line skip warning about a bead the run asked
+// for, only the skipped beads are read again. Anything else on stderr, such as
+// a warning whose error runs over two lines, leaves the walk to read every
+// closed bead. A proxied bd fails the whole batch instead, which
+// TestCrossRigDepsWalksEachBeadWhenTheBatchReadFails covers.
+func TestCrossRigDepsReadsTheBeadsTheBatchSkipped(t *testing.T) {
+	const (
+		batchRead = "gc bd dep list ga-a ga-b --direction=up --type=blocks --json"
+		readA     = "gc bd dep list ga-a --direction=up --type=blocks --json"
+		readB     = "gc bd dep list ga-b --direction=up --type=blocks --json"
+	)
 	for _, tc := range []struct {
-		name    string
-		warning string
+		name      string
+		stderr    string
+		wantReads []string
 	}{
-		{"unresolved id", `warning: resolving ga-b: dial tcp 127.0.0.1:3307: connect: connection refused (skipped)`},
-		{"no issue", `warning: no issue found: ga-b (skipped)`},
+		{"unresolved id", "warning: resolving ga-b: dial tcp 127.0.0.1:3307: connect: connection refused (skipped)", []string{batchRead, readB}},
+		{"no issue", "warning: no issue found: ga-b (skipped)", []string{batchRead, readB}},
+		{"error over two lines", "warning: resolving ga-b: rpc error: code = Unavailable\ndesc = connection refused (skipped)", []string{batchRead, readA, readB}},
+		{"another line beside the warning", "warning: no issue found: ga-b (skipped)\nnote: store is read-only", []string{batchRead, readA, readB}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			binDir, logPath := fakeGCBin(t, `case "$*" in
 bd\ query\ status=closed*) printf '[{"id":"ga-a","status":"closed"},{"id":"ga-b","status":"closed"}]\n' ;;
 rig\ list*) printf '{"rigs":[]}\n' ;;
 bd\ dep\ list\ ga-a\ ga-b*)
-    echo '`+tc.warning+`' >&2
+    printf '%s\n' '`+tc.stderr+`' >&2
     printf '[{"id":"ga-local-dependent","status":"open"}]\n'
     ;;
 bd\ dep\ list\ ga-b*) printf '[{"id":"external:dep-7"}]\n' ;;
@@ -394,8 +423,15 @@ exit 0
 			if readErr != nil {
 				t.Fatalf("read gc log: %v", readErr)
 			}
+			reads := regexp.MustCompile(`(?m)^gc bd dep list .*$`).FindAllString(string(logged), -1)
+			if strings.Join(reads, "\n") != strings.Join(tc.wantReads, "\n") {
+				t.Fatalf("dep list reads:\n%s\nwant:\n%s", strings.Join(reads, "\n"), strings.Join(tc.wantReads, "\n"))
+			}
 			if !strings.Contains(string(logged), "gc bd dep add external:dep-7 external:ga-b --type=related") {
 				t.Fatalf("expected the per-bead walk to convert ga-b's dependent, got:\n%s", logged)
+			}
+			if !strings.Contains(out, tc.stderr) {
+				t.Fatalf("bd's warning must reach the order log, got:\n%s", out)
 			}
 		})
 	}
@@ -406,7 +442,8 @@ exit 0
 // prefix). On a split city gc does not serve a dep list of more than one id
 // when the binding owns one of them: it refuses with exit 1 and asks for each
 // id on its own (refuseUnservedClassRead in cmd/gc). The run goes on with the
-// per-bead walk, which reads the owned bead by itself as well.
+// per-bead walk, which reads the owned bead by itself as well, and gc's
+// refusal reaches the order log.
 func TestCrossRigDepsWalksEachBeadWhenGCRefusesAClassOwnedID(t *testing.T) {
 	binDir, logPath := fakeGCBin(t, `case "$*" in
 bd\ query\ status=closed*) printf '[{"id":"ga-a","status":"closed"},{"id":"gcg-step","status":"closed"}]\n' ;;
@@ -426,6 +463,9 @@ exit 0
 	}
 	if !strings.Contains(out, "resolved 1 cross-rig dependencies") {
 		t.Fatalf("expected one resolved dependency, got:\n%s", out)
+	}
+	if !strings.Contains(out, "read each id on its own") {
+		t.Fatalf("gc's refusal of the batch must reach the order log, got:\n%s", out)
 	}
 	logged, readErr := os.ReadFile(logPath)
 	if readErr != nil {
@@ -534,5 +574,116 @@ exit 0
 	want := "gc bd dep list hq-live --direction=up --type=blocks --json"
 	if len(lists) != 1 || lists[0] != want {
 		t.Fatalf("want one batched dep list over hq-live alone (ga is suspended), got %q", lists)
+	}
+}
+
+// TestCrossRigDepsLeavesAnEmptyIDOutOfTheReads pins the id filter: a closed row
+// whose id is the empty string reaches no dep list as an empty argument.
+func TestCrossRigDepsLeavesAnEmptyIDOutOfTheReads(t *testing.T) {
+	binDir, logPath := fakeGCBin(t, `case "$*" in
+bd\ query\ status=closed*) printf '[{"id":"","status":"closed"},{"id":"ga-a","status":"closed"}]\n' ;;
+rig\ list*) printf '{"rigs":[]}\n' ;;
+bd\ dep\ list*) printf '[]\n' ;;
+esac
+exit 0
+`)
+	out, err := runCrossRigDeps(t, binDir)
+	if err != nil {
+		t.Fatalf("cross-rig-deps.sh failed: %v\n%s", err, out)
+	}
+	logged, readErr := os.ReadFile(logPath)
+	if readErr != nil {
+		t.Fatalf("read gc log: %v", readErr)
+	}
+	lists := regexp.MustCompile(`(?m)^gc bd dep list .*$`).FindAllString(string(logged), -1)
+	want := "gc bd dep list ga-a --direction=up --type=blocks --json"
+	if len(lists) != 1 || lists[0] != want {
+		t.Fatalf("want one dep list over ga-a alone, got %q", lists)
+	}
+}
+
+// TestCrossRigDepsRemovesItsStderrCaptureWhenKilled pins the trap on the
+// temporary files that hold gc's stderr. The order runner ends an exec order
+// that outlives its timeout with a signal to the order's process group, which
+// can land while gc runs and a capture file exists. The script must remove the
+// file on its way out, not leave one in TMPDIR per killed run.
+func TestCrossRigDepsRemovesItsStderrCaptureWhenKilled(t *testing.T) {
+	for _, tc := range []struct{ name, call string }{
+		{"during the query", `bd\ query\ status=closed*`},
+		{"during the batched read", `bd\ dep\ list\ ga-a\ ga-b*`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The call under test says on fd 3 that it runs, then waits for
+			// the signal.
+			binDir, _ := fakeGCBin(t, `case "$*" in
+`+tc.call+`)
+    printf 'running\n' >&3
+    exec sleep 600
+    ;;
+bd\ query\ status=closed*) printf '[{"id":"ga-a","status":"closed"},{"id":"ga-b","status":"closed"}]\n' ;;
+rig\ list*) printf '{"rigs":[]}\n' ;;
+esac
+exit 0
+`)
+			tmpDir := t.TempDir()
+			running, runningW, err := os.Pipe()
+			if err != nil {
+				t.Fatalf("pipe: %v", err)
+			}
+			defer running.Close() //nolint:errcheck // test cleanup
+			cmd := exec.Command("bash", crossRigDepsScriptPath)
+			cmd.Env = packScriptEnv(binDir, crossRigDepsEnvKeys, []string{"TMPDIR=" + tmpDir})
+			cmd.ExtraFiles = []*os.File{runningW}
+			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			var out bytes.Buffer
+			cmd.Stdout = &out
+			cmd.Stderr = &out
+			startErr := cmd.Start()
+			_ = runningW.Close()
+			if startErr != nil {
+				t.Fatalf("start cross-rig-deps.sh: %v", startErr)
+			}
+			pgid := cmd.Process.Pid
+			exited := make(chan error, 1)
+			go func() { exited <- cmd.Wait() }()
+			// stop kills the group, waits for the script, and fails the test.
+			stop := func(why string) {
+				t.Helper()
+				_ = syscall.Kill(-pgid, syscall.SIGKILL)
+				<-exited
+				t.Fatalf("%s\noutput:\n%s", why, out.String())
+			}
+
+			// A safety deadline only: the read returns as soon as gc runs,
+			// or at EOF when the script ends without reaching it.
+			if err := running.SetReadDeadline(time.Now().Add(5 * time.Minute)); err != nil {
+				stop(fmt.Sprintf("set read deadline: %v", err))
+			}
+			if _, err := bufio.NewReader(running).ReadString('\n'); err != nil {
+				stop(fmt.Sprintf("the gc call under test never ran: %v", err))
+			}
+			if err := syscall.Kill(-pgid, syscall.SIGTERM); err != nil {
+				stop(fmt.Sprintf("signal the script's process group: %v", err))
+			}
+			select {
+			case waitErr := <-exited:
+				if waitErr == nil {
+					t.Fatalf("the signaled script exited 0, want it ended by the signal\noutput:\n%s", out.String())
+				}
+			case <-time.After(5 * time.Minute):
+				stop("the script did not end within 5m of SIGTERM")
+			}
+			entries, err := os.ReadDir(tmpDir)
+			if err != nil {
+				t.Fatalf("read TMPDIR: %v", err)
+			}
+			if len(entries) != 0 {
+				var left []string
+				for _, entry := range entries {
+					left = append(left, entry.Name())
+				}
+				t.Fatalf("killed %s, the script left %q in TMPDIR, want its stderr capture removed", tc.name, left)
+			}
+		})
 	}
 }
