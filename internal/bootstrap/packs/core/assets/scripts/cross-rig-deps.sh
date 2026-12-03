@@ -96,18 +96,30 @@ fi
 # One batched dependents read answers the common case, a lookback where no
 # closed bead has an external dependent, in a single bd call. It does not say
 # which closed bead each dependent hangs off, so when it finds an external
-# dependent (or the batch read fails, as on a bd without multi-id dep list)
-# the per-bead walk below does the conversion.
-# shellcheck disable=SC2086 # one bead id per word, split on purpose
-ALL_DEPS=$(gc bd dep list $CLOSED_IDS --direction=up --type=blocks --json 2>/dev/null) || ALL_DEPS=""
-if [ -n "$ALL_DEPS" ] && printf '%s' "$ALL_DEPS" | jq -e 'type == "array" and all(.[]; ((.id // "") | startswith("external:")) | not)' >/dev/null 2>&1; then
+# dependent the per-bead walk below does the conversion. The walk also runs
+# when the batch read fails (a bd without multi-id dep list, a proxied bd that
+# cannot read one of the ids, or gc refusing a batch that holds a bead the
+# class binding owns) and when it left a bead out: given more than one id, bd
+# skips an id it cannot resolve, or one with no issue, with a
+# "warning: ... (skipped)" line on stderr and still exits 0, an answer that
+# says nothing about that bead's dependents.
+CLOSED_ID_LIST=()
+while IFS= read -r closed_id; do
+    CLOSED_ID_LIST+=("$closed_id")
+done <<< "$CLOSED_IDS"
+BATCH_ERR_FILE=$(mktemp)
+ALL_DEPS=$(gc bd dep list "${CLOSED_ID_LIST[@]}" --direction=up --type=blocks --json 2>"$BATCH_ERR_FILE") || ALL_DEPS=""
+BATCH_SKIPPED=0
+if grep -q '^warning: .* (skipped)$' "$BATCH_ERR_FILE"; then
+    BATCH_SKIPPED=1
+fi
+rm -f "$BATCH_ERR_FILE"
+if [ "$BATCH_SKIPPED" -eq 0 ] && [ -n "$ALL_DEPS" ] && printf '%s' "$ALL_DEPS" | jq -e 'type == "array" and all(.[]; ((.id // "") | startswith("external:")) | not)' >/dev/null 2>&1; then
     exit 0
 fi
 
+# CLOSED_IDS holds no bead of a suspended rig: the filter above took them out.
 while IFS= read -r closed_id; do
-    if [ -n "$SUSPENDED_PREFIXES" ] && printf '%s\n' "$SUSPENDED_PREFIXES" | grep -qxF "${closed_id%%-*}"; then
-        continue
-    fi
     # Find beads that have a blocks dep on this closed issue.
     DEPS=$(gc bd dep list "$closed_id" --direction=up --type=blocks --json 2>/dev/null) || continue
     if [ -z "$DEPS" ] || [ "$DEPS" = "[]" ]; then
