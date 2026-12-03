@@ -872,8 +872,10 @@ const signalClaimPoolRoute = "worker"
 // it, as `gc hook --claim` does (the work bead under assignee, with
 // gc.session_id naming the row, then current_claim_bead_id on the row), so
 // the pass and the effect see the same stamp and only the live-claim veto
-// can find the claim. The bead lives in work, or the sessions store when
-// work is nil, in status; closed closes it after the stamp.
+// can find the claim. The pass's row is the one passRowKey names; the seed
+// row beside it stays unstamped, since a bead's gc.session_id names one
+// session. The bead lives in work, or the sessions store when work is nil,
+// in status; closed closes it after the stamp.
 func claimStampedAtPass(t *testing.T, work beads.Store, status, assignee string) func(*World) {
 	return func(w *World) {
 		t.Helper()
@@ -891,16 +893,34 @@ func claimStampedAtPass(t *testing.T, work beads.Store, status, assignee string)
 				t.Fatal(err)
 			}
 		}
-		for k := range w.Census.Rows {
-			if err := store.SetMetadata(b.ID, beadmeta.SessionIDMetadataKey, k.ID); err != nil {
-				t.Fatal(err)
-			}
-			if err := w.SessionsStore.SetMetadata(k.ID, beadmeta.CurrentClaimBeadIDMetadataKey, b.ID); err != nil {
-				t.Fatal(err)
-			}
+		k := passRowKey(t, w)
+		if err := store.SetMetadata(b.ID, beadmeta.SessionIDMetadataKey, k.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.SessionsStore.SetMetadata(k.ID, beadmeta.CurrentClaimBeadIDMetadataKey, b.ID); err != nil {
+			t.Fatal(err)
 		}
 		w.Census = readCensus(t, gatherNow, censusLegs(rowLeg, w.SessionsStore))
 	}
+}
+
+// passRowKey is the census key of the row admittedBeginOn begins on: the one
+// row named drainRowSessionName. The census also holds the asleep seed row
+// that stampedMem creates, so a hook that writes one row's id into a bead
+// picks this row by name. Taking whichever row a range over the census
+// visits last names the seed row in about one run of eight.
+func passRowKey(t *testing.T, w *World) rowKey {
+	t.Helper()
+	var keys []rowKey
+	for k, row := range w.Census.Rows {
+		if row.Info.SessionName == drainRowSessionName {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) != 1 {
+		t.Fatalf("census rows named %s: %v, want exactly one", drainRowSessionName, keys)
+	}
+	return keys[0]
 }
 
 // TestSignalRefusesAClaimStampedAfterItsWorkRead (v5.10b-2; #7771 review).
