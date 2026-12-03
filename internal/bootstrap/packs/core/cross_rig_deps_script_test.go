@@ -4,6 +4,7 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -199,5 +200,209 @@ exit 0
 	}
 	if strings.Contains(string(logged), "dep list") {
 		t.Fatalf("an empty result must not attempt to walk dependencies, got:\n%s", logged)
+	}
+}
+
+// TestCrossRigDepsSkipsOrderTrackingCloses pins the filter on order-tracking
+// beads. Every order run creates and closes one, so they are nearly all of a
+// busy city's recent closes, and none blocks anything. A lookback holding only
+// tracking closes must cost the query alone: no rig listing, no dependency
+// read.
+func TestCrossRigDepsSkipsOrderTrackingCloses(t *testing.T) {
+	binDir, logPath := fakeGCBin(t, `case "$*" in
+bd\ query\ status=closed*) printf '[{"id":"ga-wisp-1","status":"closed","labels":["exec","order-run:gate-sweep","order-tracking"]},{"id":"ga-wisp-2","status":"closed","labels":["order-tracking"]}]\n' ;;
+esac
+exit 0
+`)
+	out, err := runCrossRigDeps(t, binDir)
+	if err != nil {
+		t.Fatalf("cross-rig-deps.sh failed: %v\n%s", err, out)
+	}
+	logged, readErr := os.ReadFile(logPath)
+	if readErr != nil {
+		t.Fatalf("read gc log: %v", readErr)
+	}
+	if strings.Contains(string(logged), "dep list") || strings.Contains(string(logged), "rig list") {
+		t.Fatalf("order-tracking closes must cost only the query, got:\n%s", logged)
+	}
+}
+
+// TestCrossRigDepsLookbackOfOnlyOrderRecordsCostsTheQueryAlone is the closed
+// set made only of order records, at the size one small deployment measured:
+// about 150 tracking beads closed inside the lookback. The records have the
+// shape `bd query --json` prints for them on bd 1.3.4 (taken from a
+// single-store city): a no-history task labeled order-run:<order> and
+// order-tracking, plus exec-failed when the run failed. Before the filter such
+// a lookback cost a rig listing and one dependency read per record, 151 gc
+// calls on top of the query, each of which starts a bd. It must cost the
+// query alone.
+func TestCrossRigDepsLookbackOfOnlyOrderRecordsCostsTheQueryAlone(t *testing.T) {
+	const records = 150
+	type orderRecord struct {
+		ID          string   `json:"id"`
+		Title       string   `json:"title"`
+		Status      string   `json:"status"`
+		IssueType   string   `json:"issue_type"`
+		CreatedBy   string   `json:"created_by"`
+		ClosedAt    string   `json:"closed_at"`
+		CloseReason string   `json:"close_reason"`
+		Labels      []string `json:"labels"`
+		NoHistory   bool     `json:"no_history"`
+	}
+	orders := []string{"gate-sweep", "beads-health", "order-tracking-sweep", "cross-rig-deps"}
+	closed := make([]orderRecord, 0, records)
+	for i := 0; i < records; i++ {
+		order := orders[i%len(orders)]
+		labels := []string{"order-run:" + order, "order-tracking"}
+		if i%10 == 0 {
+			labels = append([]string{"exec-failed"}, labels...)
+		}
+		closed = append(closed, orderRecord{
+			ID:          fmt.Sprintf("ga-wisp-%03d", i),
+			Title:       "order:" + order,
+			Status:      "closed",
+			IssueType:   "task",
+			CreatedBy:   "controller",
+			ClosedAt:    "2026-01-02T03:04:05Z",
+			CloseReason: "order dispatch completed: tracking bead lifecycle finished",
+			Labels:      labels,
+			NoHistory:   true,
+		})
+	}
+	closedJSON, err := json.Marshal(closed)
+	if err != nil {
+		t.Fatalf("marshal closed set: %v", err)
+	}
+	closedFile := filepath.Join(t.TempDir(), "closed.json")
+	if err := os.WriteFile(closedFile, closedJSON, 0o644); err != nil {
+		t.Fatalf("write closed set: %v", err)
+	}
+
+	binDir, logPath := fakeGCBin(t, `case "$*" in
+bd\ query\ status=closed*) cat '`+closedFile+`' ;;
+esac
+exit 0
+`)
+	out, err := runCrossRigDeps(t, binDir)
+	if err != nil {
+		t.Fatalf("cross-rig-deps.sh failed: %v\n%s", err, out)
+	}
+	if strings.Contains(out, "resolved") {
+		t.Fatalf("order records block nothing, so nothing is resolved, got:\n%s", out)
+	}
+	logged, readErr := os.ReadFile(logPath)
+	if readErr != nil {
+		t.Fatalf("read gc log: %v", readErr)
+	}
+	calls := strings.Split(strings.TrimSpace(string(logged)), "\n")
+	if len(calls) != 1 || !strings.HasPrefix(calls[0], "gc bd query status=closed AND closed>") {
+		t.Fatalf("a lookback of %d order records must cost the query alone, got %d gc calls:\n%s", records, len(calls), logged)
+	}
+}
+
+// TestCrossRigDepsBatchesTheDependentsRead pins the batched read: when no
+// closed bead has an external dependent, one dep list over every closed bead
+// answers the run, and tracking beads are not in it.
+func TestCrossRigDepsBatchesTheDependentsRead(t *testing.T) {
+	binDir, logPath := fakeGCBin(t, `case "$*" in
+bd\ query\ status=closed*) printf '[{"id":"ga-a","status":"closed","labels":["gc:task"]},{"id":"ga-b","status":"closed"},{"id":"ga-wisp-1","status":"closed","labels":["order-tracking"]}]\n' ;;
+rig\ list*) printf '{"rigs":[]}\n' ;;
+bd\ dep\ list*) printf '[{"id":"ga-local-dependent","status":"open"}]\n' ;;
+esac
+exit 0
+`)
+	out, err := runCrossRigDeps(t, binDir)
+	if err != nil {
+		t.Fatalf("cross-rig-deps.sh failed: %v\n%s", err, out)
+	}
+	logged, readErr := os.ReadFile(logPath)
+	if readErr != nil {
+		t.Fatalf("read gc log: %v", readErr)
+	}
+	lists := regexp.MustCompile(`(?m)^gc bd dep list .*$`).FindAllString(string(logged), -1)
+	if len(lists) != 1 || !strings.HasPrefix(lists[0], "gc bd dep list ga-a ga-b --direction=up --type=blocks --json") {
+		t.Fatalf("want one batched dep list over ga-a ga-b, got:\n%s", logged)
+	}
+}
+
+// TestCrossRigDepsWalksEachBeadWhenTheBatchReadFails pins the fallback: a bd
+// that refuses the multi-id read (or any failure of it) leaves the per-bead
+// walk to do the work.
+func TestCrossRigDepsWalksEachBeadWhenTheBatchReadFails(t *testing.T) {
+	binDir, logPath := fakeGCBin(t, `case "$*" in
+bd\ query\ status=closed*) printf '[{"id":"ga-a","status":"closed"},{"id":"ga-b","status":"closed"}]\n' ;;
+rig\ list*) printf '{"rigs":[]}\n' ;;
+bd\ dep\ list\ ga-a\ ga-b*) exit 1 ;;
+bd\ dep\ list\ ga-b*) printf '[{"id":"external:dep-9"}]\n' ;;
+bd\ dep\ list*) printf '[]\n' ;;
+esac
+exit 0
+`)
+	out, err := runCrossRigDeps(t, binDir)
+	if err != nil {
+		t.Fatalf("cross-rig-deps.sh failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "resolved 1 cross-rig dependencies") {
+		t.Fatalf("expected one resolved dependency, got:\n%s", out)
+	}
+	logged, readErr := os.ReadFile(logPath)
+	if readErr != nil {
+		t.Fatalf("read gc log: %v", readErr)
+	}
+	if !strings.Contains(string(logged), "gc bd dep add external:dep-9 external:ga-b --type=related") {
+		t.Fatalf("expected the per-bead walk to convert ga-b's dependent, got:\n%s", logged)
+	}
+}
+
+// TestCrossRigDepsKeepsSuspendedRigOutOfTheBatchedRead pins the suspended-rig
+// filter in front of the batched read. A suspended rig is left cold: any bd
+// read restarts its retired proxy, so a close of one of its beads must not
+// reach the batched dep list. The suspended prefix is listed first among more
+// prefixes than a pipe buffer holds, the shape in which a `printf | grep -q`
+// membership check under pipefail reads a match as a miss: grep exits on the
+// early match while printf is still writing, and printf's SIGPIPE fails the
+// pipeline.
+func TestCrossRigDepsKeepsSuspendedRigOutOfTheBatchedRead(t *testing.T) {
+	type rigRow struct {
+		Name      string `json:"name"`
+		Suspended bool   `json:"suspended"`
+		Prefix    string `json:"prefix"`
+	}
+	rigs := []rigRow{{Name: "parked-first", Suspended: true, Prefix: "ga"}}
+	for i := 0; i < 3000; i++ {
+		rigs = append(rigs, rigRow{
+			Name:      fmt.Sprintf("parked-%04d", i),
+			Suspended: true,
+			Prefix:    fmt.Sprintf("parked-rig-prefix-%04d-%020d", i, i),
+		})
+	}
+	rigJSON, err := json.Marshal(map[string][]rigRow{"rigs": rigs})
+	if err != nil {
+		t.Fatalf("marshal rig list: %v", err)
+	}
+	rigListFile := filepath.Join(t.TempDir(), "rig-list.json")
+	if err := os.WriteFile(rigListFile, rigJSON, 0o644); err != nil {
+		t.Fatalf("write rig list: %v", err)
+	}
+
+	binDir, logPath := fakeGCBin(t, `case "$*" in
+bd\ query\ status=closed*) printf '[{"id":"ga-parked","status":"closed"},{"id":"hq-live","status":"closed"}]\n' ;;
+rig\ list*) cat '`+rigListFile+`' ;;
+bd\ dep\ list*) printf '[]\n' ;;
+esac
+exit 0
+`)
+	out, err := runCrossRigDeps(t, binDir)
+	if err != nil {
+		t.Fatalf("cross-rig-deps.sh failed: %v\n%s", err, out)
+	}
+	logged, readErr := os.ReadFile(logPath)
+	if readErr != nil {
+		t.Fatalf("read gc log: %v", readErr)
+	}
+	lists := regexp.MustCompile(`(?m)^gc bd dep list .*$`).FindAllString(string(logged), -1)
+	want := "gc bd dep list hq-live --direction=up --type=blocks --json"
+	if len(lists) != 1 || lists[0] != want {
+		t.Fatalf("want one batched dep list over hq-live alone (ga is suspended), got %q", lists)
 	}
 }
