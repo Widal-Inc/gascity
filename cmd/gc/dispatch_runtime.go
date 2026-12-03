@@ -137,7 +137,9 @@ var (
 // followSleepDuration returns the sleep interval the --follow loop should use
 // before its next drain, given how many consecutive idle sweeps have passed.
 // The idle sweep count doubles the base interval on each step, capped at
-// workflowServeMaxIdleSleep. Fixes gastownhall/gascity#1028.
+// workflowServeMaxIdleSleep. From workflowServeDeepIdleThreshold consecutive
+// idle sweeps on, it returns workflowServeDeepIdleSleep instead, or
+// workflowServeMaxIdleSleep when that is longer. Fixes gastownhall/gascity#1028.
 func followSleepDuration(idleSweeps int) time.Duration {
 	if idleSweeps <= 0 {
 		return workflowServeWakeSweepInterval
