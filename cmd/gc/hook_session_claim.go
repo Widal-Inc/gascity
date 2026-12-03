@@ -29,6 +29,10 @@ type claimBackChannel struct {
 	// cfg is the city's config, nil when it did not load. It names the forms
 	// a session's claims are assigned under (claimOwnAssignees).
 	cfg *config.City
+	// cfgErr is why cfg did not load, nil when it did. The forms config names
+	// are then missing from a session's identities, so a claim assigned under
+	// one of them cannot be told from a hand-off (doHookCurrent).
+	cfgErr error
 	// claimed reads a claimed bead by id from whichever store of the city holds
 	// it; beads.ErrNotFound when none does.
 	claimed func(id string) (beads.Bead, error)
@@ -44,7 +48,9 @@ type claimBackChannel struct {
 // back nothing forever. The no-refresh config loader matches the other
 // hook-path roots (cmd_prime.go's persistPrimeHookProviderSessionKey): this
 // runs on every claim, and a nil cfg leaves cliSessionStore identity to the
-// input store.
+// input store. A config that does not load therefore fails nothing here; its
+// error is kept (cfgErr) for the reader that judges a claim by the forms
+// config names.
 //
 // The claimed bead is read on the one-shot plane's by-id path, the one `gc
 // wait` reads its dependencies through (loadWaitDependencyBead): the class
@@ -59,10 +65,11 @@ func openClaimBackChannel() (claimBackChannel, error) {
 	if err != nil {
 		return claimBackChannel{}, err
 	}
-	cfg, _ := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
+	cfg, cfgErr := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
 	return claimBackChannel{
 		sessions: cliSessionFrontDoor(store, cfg, cityPath),
 		cfg:      cfg,
+		cfgErr:   cfgErr,
 		claimed: func(id string) (beads.Bead, error) {
 			return loadWaitDependencyBead(cityPath, store, id)
 		},
