@@ -530,6 +530,31 @@ func TestManagerStartMintsBeforeStart(t *testing.T) {
 	}
 }
 
+// TestManagerStartLeavesTheControllerStartStamp: a Manager start, the CLI's
+// own start in a city with no controller or the API's, mints the next
+// generation and leaves ControllerStartGenerationKey as a controller's
+// PreWake wrote it, so a row a controller started reads as one only until
+// such a start runs it again (StartedByController).
+func TestManagerStartLeavesTheControllerStartStamp(t *testing.T) {
+	store := openLeaseStore(t, t.TempDir())
+	b := mintRow(t, store, ControllerStartGenerationKey, "3")
+	if before := rowMeta(t, store, b.ID); !StartedByController(before) {
+		t.Fatalf("fixture row %v: want one a controller started", before)
+	}
+	sp := &mintSeeingProvider{Fake: runtime.NewFake(), store: store, id: b.ID}
+	mgr := newTestManager(t, store, sp)
+	if err := mgr.Start(context.Background(), testActor(mgr, ActorOperator), b.ID, "claude", runtime.Config{}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	after := rowMeta(t, store, b.ID)
+	if after["generation"] != "4" || after[ControllerStartGenerationKey] != "3" {
+		t.Fatalf("row after a Manager start = %v, want generation 4 and %s left at 3", after, ControllerStartGenerationKey)
+	}
+	if StartedByController(after) {
+		t.Fatalf("row %v: a Manager start ran it since a controller's, want not StartedByController", after)
+	}
+}
+
 // livenessRacingProvider is a mintSeeingProvider whose fresh liveness read
 // runs race once: a write that lands after a start read its row under the
 // lease and before its mint.
