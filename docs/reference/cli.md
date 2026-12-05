@@ -5174,7 +5174,7 @@ gc session wait [session-id-or-alias] [flags]
 | `--any` | bool |  | wake when any watched bead closes (default: all) |
 | `--note` | string |  | reminder text delivered when the wait is satisfied |
 | `--on-beads` | stringSlice |  | bead IDs to watch |
-| `--sleep` | bool |  | set wait hold so the session can drain to sleep |
+| `--sleep` | bool |  | set wait hold so the session can drain to sleep; needs a managed controller unless the session waits for itself |
 
 ## gc session wake
 
