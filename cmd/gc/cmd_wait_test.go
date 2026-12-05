@@ -3173,6 +3173,147 @@ prefix = "fe"
 	}
 }
 
+// TestSessionWaitSleepAllowed pins who may write a --sleep wait hold: any
+// session where a managed controller answers, and where none does only a
+// session that waits for itself, whose controller then runs elsewhere.
+func TestSessionWaitSleepAllowed(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		managed       bool
+		callerID      string
+		wantAllowed   bool
+		wantElsewhere bool
+	}{
+		{name: "managed, another session", managed: true, callerID: "gc-2", wantAllowed: true},
+		{name: "managed, the session itself", managed: true, callerID: "gc-1", wantAllowed: true},
+		{name: "no controller here, the session itself", callerID: "gc-1", wantAllowed: true, wantElsewhere: true},
+		{name: "no controller here, the session itself padded", callerID: " gc-1\n", wantAllowed: true, wantElsewhere: true},
+		{name: "no controller here, another session", callerID: "gc-2"},
+		{name: "no controller here, no calling session"},
+	} {
+		allowed, elsewhere := sessionWaitSleepAllowed(tc.managed, "gc-1", tc.callerID)
+		if allowed != tc.wantAllowed || elsewhere != tc.wantElsewhere {
+			t.Errorf("%s: sessionWaitSleepAllowed = (%v, %v), want (%v, %v)", tc.name, allowed, elsewhere, tc.wantAllowed, tc.wantElsewhere)
+		}
+	}
+}
+
+// TestCmdSessionWaitSleepForItselfWhereNoControllerAnswers runs gc session
+// wait --sleep as a session in a box an exec runtime made runs it: the box's
+// gc works on a copy of the city, with no controller, supervisor or
+// worker-site descriptor, while the controller that started the session runs
+// on another machine. A wait for another session is refused before anything
+// is written. The session's own wait and its hold are written, and the poke
+// that finds no controller is a notice.
+func TestCmdSessionWaitSleepForItselfWhereNoControllerAnswers(t *testing.T) {
+	clearGCEnv(t)
+	setWaitTestFileBeads(t)
+	resetControlPlaneForTest(t)
+	countSocketDials(t)
+	prevCityFlag, prevRigFlag := cityFlag, rigFlag
+	cityFlag = ""
+	rigFlag = ""
+	t.Cleanup(func() {
+		cityFlag = prevCityFlag
+		rigFlag = prevRigFlag
+	})
+
+	cityPath := shortSocketTempDir(t, "gc-box-city-")
+	cityToml := `[workspace]
+name = "box-city"
+
+[beads]
+provider = "file"
+`
+	if err := os.WriteFile(filepath.Join(cityPath, "city.toml"), []byte(cityToml), 0o644); err != nil {
+		t.Fatalf("WriteFile(city.toml): %v", err)
+	}
+	t.Setenv("GC_CITY", cityPath)
+	if cityUsesManagedReconciler(cityPath) {
+		t.Fatal("fixture: a controller or supervisor answers for the box's city")
+	}
+
+	store, err := openCityStoreAt(cityPath)
+	if err != nil {
+		t.Fatalf("openCityStoreAt: %v", err)
+	}
+	newSession := func(name string) beads.Bead {
+		t.Helper()
+		b, err := store.Create(beads.Bead{
+			Title:  name + " session",
+			Type:   sessionBeadType,
+			Labels: []string{sessionBeadLabel},
+			Metadata: map[string]string{
+				"session_name":       name,
+				"continuation_epoch": "1",
+			},
+		})
+		if err != nil {
+			t.Fatalf("create session bead %s: %v", name, err)
+		}
+		return b
+	}
+	self := newSession("worker")
+	other := newSession("worker-2")
+	dep, err := store.Create(beads.Bead{Title: "blocking work"})
+	if err != nil {
+		t.Fatalf("create dep bead: %v", err)
+	}
+	t.Setenv("GC_SESSION_ID", self.ID)
+
+	var stdout, stderr bytes.Buffer
+	if code := cmdSessionWait([]string{other.ID}, []string{dep.ID}, false, "until the work lands", true, &stdout, &stderr); code == 0 {
+		t.Fatalf("cmdSessionWait --sleep for another session = 0, want a refusal; stdout=%q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), sessionWaitSleepRefusal) {
+		t.Fatalf("stderr = %q, want the --sleep refusal", stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if code := cmdSessionWait(nil, []string{dep.ID}, false, "until the work lands", true, &stdout, &stderr); code != 0 {
+		t.Fatalf("cmdSessionWait --sleep for itself = %d, want 0; stderr=%q", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "draining to sleep") {
+		t.Fatalf("stdout = %q, want the sleep confirmation", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), sessionWaitControllerElsewhereNotice) || strings.Contains(stderr.String(), "poking controller") {
+		t.Fatalf("stderr = %q, want the controller-elsewhere notice and no poke failure", stderr.String())
+	}
+
+	reloaded, err := openCityStoreAt(cityPath)
+	if err != nil {
+		t.Fatalf("openCityStoreAt(reload): %v", err)
+	}
+	refused, err := reloaded.ListByLabel("session:"+other.ID, 0)
+	if err != nil {
+		t.Fatalf("ListByLabel(refused session's waits): %v", err)
+	}
+	if len(refused) != 0 {
+		t.Fatalf("refused session's wait count = %d, want 0", len(refused))
+	}
+	if got := mustGetBead(t, reloaded, other.ID).Metadata["wait_hold"]; got != "" {
+		t.Fatalf("refused session's wait_hold = %q, want none", got)
+	}
+	waits, err := reloaded.ListByLabel("session:"+self.ID, 0)
+	if err != nil {
+		t.Fatalf("ListByLabel(session's waits): %v", err)
+	}
+	if len(waits) != 1 {
+		t.Fatalf("session's wait count = %d, want 1", len(waits))
+	}
+	if got := waits[0].Metadata["state"]; got != waitStatePending {
+		t.Fatalf("wait state = %q, want %q", got, waitStatePending)
+	}
+	updated := mustGetBead(t, reloaded, self.ID)
+	if updated.Metadata["wait_hold"] != "true" {
+		t.Fatalf("wait_hold = %q, want true", updated.Metadata["wait_hold"])
+	}
+	if updated.Metadata["sleep_intent"] != "wait-hold" {
+		t.Fatalf("sleep_intent = %q, want wait-hold", updated.Metadata["sleep_intent"])
+	}
+}
+
 // The session and the wait are the same in every row below; only the dependency
 // and the store frame vary, which is what those rows are about.
 const (
