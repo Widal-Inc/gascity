@@ -399,13 +399,23 @@ controller, supervisor or worker site answers (`cityUsesManagedReconciler`
 is false), and its pokes dial sockets nobody listens on.
 
 `gc session wait --sleep` accepts a wait that the session registers for
-itself there, its `GC_SESSION_ID` naming the target
-(`sessionWaitSleepAllowed`): a controller started that session, so one acts
-on its hold. The wait and the hold are written first, and a poke that then
-fails is a notice (`sessionWaitControllerElsewhereNotice`), as on a worker
-site. A `--sleep` wait for any other session still needs a managed
-controller where `gc` runs, and is refused before anything is written
-(SESSION-START-029).
+itself there, its `GC_SESSION_ID` being the target's id, only while a
+controller started the incarnation that runs (`sessionWaitSleepAllowed`).
+The proof is on the session row, not in the box: a controller's start
+stamps the generation it starts (`controller_start_generation`, which
+`session.PreWakePatch` writes and no Manager start does), and
+`session.StartedByController` holds while that names the row's generation.
+That controller acts on the hold. `GC_SESSION_ID` alone proves nothing: in
+a city that is not registered and has no controller, `gc` starts sessions
+in its own process with the same identity environment, and nothing would
+act on their holds, so their self-waits are refused. So are those of a
+session the API started in its own process, or one a controller started
+before the stamp existed, until a controller's start runs it again. The
+accepted wait and
+its hold are written first, and a poke that then fails is a notice
+(`sessionWaitControllerElsewhereNotice`), as on a worker site. A `--sleep`
+wait for any other session still needs a managed controller where `gc`
+runs. Every refusal comes before anything is written (SESSION-START-029).
 
 ## Injected lookups
 
