@@ -54,41 +54,53 @@ type sessionWaitDeps struct {
 	createdBySession string
 	pokeController   func() error
 
-	// controllerElsewhere is set for a --sleep wait that a session registers
-	// for itself where no controller answers (sessionWaitSleepAllowed). A
-	// poke that fails then reports a notice, as on a worker site: the wait
-	// and its hold are in the store, and the controller that started the
-	// session acts on them at its next reconcile.
+	// controllerElsewhere is set for a --sleep wait that a session a
+	// controller started registers for itself where no controller answers
+	// (sessionWaitSleepAllowed). A poke that fails then reports a notice, as
+	// on a worker site: the wait and its hold are in the store, for that
+	// controller.
 	controllerElsewhere bool
 }
 
 // sessionWaitSleepRefusal is gc session wait's refusal of a --sleep wait
 // that no controller would act on, printed before anything is written.
-const sessionWaitSleepRefusal = "gc session wait: a managed controller must be running when --sleep is used, unless the session waits for itself"
+const sessionWaitSleepRefusal = "gc session wait: a managed controller must be running when --sleep is used"
 
 // sessionWaitControllerElsewhereNotice is gc session wait's notice for a
-// failed poke after a --sleep wait that a session registered for itself
-// where no controller answers (sessionWaitDeps.controllerElsewhere).
-const sessionWaitControllerElsewhereNotice = "no controller or supervisor answers here; the controller that started this session acts on its wait hold at its next reconcile"
+// failed poke after a --sleep wait that a session a controller started
+// registered for itself where no controller answers
+// (sessionWaitDeps.controllerElsewhere).
+const sessionWaitControllerElsewhereNotice = "no controller or supervisor answers here; the wait and its hold are left in the city's store for the controller that started this session"
 
 // sessionWaitSleepAllowed reports whether gc session wait --sleep may write a
-// wait hold for sessionID, and whether the controller that acts on it is one
-// that does not answer where gc runs. A hold is written only where a
+// wait hold for session sessionID, and whether the controller that acts on it
+// is one that does not answer where gc runs. A hold is written only where a
 // controller acts on it: managed reports one for the city (a worker site, a
-// controller that answers, or a registered city whose supervisor runs). A
-// session that waits for itself (callerID, the caller's GC_SESSION_ID, names
-// sessionID) is the exception: a controller started that session, so one
-// acts on its hold even where none answers. That is a box an exec runtime
-// made, whose gc works on a copy of the city while the controller runs on
-// another machine.
-func sessionWaitSleepAllowed(managed bool, sessionID, callerID string) (allowed, elsewhere bool) {
-	if managed {
-		return true, false
+// controller that answers, or a registered city whose supervisor runs).
+// Where none answers, only a session that waits for itself (callerID, the
+// caller's GC_SESSION_ID, is sessionID) may, and only while a controller
+// started the incarnation that runs (sessionpkg.StartedByController over the
+// metadata row returns): that controller acts on its hold, though it answers
+// on another machine. That is a session in a box an exec runtime made, whose
+// gc works on a copy of the city. A session that gc started in its own
+// process, in a city with no controller, is refused: nothing would act on
+// its hold. row is read only for a session that waits for itself where no
+// controller answers, and its error is returned.
+func sessionWaitSleepAllowed(managed bool, sessionID, callerID string, row func() (map[string]string, error)) (allowed, elsewhere bool, err error) {
+	switch {
+	case managed:
+		return true, false, nil
+	case callerID == "" || callerID != sessionID:
+		return false, false, nil
 	}
-	if id := strings.TrimSpace(callerID); id != "" && id == sessionID {
-		return true, true
+	meta, err := row()
+	if err != nil {
+		return false, false, err
 	}
-	return false, false
+	if !sessionpkg.StartedByController(meta) {
+		return false, false, nil
+	}
+	return true, true, nil
 }
 
 type waitDependencyReader interface {
@@ -229,7 +241,7 @@ func newSessionWaitCmd(stdout, stderr io.Writer) *cobra.Command {
 	cmd.Flags().StringSliceVar(&depIDs, "on-beads", nil, "bead IDs to watch")
 	cmd.Flags().BoolVar(&matchAny, "any", false, "wake when any watched bead closes (default: all)")
 	cmd.Flags().StringVar(&note, "note", "", "reminder text delivered when the wait is satisfied")
-	cmd.Flags().BoolVar(&sleep, "sleep", false, "set wait hold so the session can drain to sleep; needs a managed controller unless the session waits for itself")
+	cmd.Flags().BoolVar(&sleep, "sleep", false, "set wait hold so the session can drain to sleep; needs a managed controller, unless a session a controller started waits for itself")
 	return cmd
 }
 
@@ -347,11 +359,12 @@ func cmdSessionWait(args, depIDs []string, matchAny bool, note string, sleep boo
 	if store == nil {
 		return code
 	}
-	target := ""
+	// The calling session, read once: the default target, the wait's creator
+	// and, compared as it is, the --sleep self-wait check.
+	callerID := os.Getenv("GC_SESSION_ID")
+	target := callerID
 	if len(args) > 0 {
 		target = args[0]
-	} else {
-		target = os.Getenv("GC_SESSION_ID")
 	}
 	if target == "" {
 		fmt.Fprintln(stderr, "gc session wait: session not specified (pass an ID/name or set $GC_SESSION_ID)") //nolint:errcheck
@@ -381,7 +394,14 @@ func cmdSessionWait(args, depIDs []string, matchAny bool, note string, sleep boo
 	}
 	controllerElsewhere := false
 	if sleep {
-		allowed, elsewhere := sessionWaitSleepAllowed(cityUsesManagedReconciler(cityPath), sessionID, os.Getenv("GC_SESSION_ID"))
+		allowed, elsewhere, err := sessionWaitSleepAllowed(cityUsesManagedReconciler(cityPath), sessionID, callerID, func() (map[string]string, error) {
+			_, row, err := sessFront.GetPersistedResponse(sessionID)
+			return row.Metadata, err
+		})
+		if err != nil {
+			fmt.Fprintf(stderr, "gc session wait: %v\n", err) //nolint:errcheck
+			return 1
+		}
 		if !allowed {
 			fmt.Fprintln(stderr, sessionWaitSleepRefusal) //nolint:errcheck
 			return 1
@@ -395,7 +415,7 @@ func cmdSessionWait(args, depIDs []string, matchAny bool, note string, sleep boo
 		sessions:         sessFront,
 		dependencies:     dependencies,
 		now:              time.Now,
-		createdBySession: os.Getenv("GC_SESSION_ID"),
+		createdBySession: callerID,
 		pokeController: func() error {
 			resolvedCityPath, err := resolveCity()
 			if err != nil {

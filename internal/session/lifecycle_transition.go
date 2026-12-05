@@ -216,6 +216,25 @@ func RequestWakePatch(reason string, now time.Time) MetadataPatch {
 	}
 }
 
+// ControllerStartGenerationKey records the generation a controller's start
+// minted. PreWakePatch, which both reconcilers write before they start a
+// runtime, stamps it beside generation; no other start writes it. A Manager
+// start (the CLI's own start in a city with no controller, or the API's)
+// mints the next generation and leaves the key as it was, so a row's running
+// incarnation is a controller's only while the key names the row's generation
+// (StartedByController).
+const ControllerStartGenerationKey = "controller_start_generation"
+
+// StartedByController reports whether a controller's start minted the
+// incarnation the session row's metadata meta records: its
+// ControllerStartGenerationKey names its generation. A row no controller
+// started, one a Manager start has started again since, and one with no
+// generation report false.
+func StartedByController(meta map[string]string) bool {
+	generation := strings.TrimSpace(meta["generation"])
+	return generation != "" && strings.TrimSpace(meta[ControllerStartGenerationKey]) == generation
+}
+
 // PreWakePatchInput records the metadata transition for a concrete runtime
 // wake attempt. The caller computes generation, token, and continuation epoch;
 // the patch owns keeping all persisted lifecycle fields consistent for that
@@ -247,6 +266,9 @@ type PreWakePatchInput struct {
 // sets pending_create_claim stamps a fresh marker in the same write, so a
 // caller that carries the marker only while the claim is held always carries
 // the start of the current episode. A marker that does not parse is replaced.
+//
+// The patch stamps ControllerStartGenerationKey with the generation it
+// writes: only a controller writes this patch.
 func PreWakePatch(input PreWakePatchInput) MetadataPatch {
 	startedAt := input.Now.UTC().Format(time.RFC3339) // every caller passes Now (R12: no clock fallback)
 	if episode := strings.TrimSpace(input.EpisodePendingCreateStartedAt); episode != "" {
@@ -264,6 +286,7 @@ func PreWakePatch(input PreWakePatchInput) MetadataPatch {
 		"last_woke_at":               input.Now.UTC().Format(time.RFC3339),
 		"sleep_reason":               input.SleepReason,
 		"generation":                 fmt.Sprintf("%d", input.Generation),
+		ControllerStartGenerationKey: fmt.Sprintf("%d", input.Generation),
 		"wake_request":               "",
 		"wake_requested_at":          "",
 	}
