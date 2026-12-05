@@ -3233,13 +3233,14 @@ provider = "file"
 		t.Fatal("fixture: a controller or supervisor answers for the box's city")
 	}
 
-	store, err := openCityStoreAt(cityPath)
-	if err != nil {
-		t.Fatalf("openCityStoreAt: %v", err)
-	}
+	// The session rows and their waits are session-class beads: the fixture
+	// seeds and reads them through the session-class store, as cmdSessionWait
+	// does (cliSessionStore), and the dependency through the work store.
+	work := openCityWorkStoreForTest(t, cityPath)
+	sessions := cliSessionStore(work, nil, cityPath)
 	newSession := func(name string) beads.Bead {
 		t.Helper()
-		b, err := store.Create(beads.Bead{
+		b, err := sessions.Create(beads.Bead{
 			Title:  name + " session",
 			Type:   sessionBeadType,
 			Labels: []string{sessionBeadLabel},
@@ -3255,7 +3256,7 @@ provider = "file"
 	}
 	self := newSession("worker")
 	other := newSession("worker-2")
-	dep, err := store.Create(beads.Bead{Title: "blocking work"})
+	dep, err := work.Create(beads.Bead{Title: "blocking work"})
 	if err != nil {
 		t.Fatalf("create dep bead: %v", err)
 	}
@@ -3281,10 +3282,7 @@ provider = "file"
 		t.Fatalf("stderr = %q, want the controller-elsewhere notice and no poke failure", stderr.String())
 	}
 
-	reloaded, err := openCityStoreAt(cityPath)
-	if err != nil {
-		t.Fatalf("openCityStoreAt(reload): %v", err)
-	}
+	reloaded := openCitySessionStoreForTest(t, cityPath)
 	refused, err := reloaded.ListByLabel("session:"+other.ID, 0)
 	if err != nil {
 		t.Fatalf("ListByLabel(refused session's waits): %v", err)
