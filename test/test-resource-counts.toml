@@ -2178,6 +2178,11 @@ resource = "fixed_sleep"
 calls = 1
 
 [[count]]
+path = "internal/bootstrap/packs/core/cross_rig_deps_script_test.go"
+resource = "subprocess"
+calls = 1
+
+[[count]]
 path = "internal/bootstrap/packs/core/escalate_script_test.go"
 resource = "subprocess"
 calls = 1
