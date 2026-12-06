@@ -345,7 +345,10 @@ func bdStoreForRig(rigDir, cityPath string, cfg *config.City, knownPrefix ...str
 func bdStoreOptionsForCityConfig(cityPath string, cfg *config.City) []beads.BdStoreOption {
 	opts := bdStoreOptionsForConfig(cfg)
 	return append(opts, beads.WithBdStoreEphemeralListProbe(func() (bool, error) {
-		bin, err := workspacePinnedBdBinary(cityPath)
+		// Managed runners accept an ambient bd when workspace PATH has no
+		// pin. Probe that same executable; externally bound city runners
+		// retain their strict workspace validation before reading data.
+		bin, err := workspacePinnedBdBinaryOptional(cityPath)
 		if err != nil {
 			return false, err
 		}
