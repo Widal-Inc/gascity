@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"log"
+	"maps"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -78,6 +79,14 @@ type SessionRequest struct {
 	// that is not alive moves there rather than start in the directory its
 	// last binding recorded (poolSeatBindingPatch).
 	NameRefused bool
+	// YieldTo names the pool this request's session yields its place to, or
+	// is "". markPoolYield sets it on the concrete requests of a pool that
+	// holds more than its fair share of a full workspace or rig cap while
+	// another pool's work has waited for a place longer than poolYieldWait.
+	// The binding writes it to the session row (withPoolYieldMark), and
+	// `gc hook --claim` then gives the session no new routed work, so its
+	// place comes free once its own work is done.
+	YieldTo string
 }
 
 func beadPriority(b beads.Bead) int {
@@ -609,6 +618,7 @@ func computePoolDesiredStatesParkedAt(
 	// slots explicitly before anonymous creates are materialized. Freshly
 	// completed sessions also establish a short-lived demand floor so a sibling
 	// startup is not drained merely because another worker claimed first.
+	var shares []poolNewDemandShare
 	for i := range cfg.Agents {
 		agent := &cfg.Agents[i]
 		if agent.Suspended {
@@ -643,42 +653,302 @@ func computePoolDesiredStatesParkedAt(
 				inFlightFloor++
 			}
 		}
-		effectiveDemand := max(scaleCount, len(protected), inFlightFloor)
-		newCount := capNewDemandCount(limits, usage, floorReservations, agent, effectiveDemand)
-		recordNewDemandCapTrace(trace, template, agent, limits, usage, effectiveDemand, newCount)
-		concreteLimit := concreteNestedCapLimit(limits, usage, template, newCount, effectiveDemand, len(protected)+len(inFlight))
-		protectedCount := minInt(len(protected), concreteLimit)
-		inFlightCount := minInt(len(inFlight), concreteLimit-protectedCount)
-		reusedCount := protectedCount + inFlightCount
-		selectedConcrete := make([]SessionRequest, 0, reusedCount)
-		selectedConcrete = append(selectedConcrete, protected[:protectedCount]...)
-		selectedConcrete = append(selectedConcrete, inFlight[:inFlightCount]...)
 		demand := scaleCheckDemand[template]
-		selectedConcrete, residualWorkBeadIDs := allocateScaleDemandToConcrete(demand, selectedConcrete)
-		if scaleCount > 0 && len(protected)+len(inFlight) > 0 && trace != nil {
-			trace.RecordDecision(TraceSitePoolInFlightReuse, TraceReasonInFlightReuse, TraceOutcomeAccepted, template, "", traceRecordPayload{
-				"scale_check":   scaleCount,
-				"in_flight":     len(inFlight),
-				"protected":     len(protected),
-				"reused":        reusedCount,
-				"anonymous_new": max(0, newCount-reusedCount),
-			})
+		shares = append(shares, poolNewDemandShare{
+			agent:           agent,
+			template:        template,
+			scaleCount:      scaleCount,
+			protected:       protected,
+			inFlight:        inFlight,
+			effectiveDemand: max(scaleCount, len(protected), inFlightFloor),
+			demand:          demand,
+			oldestWork:      demand.oldestCreatedAt(),
+			unresolved:      limits.agentRigUnresolved[template],
+		})
+	}
+	// A template whose rig does not resolve takes no new place and keeps only
+	// the concrete sessions its own agent cap allows (concreteNestedCapLimit),
+	// so its share is settled before the free places are given out.
+	for i := range shares {
+		share := &shares[i]
+		if !share.unresolved {
+			continue
 		}
-		for _, req := range selectedConcrete {
-			allRequests = append(allRequests, req)
-			usage.accept(req, limits)
-		}
-		for j := 0; j < newCount-reusedCount; j++ {
-			req := SessionRequest{Template: template, Tier: "new"}
-			if len(residualWorkBeadIDs) > j {
-				req = requestWithScaleDemandProvenance(req, demand, residualWorkBeadIDs[j])
-			}
+		share.materialize(limits, usage, trace)
+		for _, req := range share.requests {
 			allRequests = append(allRequests, req)
 			usage.accept(req, limits)
 		}
 	}
+	// The other templates share the free places of the workspace and rig
+	// caps one at a time, fewest places held first (givePoolNewDemandPlaces).
+	// The order of cfg.Agents decides nothing.
+	order := givePoolNewDemandPlaces(shares, limits, usage, floorReservations)
+	for i := range shares {
+		if !shares[i].unresolved {
+			shares[i].materialize(limits, usage, trace)
+		}
+	}
+	// The requests join in the order their places were given, so a cap
+	// applyNestedCaps still finds binding drops the place given last.
+	emitted := make([]int, len(shares))
+	for _, i := range order {
+		req := shares[i].requests[emitted[i]]
+		emitted[i]++
+		allRequests = append(allRequests, req)
+		usage.accept(req, limits)
+	}
+	for i := range shares {
+		share := &shares[i]
+		recordNewDemandCapTrace(trace, share.template, share.agent, limits, usage, share.effectiveDemand, share.places)
+	}
+	markPoolYield(allRequests, shares, limits, usage, floorReservations, decisionTime, trace)
 
 	return withParkedRequests(applyNestedCaps(cfg, allRequests, aliasHeldTemplates, trace), parkedRequests)
+}
+
+// poolNewDemandShare is one template's new demand in a pass: what it wants
+// and how many places it is given.
+type poolNewDemandShare struct {
+	agent      *config.Agent
+	template   string
+	scaleCount int
+	// protected and inFlight are the template's sessions that already exist
+	// for new demand (poolNewDemandRequests). They take its first places.
+	protected []SessionRequest
+	inFlight  []SessionRequest
+	// effectiveDemand is how many places the template wants.
+	effectiveDemand int
+	demand          scaleCheckDemand
+	// oldestWork is when the oldest work bead its demand names was created,
+	// or zero when the demand knows the time of none.
+	oldestWork time.Time
+	// unresolved marks a template whose rig does not resolve: it takes no
+	// new place (capNewDemandCount) and keeps only its concrete sessions.
+	unresolved bool
+	// places is how many places the pass gives the template.
+	places int
+	// requests are the template's requests for its places, set by
+	// materialize: its reused concrete sessions first, then anonymous new.
+	requests []SessionRequest
+}
+
+// materialize turns the share's places into requests: its protected, then
+// its in-flight sessions, each rebound to the work the demand names
+// (allocateScaleDemandToConcrete), then an anonymous new request for each
+// place left. usage is read only for an unresolved template's concrete bound
+// (concreteNestedCapLimit).
+func (s *poolNewDemandShare) materialize(limits nestedCapLimits, usage nestedCapUsage, trace *sessionReconcilerTraceCycle) {
+	newCount := s.places
+	concreteLimit := concreteNestedCapLimit(limits, usage, s.template, newCount, s.effectiveDemand, len(s.protected)+len(s.inFlight))
+	protectedCount := minInt(len(s.protected), concreteLimit)
+	inFlightCount := minInt(len(s.inFlight), concreteLimit-protectedCount)
+	reusedCount := protectedCount + inFlightCount
+	selectedConcrete := make([]SessionRequest, 0, reusedCount)
+	selectedConcrete = append(selectedConcrete, s.protected[:protectedCount]...)
+	selectedConcrete = append(selectedConcrete, s.inFlight[:inFlightCount]...)
+	selectedConcrete, residualWorkBeadIDs := allocateScaleDemandToConcrete(s.demand, selectedConcrete)
+	if s.scaleCount > 0 && len(s.protected)+len(s.inFlight) > 0 && trace != nil {
+		trace.RecordDecision(TraceSitePoolInFlightReuse, TraceReasonInFlightReuse, TraceOutcomeAccepted, s.template, "", traceRecordPayload{
+			"scale_check":   s.scaleCount,
+			"in_flight":     len(s.inFlight),
+			"protected":     len(s.protected),
+			"reused":        reusedCount,
+			"anonymous_new": max(0, newCount-reusedCount),
+		})
+	}
+	s.requests = selectedConcrete
+	for j := 0; j < newCount-reusedCount; j++ {
+		req := SessionRequest{Template: s.template, Tier: "new"}
+		if len(residualWorkBeadIDs) > j {
+			req = requestWithScaleDemandProvenance(req, s.demand, residualWorkBeadIDs[j])
+		}
+		s.requests = append(s.requests, req)
+	}
+}
+
+// givePoolNewDemandPlaces gives the free places of the workspace and rig caps
+// to the shares that want one, one place at a time, and returns the index of
+// the share each place went to, in the order given. usage is what the
+// sessions that hold claimed work (and any unresolved template's sessions)
+// already take; it is not changed. Each place goes to the share that
+// poolShareGoesFirst puts first among those that still want one and that its
+// own agent cap, its rig cap and the workspace cap still allow, net of the
+// floors reserved for other templates (capNewDemandCount). The order of
+// cfg.Agents decides nothing, so no template wins every free place because it
+// is declared first.
+func givePoolNewDemandPlaces(shares []poolNewDemandShare, limits nestedCapLimits, usage nestedCapUsage, floors nestedCapFloorReservations) []int {
+	counting := usage.clone()
+	var order []int
+	for {
+		next := -1
+		for i := range shares {
+			share := &shares[i]
+			if share.unresolved || share.places >= share.effectiveDemand {
+				continue
+			}
+			if capNewDemandCount(limits, counting, floors, share.agent, 1) < 1 {
+				continue
+			}
+			if next < 0 || poolShareGoesFirst(share, &shares[next], counting) {
+				next = i
+			}
+		}
+		if next < 0 {
+			return order
+		}
+		shares[next].places++
+		counting.accept(SessionRequest{Template: shares[next].template, Tier: "new"}, limits)
+		order = append(order, next)
+	}
+}
+
+// poolShareGoesFirst reports whether a gets the next free place before b: the
+// template that holds fewer places goes first, then the one whose oldest
+// waiting work is older (a share that knows no work time goes after one that
+// does), then the one whose name sorts first.
+func poolShareGoesFirst(a, b *poolNewDemandShare, usage nestedCapUsage) bool {
+	if heldA, heldB := usage.agentCount[a.template], usage.agentCount[b.template]; heldA != heldB {
+		return heldA < heldB
+	}
+	if !a.oldestWork.Equal(b.oldestWork) {
+		switch {
+		case a.oldestWork.IsZero():
+			return false
+		case b.oldestWork.IsZero():
+			return true
+		default:
+			return a.oldestWork.Before(b.oldestWork)
+		}
+	}
+	return a.template < b.template
+}
+
+// poolYieldWait is how long a pool's oldest waiting work bead must have
+// existed, while the pool holds fewer places than its fair share of a full
+// workspace or rig cap, before markPoolYield asks the pools above their fair
+// share to yield.
+const poolYieldWait = 10 * time.Minute
+
+// markPoolYield keeps a pool from waiting with no end under a full shared
+// cap. givePoolNewDemandPlaces gives each free place to the pool that holds
+// fewest, but a cap can stay full for hours: a live session that closes a
+// bead claims its own pool's next bead in the same turn, so no place comes
+// free while its pool has a queue.
+//
+// A pool waits when it wants a place its own agent cap allows, a full
+// workspace or rig cap keeps it out (poolYieldScope), it holds fewer places
+// than its fair share of that cap, and its oldest waiting work bead was
+// created more than poolYieldWait ago. A fair share is the cap divided by the
+// number of pools under it that hold a place or want one, and at least 1.
+// For each waiting pool, every concrete request of a pool under the same cap
+// that holds more than its fair share gets YieldTo set to the waiting pool
+// (the pool whose work waited longest, when several wait). Such a session
+// keeps its own claimed work, takes no new routed work (`gc hook --claim`),
+// and drains when that work is done; the next pass gives the place to the
+// pool that holds fewest. A pass in which no pool waits sets no YieldTo,
+// which clears the marks on the session rows.
+//
+// A zero decisionTime marks nothing, as the wait cannot be measured.
+func markPoolYield(requests []SessionRequest, shares []poolNewDemandShare, limits nestedCapLimits, usage nestedCapUsage, floors nestedCapFloorReservations, decisionTime time.Time, trace *sessionReconcilerTraceCycle) {
+	if decisionTime.IsZero() {
+		return
+	}
+	var waiting []*poolNewDemandShare
+	wanting := make(map[string]bool, len(shares))
+	for i := range shares {
+		share := &shares[i]
+		if share.unresolved || share.places >= share.effectiveDemand {
+			continue
+		}
+		wanting[share.template] = true
+		if share.oldestWork.IsZero() || decisionTime.Sub(share.oldestWork) < poolYieldWait {
+			continue
+		}
+		if agentMax := limits.agentMax[share.template]; agentMax >= 0 && usage.agentCount[share.template] >= agentMax {
+			continue
+		}
+		waiting = append(waiting, share)
+	}
+	if len(waiting) == 0 {
+		return
+	}
+	sort.SliceStable(waiting, func(i, j int) bool {
+		if !waiting[i].oldestWork.Equal(waiting[j].oldestWork) {
+			return waiting[i].oldestWork.Before(waiting[j].oldestWork)
+		}
+		return waiting[i].template < waiting[j].template
+	})
+	yieldTo := make(map[string]string)
+	for _, share := range waiting {
+		rig, capMax, full := poolYieldScope(limits, usage, floors, share.template)
+		if !full {
+			continue
+		}
+		inScope := func(template string) bool { return rig == "" || limits.agentRig[template] == rig }
+		members := make(map[string]bool)
+		for template, held := range usage.agentCount {
+			if held > 0 && inScope(template) {
+				members[template] = true
+			}
+		}
+		for template := range wanting {
+			if inScope(template) {
+				members[template] = true
+			}
+		}
+		fair := max(1, capMax/len(members))
+		if usage.agentCount[share.template] >= fair {
+			continue
+		}
+		for _, template := range sortedBoolMapKeys(members) {
+			held := usage.agentCount[template]
+			if held <= fair || yieldTo[template] != "" {
+				continue
+			}
+			yieldTo[template] = share.template
+			if trace != nil {
+				scope := "workspace"
+				if rig != "" {
+					scope = "rig:" + rig
+				}
+				trace.RecordDecision(TraceSitePoolYield, TraceReasonPoolYield, TraceOutcomeAccepted, template, "", traceRecordPayload{
+					"yield_to":       share.template,
+					"held":           held,
+					"fair_share":     fair,
+					"cap":            capMax,
+					"scope":          scope,
+					"waited_seconds": int(decisionTime.Sub(share.oldestWork).Seconds()),
+				})
+			}
+		}
+	}
+	for i := range requests {
+		if requests[i].SessionBeadID == "" {
+			continue
+		}
+		if to := yieldTo[requests[i].Template]; to != "" {
+			requests[i].YieldTo = to
+		}
+	}
+}
+
+// poolYieldScope reports the shared cap that keeps template from a new
+// place: its rig's cap when that is full, else the workspace cap when that is
+// full. A cap is full when the places held plus those reserved for other
+// templates' floors reach it. rig is "" for the workspace cap.
+func poolYieldScope(limits nestedCapLimits, usage nestedCapUsage, floors nestedCapFloorReservations, template string) (rig string, capMax int, full bool) {
+	if agentRig := limits.agentRig[template]; agentRig != "" {
+		if rigMax, ok := limits.rigMax[agentRig]; ok && rigMax >= 0 &&
+			rigMax-usage.rigCount[agentRig]-floors.reservedForOthers(usage, template, agentRig, limits) <= 0 {
+			return agentRig, rigMax, true
+		}
+	}
+	if limits.workspaceMax >= 0 &&
+		limits.workspaceMax-usage.workspaceCount-floors.reservedForOthers(usage, template, "", limits) <= 0 {
+		return "", limits.workspaceMax, true
+	}
+	return "", 0, false
 }
 
 // splitParkedRequests separates a parked seat's requests from the counted
@@ -1039,9 +1309,10 @@ func poolSessionConsumesNewDemandInfo(info sessionpkg.Info) bool {
 //     new request would trade work in progress for work not yet begun, and no
 //     cap this pass enforces is violated by keeping it. The guarantee stops at
 //     this function's inputs: computePoolDesiredStatesAt's demand pre-pass
-//     selects each template's concrete candidates under newCount (see
-//     concreteNestedCapLimit), so a template declared later in cfg.Agents can
-//     lose a live session before phase 1 ever sees the request (ga-2c8ll).
+//     selects each template's concrete candidates under the places the fair
+//     share gives it (givePoolNewDemandPlaces, concreteNestedCapLimit), so a
+//     template that gets fewer places than it has protected or in-flight
+//     sessions loses one before phase 1 ever sees the request (ga-2c8ll).
 //  2. Agent floors reserve capacity out of what phase 1 left. When floors
 //     exceed a cap, qualified template name order decides which floor receives
 //     the scarce capacity; rejected floor traces identify the loser.
@@ -1326,6 +1597,17 @@ func newNestedCapUsage() nestedCapUsage {
 	}
 }
 
+// clone returns a copy of u that later accepts do not share with u.
+func (u nestedCapUsage) clone() nestedCapUsage {
+	return nestedCapUsage{
+		agentCount:      maps.Clone(u.agentCount),
+		rigCount:        maps.Clone(u.rigCount),
+		workspaceCount:  u.workspaceCount,
+		seenSessionBead: maps.Clone(u.seenSessionBead),
+		requests:        slices.Clone(u.requests),
+	}
+}
+
 func acceptedNestedCapUsage(limits nestedCapLimits, requests []SessionRequest) nestedCapUsage {
 	usage := newNestedCapUsage()
 	sorted := append([]SessionRequest(nil), requests...)
@@ -1415,21 +1697,21 @@ func newNestedCapFloorReservations(
 // Without the agent-max bound the pre-pass charged usage for concrete requests
 // the authoritative applyNestedCaps pass rejects anyway, and because that pass
 // can only reject candidates and never mint them, the over-charge permanently
-// cost every later template in the cfg.Agents loop that much new-demand
-// headroom. The shared workspace max is deliberately still not applied here: it
-// would make a live session's survival depend on cfg.Agents order, dropping a
-// late template's protected session before applyNestedCaps — whose
-// concrete-first phase is the authority on that contest — ever sees it. Leaving
-// it out only over-generates concrete candidates for that pass to reject, and
-// the workspace over-charge that can remain is inert: once usage reaches the
-// workspace cap, later templates have no new-demand headroom either way.
+// cost every other template that much new-demand headroom. The shared
+// workspace max is deliberately still not applied here: it would make a live
+// session's survival depend on which template the pre-pass settles first,
+// dropping a protected session before applyNestedCaps (whose concrete-first
+// phase is the authority on that contest) ever sees it. Leaving it out only
+// over-generates concrete candidates for that pass to reject, and the
+// workspace over-charge that can remain is inert: once usage reaches the
+// workspace cap, no template has new-demand headroom either way.
 func concreteNestedCapLimit(limits nestedCapLimits, usage nestedCapUsage, template string, newCount, effectiveDemand, concreteCount int) int {
-	// The normal path leaves the whole bound to newCount, which is already net
-	// of the capacity earlier cfg.Agents templates consumed, so the call site
-	// can drop a later-declared template's live session before applyNestedCaps'
-	// concrete-first phase — the authority on that contest — ever sees the
-	// request. That is base behavior, not a bound introduced here, but it is
-	// the asymmetry with the unresolved-rig branch below, which ignores
+	// The normal path leaves the whole bound to newCount, the places the fair
+	// share gave the template (givePoolNewDemandPlaces), so the call site can
+	// drop a template's live session before applyNestedCaps' concrete-first
+	// phase (the authority on that contest) ever sees the request. That is
+	// base behavior, not a bound introduced here, but it is the asymmetry
+	// with the unresolved-rig branch below, which ignores
 	// newCount precisely so concrete survives. Making concrete-first hold end
 	// to end means hoisting concrete selection out of the per-template loop the
 	// way floorUsage already does for floors: a design change, not this bound.
@@ -1547,6 +1829,11 @@ func (u *nestedCapUsage) accept(req SessionRequest, limits nestedCapLimits) {
 	u.requests = append(u.requests, req)
 }
 
+// recordNewDemandCapTrace records why template got newCount of the scaleCount
+// places it wanted. usage is the pass's usage after every template's places
+// were given out (givePoolNewDemandPlaces), so the cap it names is the one
+// that is full at the end of the pass, and its blockers are every request
+// that holds a place under that cap.
 func recordNewDemandCapTrace(
 	trace *sessionReconcilerTraceCycle,
 	template string,
@@ -1580,7 +1867,7 @@ func recordNewDemandCapTrace(
 	if trace == nil {
 		return
 	}
-	site, reason, capMax, current, blockers := newDemandBlockingScope(template, agent, limits, usage, newCount)
+	site, reason, capMax, current, blockers := newDemandBlockingScope(template, agent, limits, usage)
 	if site == "" {
 		return
 	}
@@ -1606,14 +1893,16 @@ func recordNewDemandCapTrace(
 	})
 }
 
+// newDemandBlockingScope names the first full cap that holds template back:
+// its own agent cap, its rig's cap, or the workspace cap, read from usage, the
+// pass's final usage.
 func newDemandBlockingScope(
 	template string,
 	agent *config.Agent,
 	limits nestedCapLimits,
 	usage nestedCapUsage,
-	newCount int,
 ) (TraceSiteCode, TraceReasonCode, int, int, []SessionRequest) {
-	if agentMax := limits.agentMax[template]; agentMax >= 0 && agentMax-usage.agentCount[template] <= newCount {
+	if agentMax := limits.agentMax[template]; agentMax >= 0 && agentMax-usage.agentCount[template] <= 0 {
 		return TraceSitePoolNewDemandCap, TraceReasonAgentCap, agentMax, usage.agentCount[template], filterCapBlockers(usage.requests, func(req SessionRequest) bool {
 			return req.Template == template
 		})
@@ -1624,14 +1913,14 @@ func newDemandBlockingScope(
 			if !ok {
 				rigMax = -1
 			}
-			if rigMax >= 0 && rigMax-usage.rigCount[rig] <= newCount {
+			if rigMax >= 0 && rigMax-usage.rigCount[rig] <= 0 {
 				return TraceSitePoolNewDemandCap, TraceReasonRigCap, rigMax, usage.rigCount[rig], filterCapBlockers(usage.requests, func(req SessionRequest) bool {
 					return limits.agentRig[req.Template] == rig
 				})
 			}
 		}
 	}
-	if limits.workspaceMax >= 0 && limits.workspaceMax-usage.workspaceCount <= newCount {
+	if limits.workspaceMax >= 0 && limits.workspaceMax-usage.workspaceCount <= 0 {
 		return TraceSitePoolNewDemandCap, TraceReasonWorkspaceCap, limits.workspaceMax, usage.workspaceCount, usage.requests
 	}
 	return "", "", 0, 0, nil

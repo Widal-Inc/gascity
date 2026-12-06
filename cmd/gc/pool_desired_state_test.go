@@ -3229,3 +3229,189 @@ func TestMergeCollectedDemandKeepsBindingResident(t *testing.T) {
 		t.Errorf("merged BindingResident = %v, want %v", got.BindingResident, want)
 	}
 }
+
+// sharedCapCity is two pools, "alpha" declared before "beta", each allowed 4
+// sessions, under a workspace cap of workspaceMax shared by both.
+func sharedCapCity(workspaceMax int) *config.City {
+	return &config.City{
+		Workspace: config.Workspace{MaxActiveSessions: intPtr(workspaceMax)},
+		Agents: []config.Agent{
+			poolAgent("alpha", "", intPtr(4), 0),
+			poolAgent("beta", "", intPtr(4), 0),
+		},
+	}
+}
+
+// sharedCapHeldWork is n in-progress beads routed to template, each claimed by
+// its own live session, and those sessions.
+func sharedCapHeldWork(template string, n int) ([]beads.Bead, []beads.Bead) {
+	var work, sessions []beads.Bead
+	for i := 1; i <= n; i++ {
+		id := template + "-sess-" + strconv.Itoa(i)
+		work = append(work, workBead(template+"-held-"+strconv.Itoa(i), template, id, "in_progress", 2))
+		sessions = append(sessions, sessionBead(id, "open"))
+	}
+	return work, sessions
+}
+
+// waitingDemand names ids as a pool's waiting work, each created at created.
+func waitingDemand(created time.Time, ids ...string) scaleCheckDemand {
+	d := scaleCheckDemand{Count: len(ids), CreatedAt: map[string]time.Time{}}
+	for _, id := range ids {
+		d.WorkBeadIDs = append(d.WorkBeadIDs, id)
+		d.CreatedAt[id] = created
+	}
+	return d
+}
+
+func poolRequestsFor(states []PoolDesiredState, template string) []SessionRequest {
+	for _, state := range states {
+		if state.Template == template {
+			return state.Requests
+		}
+	}
+	return nil
+}
+
+// The shape the factory hit: one pool holds 3 of the city's 4 places with
+// claimed work and has 2 more beads waiting; the other pool has 1 bead and no
+// session. The one free place goes to the pool that holds none, whichever
+// pool the config declares first.
+func TestComputePoolDesiredStates_FreePlaceGoesToPoolHoldingFewest(t *testing.T) {
+	cfg := sharedCapCity(4)
+	work, sessions := sharedCapHeldWork("alpha", 3)
+
+	result := ComputePoolDesiredStates(cfg, work, sessionInfosFromBeads(sessions), map[string]int{"alpha": 2, "beta": 1})
+	counts := poolDesiredRequestCounts(result)
+
+	if counts["alpha"] != 3 || counts["beta"] != 1 {
+		t.Fatalf("request counts = %#v, want alpha=3 (its claimed work) and beta=1 (the free place)", counts)
+	}
+	for _, req := range poolRequestsFor(result, "alpha") {
+		if req.Tier != "resume" {
+			t.Fatalf("alpha request = %+v, want only its resume requests", req)
+		}
+	}
+}
+
+// Free places are given one at a time, so two pools that both want every
+// place split them instead of the first declared taking all.
+func TestComputePoolDesiredStates_FreePlacesAreSharedRoundRobin(t *testing.T) {
+	cfg := sharedCapCity(4)
+
+	result := ComputePoolDesiredStates(cfg, nil, nil, map[string]int{"alpha": 4, "beta": 4})
+	counts := poolDesiredRequestCounts(result)
+
+	if counts["alpha"] != 2 || counts["beta"] != 2 {
+		t.Fatalf("request counts = %#v, want alpha=2 and beta=2", counts)
+	}
+}
+
+// Between pools that hold the same number of places, the one whose waiting
+// work is older gets the place.
+func TestComputePoolDesiredStates_FreePlaceGoesToOlderWork(t *testing.T) {
+	cfg := sharedCapCity(1)
+	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+	demand := map[string]scaleCheckDemand{
+		"alpha": waitingDemand(now.Add(-time.Minute), "alpha-new"),
+		"beta":  waitingDemand(now.Add(-time.Hour), "beta-old"),
+	}
+
+	result := ComputePoolDesiredStatesWithDemandTraced(cfg, nil, nil, map[string]int{"alpha": 1, "beta": 1}, demand, nil)
+	counts := poolDesiredRequestCounts(result)
+
+	if counts["alpha"] != 0 || counts["beta"] != 1 {
+		t.Fatalf("request counts = %#v, want the one place for beta, whose work is older", counts)
+	}
+	if req := poolRequestsFor(result, "beta")[0]; req.WorkBeadID != "beta-old" {
+		t.Fatalf("beta request = %+v, want it started for beta-old", req)
+	}
+}
+
+// One pool holds every place with claimed work, so no place comes free. Once
+// the other pool's work has waited longer than poolYieldWait, every session
+// of the pool above its fair share is marked to yield to it.
+func TestComputePoolDesiredStates_FullCapMarksPoolAboveFairShareToYield(t *testing.T) {
+	cfg := sharedCapCity(4)
+	work, sessions := sharedCapHeldWork("alpha", 4)
+	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+	infos := sessionInfosFromBeads(sessions)
+	counts := map[string]int{"beta": 1}
+
+	waited := map[string]scaleCheckDemand{"beta": waitingDemand(now.Add(-poolYieldWait-time.Minute), "beta-1")}
+	trace := newPoolDesiredStateTestTrace("alpha", "beta")
+	result := computePoolDesiredStatesAt(cfg, work, infos, counts, waited, now, trace)
+
+	if got := poolDesiredRequestCounts(result); got["alpha"] != 4 || got["beta"] != 0 {
+		t.Fatalf("request counts = %#v, want alpha=4 and beta=0 while the cap is full", got)
+	}
+	for _, req := range poolRequestsFor(result, "alpha") {
+		if req.YieldTo != "beta" {
+			t.Fatalf("alpha request = %+v, want YieldTo=beta", req)
+		}
+	}
+	rec := poolTraceDecision(t, trace, TraceSitePoolYield)
+	if rec.Fields["yield_to"] != "beta" || poolTraceFieldInt(t, rec.Fields, "fair_share") != 2 || poolTraceFieldInt(t, rec.Fields, "held") != 4 {
+		t.Fatalf("yield trace = %#v, want yield_to=beta, fair_share=2, held=4", rec.Fields)
+	}
+
+	// Work that has not waited long enough marks nothing.
+	fresh := map[string]scaleCheckDemand{"beta": waitingDemand(now.Add(-poolYieldWait+time.Minute), "beta-1")}
+	for _, req := range poolRequestsFor(computePoolDesiredStatesAt(cfg, work, infos, counts, fresh, now, nil), "alpha") {
+		if req.YieldTo != "" {
+			t.Fatalf("alpha request = %+v, want no YieldTo before poolYieldWait", req)
+		}
+	}
+	// With no decision time the wait cannot be measured: nothing is marked.
+	for _, req := range poolRequestsFor(computePoolDesiredStatesAt(cfg, work, infos, counts, waited, time.Time{}, nil), "alpha") {
+		if req.YieldTo != "" {
+			t.Fatalf("alpha request = %+v, want no YieldTo without a decision time", req)
+		}
+	}
+}
+
+// A pool that already holds its fair share does not make others yield, even
+// when its work has waited long.
+func TestComputePoolDesiredStates_PoolAtFairShareMarksNothing(t *testing.T) {
+	cfg := sharedCapCity(4)
+	alphaWork, alphaSessions := sharedCapHeldWork("alpha", 2)
+	betaWork, betaSessions := sharedCapHeldWork("beta", 2)
+	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+	demand := map[string]scaleCheckDemand{"beta": waitingDemand(now.Add(-time.Hour), "beta-3")}
+
+	result := computePoolDesiredStatesAt(cfg, append(alphaWork, betaWork...), sessionInfosFromBeads(append(alphaSessions, betaSessions...)),
+		map[string]int{"beta": 1}, demand, now, nil)
+
+	for _, state := range result {
+		for _, req := range state.Requests {
+			if req.YieldTo != "" {
+				t.Fatalf("%s request = %+v, want no YieldTo when every pool holds its fair share", state.Template, req)
+			}
+		}
+	}
+}
+
+// The binding writes a request's yield mark to the session row, clears a mark
+// the request no longer carries, and writes nothing when the row already has
+// the request's mark.
+func TestPoolSeatBindingPatchWritesAndClearsYieldMark(t *testing.T) {
+	request := SessionRequest{Template: "alpha", Tier: "resume", SessionBeadID: "s-1", WorkBeadID: "w-1"}
+	unmarked := sessionpkg.Info{ID: "s-1", TriggerBeadID: "w-1"}
+	marked := unmarked
+	marked.PoolYieldTo = "beta"
+
+	yielding := request
+	yielding.YieldTo = "beta"
+	if got, ok := poolSeatBindingPatch(unmarked, yielding, "")[sessionpkg.PoolYieldToMetadataKey]; !ok || got != "beta" {
+		t.Fatalf("patch for a new mark = %q (set %v), want pool_yield_to=beta", got, ok)
+	}
+	if got, ok := poolSeatBindingPatch(marked, request, "")[sessionpkg.PoolYieldToMetadataKey]; !ok || got != "" {
+		t.Fatalf("patch for a mark no longer asked = %q (set %v), want pool_yield_to cleared", got, ok)
+	}
+	if patch := poolSeatBindingPatch(marked, yielding, ""); len(patch) != 0 {
+		t.Fatalf("patch for an unchanged mark = %#v, want none", patch)
+	}
+	if patch := poolSeatBindingPatch(unmarked, request, ""); len(patch) != 0 {
+		t.Fatalf("patch for an unmarked row = %#v, want none", patch)
+	}
+}

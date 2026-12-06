@@ -468,6 +468,17 @@ var registry = slices.Concat([]Field{
 	{Key: beadmeta.OptionMetadataPrefix, Family: true, Class: ClassLaunchConfig, Writers: sites(op(srcManager, "Manager.UpdateTemplateOverrides"))},
 	{Key: beadmeta.LabelRevisionMetadataKey, Class: ClassAdvisory, NewKey: true, NoWriter: "written by internal/beads' native Dolt label CAS (LL1), outside the census dirs; a version stamp no decision reads"},
 	{Key: beadmeta.InfraMigratedFromMetadataKey, Class: ClassAdvisory, Writers: sites(legacy("cmd/gc/infra_class_migrate.go", "infraMigrationRow"))},
+	// A pool session's yield mark: the pool binding sets and clears it from
+	// the pass's fair share of a full workspace or rig cap (withPoolYieldMark),
+	// and only the claim reads it. No lifecycle decision reads it. Legacy
+	// binds every selected seat; v2 carries the same binding patch for a start
+	// candidate only.
+	{
+		Key: PoolYieldToMetadataKey, Class: ClassAdvisory,
+		Writers: sites(legacy("cmd/gc/build_desired_state.go", "withPoolYieldMark"), v2("cmd/gc/allocator_plan.go", "decidePass.selectPoolRow")),
+		Readers: sites(op("cmd/gc/cmd_hook.go", "hookClaimPoolYieldTo")),
+		Clears:  sites(legacy("cmd/gc/build_desired_state.go", "withPoolYieldMark")),
+	},
 	// Usage compute attributes a row by its run chain (beadmeta's runIDChainKeys).
 	{Key: beadmeta.MoleculeIDMetadataKey, Class: ClassAdvisory, NoWriter: "no session-row writer: work beads carry it; usage compute reads a row's run chain", Readers: sites(legacy("cmd/gc/usage_compute.go", "emitComputeFactForBead"))},
 	// External clients' open-world family; gc itself writes only the project id.

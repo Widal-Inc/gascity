@@ -222,6 +222,27 @@ New agents immediately enter the work loop: if you find work on your
 hook, you run it — check hook, claim work, execute, repeat. The prompt
 template tells them what to do. No framework intelligence needed.
 
+### Sharing a workspace or rig cap
+
+Several pools can share one `max_active_sessions` cap, on the workspace or
+on a rig. Sessions that hold claimed work keep their places first. The
+places left are given one at a time: to the pool that holds the fewest
+places, then to the pool whose oldest waiting work bead is older, then by
+name. The order of the agents in the config decides nothing.
+
+A shared cap can stay full while one pool has a queue: a session that
+closes a bead claims its pool's next bead in the same turn, so no place
+comes free. When a pool holds fewer places than its fair share (the cap
+divided by the number of pools under it that hold or want a place, at
+least 1), a full cap keeps it out, and its oldest waiting work bead is
+more than 10 minutes old, the controller marks the sessions of every pool
+above its fair share (`pool_yield_to` on the session bead). `gc hook
+--claim` gives a marked session the work it already holds, but no new
+routed work, so the session drains when its work is done and the freed
+place goes to the waiting pool. The controller clears the marks in a pass
+where no pool waits (`internal/session/REQUIREMENTS.md`, SESSION-RECON-024
+and 025).
+
 ## Downscaling (full design — implement later)
 
 Three agent lifecycle states:
