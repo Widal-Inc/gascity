@@ -3204,7 +3204,11 @@ func (s *BdStore) fetchViaBDList(query ListQuery, includeEphemeral bool) ([]Bead
 	if serverQuery.Type != "" {
 		args = append(args, "--type="+serverQuery.Type)
 	}
-	if serverQuery.IncludeClosed || serverQuery.Status == "closed" {
+	// bd list's default hides pinned and custom done/frozen statuses that
+	// the legacy ephemeral query returns. Fetch every status for an unbounded
+	// combined read, then let applyListQuery exclude closed rows and apply the
+	// caller's limit after normalization. Explicit statuses remain pushed down.
+	if serverQuery.IncludeClosed || serverQuery.Status == "closed" || (includeEphemeral && serverQuery.Status == "") {
 		args = append(args, "--all")
 	}
 	if !serverQuery.CreatedBefore.IsZero() {
