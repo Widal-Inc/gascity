@@ -3283,7 +3283,7 @@ func yieldMarks(states []PoolDesiredState) map[string]string {
 
 // yieldingPass is one pass of the pool pass with yield.
 func yieldingPass(cfg *config.City, work []beads.Bead, infos []sessionpkg.Info, counts map[string]int, demand map[string]scaleCheckDemand, now time.Time, yield *poolYield, trace *sessionReconcilerTraceCycle) []PoolDesiredState {
-	return computePoolDesiredStatesYieldingAt(cfg, work, nil, infos, counts, demand, now, nil, yield, trace)
+	return computePoolDesiredStatesYieldingAt(cfg, work, nil, infos, counts, demand, now, nil, yield, trace, nil)
 }
 
 // The shape the factory hit: one pool holds 3 of the city's 4 places with

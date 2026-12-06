@@ -106,6 +106,20 @@ func (cr *CityRuntime) claimStallGuardOf() *claimStallGuard {
 	return cr.claimStall
 }
 
+// poolDemandCapWatchOf is the runtime's pool demand cap watch, created on first
+// use. Its facts go to the runtime's recorder and stderr.
+func (cr *CityRuntime) poolDemandCapWatchOf() *poolDemandCapWatch {
+	cr.capWatchOnce.Do(func() {
+		record := func(e events.Event) {
+			if cr.rec != nil {
+				cr.rec.Record(e)
+			}
+		}
+		cr.capWatch = newPoolDemandCapWatch(record, cr.stderr)
+	})
+	return cr.capWatch
+}
+
 // routeRecoveryEventProvider is the journal the delta feed tails, or nil when
 // this runtime has no controller state (every one-shot and standalone runtime).
 // A nil provider leaves the lane backstop-only, loudly, rather than pretending a
@@ -279,6 +293,10 @@ func (cr *CityRuntime) startTickDeltaLanes(ctx context.Context, prov events.Prov
 	// seat at most, and its holds run out on their own.
 	claimStall := cr.claimStallGuardOf()
 	registerClaimStallGuard(ctx, cr.cityPath, claimStall)
+	// The pool demand cap watch reads no journal. It is published here with
+	// the guards because the demand pass reaches it the same way, by city
+	// path, and only a running controller may tell of a cap wait.
+	registerPoolDemandCapWatch(ctx, cr.cityPath, cr.poolDemandCapWatchOf())
 	watchJournalForDeltaLanes(ctx, prov,
 		func() {
 			route.force(backstopReasonCursorGap)

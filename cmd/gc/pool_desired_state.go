@@ -366,7 +366,7 @@ func computePoolDesiredStatesParkedAt(
 	parked parkedSeats,
 	trace *sessionReconcilerTraceCycle,
 ) []PoolDesiredState {
-	return computePoolDesiredStatesYieldingAt(cfg, assignedWorkBeads, ready, sessionInfos, scaleCheckCounts, scaleCheckDemand, decisionTime, parked, nil, trace)
+	return computePoolDesiredStatesYieldingAt(cfg, assignedWorkBeads, ready, sessionInfos, scaleCheckCounts, scaleCheckDemand, decisionTime, parked, nil, trace, nil)
 }
 
 // computePoolDesiredStatesYieldingAt is computePoolDesiredStatesParkedAt with
@@ -375,6 +375,10 @@ func computePoolDesiredStatesParkedAt(
 // it which pools wait now. A nil yield marks nothing. The yield sets only
 // SessionRequest.YieldTo, never which requests there are, so a pass that only
 // counts sessions (PoolDesiredCounts) gets the same counts without it.
+//
+// report, when not nil, is told which templates had new demand and which of
+// them waits under a full workspace or rig cap (pool_demand_cap_watch.go).
+// Unlike the trace, it does not depend on anyone having armed a template.
 func computePoolDesiredStatesYieldingAt(
 	cfg *config.City,
 	assignedWorkBeads []beads.Bead,
@@ -386,6 +390,7 @@ func computePoolDesiredStatesYieldingAt(
 	parked parkedSeats,
 	yield *poolYield,
 	trace *sessionReconcilerTraceCycle,
+	report *poolDemandCapReport,
 ) []PoolDesiredState {
 	// Build reverse lookup: any identifier → session bead ID.
 	// Assignee on work beads may be a bead ID, session name, alias, or
@@ -723,6 +728,13 @@ func computePoolDesiredStatesYieldingAt(
 		recordNewDemandCapTrace(trace, share.template, share.agent, limits, usage, share.effectiveDemand, share.places)
 	}
 	markPoolYield(allRequests, shares, limits, usage, floorReservations, poolYieldMarkedRows(sessionInfos), decisionTime, yield, trace)
+	if report != nil {
+		for i := range shares {
+			share := &shares[i]
+			cut, ok := newDemandCapCut(share.template, share.agent, limits, usage, share.effectiveDemand, share.places)
+			report.note(share.template, share.effectiveDemand, cut, ok, share.demand.WorkBeadIDs, share.requests)
+		}
+	}
 
 	return withParkedRequests(applyNestedCaps(cfg, allRequests, aliasHeldTemplates, trace), parkedRequests)
 }

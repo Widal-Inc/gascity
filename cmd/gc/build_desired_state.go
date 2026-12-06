@@ -546,6 +546,11 @@ type desiredStateOptions struct {
 	// readOnly resolves every agent with read-only build params
 	// (agentBuildParams.readOnly): the build writes nothing.
 	readOnly bool
+	// agentSubset says the config holds only some of the city's agents (the
+	// workflow-control pass builds the control dispatchers alone). Its caps
+	// count only those agents' sessions, so the build reports no cap wait
+	// to the pool demand cap watch: the full pass is the one that can tell.
+	agentSubset bool
 }
 
 func buildDesiredStateWithSessionBeadsAt(
@@ -812,6 +817,17 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		// wait across passes; only a pass that may write keeps what it saw.
 		yieldClock := poolYieldClockFor(cityPath)
 		yield := yieldClock.begin(cfg)
+		// The city's controller tells a person when a shared cap holds a
+		// pool's work back (pool_demand_cap_watch.go). A read-only build or
+		// one over a subset of the agents sees only part of the caps' use,
+		// so it tells nothing.
+		var capWatch *poolDemandCapWatch
+		var capReport *poolDemandCapReport
+		if !opts.readOnly && !opts.agentSubset {
+			if capWatch = poolDemandCapWatchFor(cityPath); capWatch != nil {
+				capReport = newPoolDemandCapReport()
+			}
+		}
 		poolDesiredStates := computePoolDesiredStatesYieldingAt(
 			cfg,
 			poolWorkBeads,
@@ -823,10 +839,12 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			parked,
 			yield,
 			trace,
+			capReport,
 		)
 		if !bp.readOnly && !bp.planOnly {
 			yieldClock.end(yield)
 		}
+		capWatch.observe(capReport, scaleCheckPartialTemplates, storePartial || openSessionBeadsErr != nil)
 		bp.configurePoolSessionCreateFairShare(poolDesiredStates)
 		recordDemandSubPhase(trace, "demand_snapshot.compute_pool_desired", subPhaseStart, map[string]any{
 			"pools":      len(poolDesiredStates),

@@ -3558,6 +3558,9 @@
             "$ref": "#/components/schemas/OutboundEventPayload"
           },
           {
+            "$ref": "#/components/schemas/PoolDemandPayload"
+          },
+          {
             "$ref": "#/components/schemas/ProjectIdentityStampedPayload"
           },
           {
@@ -6930,6 +6933,90 @@
         "required": [
           "request_id",
           "kind"
+        ],
+        "type": "object"
+      },
+      "PoolDemandHolder": {
+        "additionalProperties": false,
+        "properties": {
+          "places": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "template": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "template",
+          "places"
+        ],
+        "type": "object"
+      },
+      "PoolDemandPayload": {
+        "additionalProperties": false,
+        "properties": {
+          "cause": {
+            "type": "string"
+          },
+          "current": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "held_by": {
+            "items": {
+              "$ref": "#/components/schemas/PoolDemandHolder"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          },
+          "max": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "placed": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "rig": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "since": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "template": {
+            "type": "string"
+          },
+          "wanted": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "work_beads": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "template",
+          "scope",
+          "max",
+          "current",
+          "wanted",
+          "placed",
+          "work_beads",
+          "held_by",
+          "since"
         ],
         "type": "object"
       },
@@ -15071,6 +15158,8 @@
             "order.inapplicable": "#/components/schemas/TypedEventStreamEnvelopeOrderInapplicable",
             "order.skipped": "#/components/schemas/TypedEventStreamEnvelopeOrderSkipped",
             "order.suppressed": "#/components/schemas/TypedEventStreamEnvelopeOrderSuppressed",
+            "pool.demand_capped": "#/components/schemas/TypedEventStreamEnvelopePoolDemandCapped",
+            "pool.demand_served": "#/components/schemas/TypedEventStreamEnvelopePoolDemandServed",
             "project.identity.stamped": "#/components/schemas/TypedEventStreamEnvelopeProjectIdentityStamped",
             "provider.swapped": "#/components/schemas/TypedEventStreamEnvelopeProviderSwapped",
             "request.accepted": "#/components/schemas/TypedEventStreamEnvelopeRequestAccepted",
@@ -15341,6 +15430,12 @@
           },
           {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeOrderSuppressed"
+          },
+          {
+            "$ref": "#/components/schemas/TypedEventStreamEnvelopePoolDemandCapped"
+          },
+          {
+            "$ref": "#/components/schemas/TypedEventStreamEnvelopePoolDemandServed"
           },
           {
             "$ref": "#/components/schemas/TypedEventStreamEnvelopeProjectIdentityStamped"
@@ -17215,6 +17310,8 @@
                 "bead.claim_loop_held",
                 "agent.claims_stalled",
                 "agent.claims_resumed",
+                "pool.demand_capped",
+                "pool.demand_served",
                 "hook.claim.reclaimed_stale",
                 "bead.dead_assignee_reopened",
                 "execution.work_associated",
@@ -19600,6 +19697,120 @@
           "payload"
         ],
         "title": "TypedEventStreamEnvelope order.suppressed",
+        "type": "object"
+      },
+      "TypedEventStreamEnvelopePoolDemandCapped": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/PoolDemandPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "pool.demand_capped",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload"
+        ],
+        "title": "TypedEventStreamEnvelope pool.demand_capped",
+        "type": "object"
+      },
+      "TypedEventStreamEnvelopePoolDemandServed": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/PoolDemandPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "pool.demand_served",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload"
+        ],
+        "title": "TypedEventStreamEnvelope pool.demand_served",
         "type": "object"
       },
       "TypedEventStreamEnvelopeProjectIdentityStamped": {
@@ -23265,6 +23476,8 @@
             "order.inapplicable": "#/components/schemas/TypedTaggedEventStreamEnvelopeOrderInapplicable",
             "order.skipped": "#/components/schemas/TypedTaggedEventStreamEnvelopeOrderSkipped",
             "order.suppressed": "#/components/schemas/TypedTaggedEventStreamEnvelopeOrderSuppressed",
+            "pool.demand_capped": "#/components/schemas/TypedTaggedEventStreamEnvelopePoolDemandCapped",
+            "pool.demand_served": "#/components/schemas/TypedTaggedEventStreamEnvelopePoolDemandServed",
             "project.identity.stamped": "#/components/schemas/TypedTaggedEventStreamEnvelopeProjectIdentityStamped",
             "provider.swapped": "#/components/schemas/TypedTaggedEventStreamEnvelopeProviderSwapped",
             "request.accepted": "#/components/schemas/TypedTaggedEventStreamEnvelopeRequestAccepted",
@@ -23535,6 +23748,12 @@
           },
           {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeOrderSuppressed"
+          },
+          {
+            "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopePoolDemandCapped"
+          },
+          {
+            "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopePoolDemandServed"
           },
           {
             "$ref": "#/components/schemas/TypedTaggedEventStreamEnvelopeProjectIdentityStamped"
@@ -25524,6 +25743,8 @@
                 "bead.claim_loop_held",
                 "agent.claims_stalled",
                 "agent.claims_resumed",
+                "pool.demand_capped",
+                "pool.demand_served",
                 "hook.claim.reclaimed_stale",
                 "bead.dead_assignee_reopened",
                 "execution.work_associated",
@@ -28070,6 +28291,128 @@
           "city"
         ],
         "title": "TypedTaggedEventStreamEnvelope order.suppressed",
+        "type": "object"
+      },
+      "TypedTaggedEventStreamEnvelopePoolDemandCapped": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "city": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/PoolDemandPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "pool.demand_capped",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload",
+          "city"
+        ],
+        "title": "TypedTaggedEventStreamEnvelope pool.demand_capped",
+        "type": "object"
+      },
+      "TypedTaggedEventStreamEnvelopePoolDemandServed": {
+        "additionalProperties": false,
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "city": {
+            "type": "string"
+          },
+          "depends_on_step_ids": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "message": {
+            "type": "string"
+          },
+          "payload": {
+            "$ref": "#/components/schemas/PoolDemandPayload"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "seq": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "step_id": {
+            "type": "string"
+          },
+          "subject": {
+            "type": "string"
+          },
+          "ts": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "type": {
+            "const": "pool.demand_served",
+            "type": "string"
+          },
+          "workflow": {
+            "$ref": "#/components/schemas/WorkflowEventProjection"
+          }
+        },
+        "required": [
+          "seq",
+          "type",
+          "ts",
+          "actor",
+          "payload",
+          "city"
+        ],
+        "title": "TypedTaggedEventStreamEnvelope pool.demand_served",
         "type": "object"
       },
       "TypedTaggedEventStreamEnvelopeProjectIdentityStamped": {

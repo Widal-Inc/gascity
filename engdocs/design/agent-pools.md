@@ -252,6 +252,31 @@ The v2 reconciler binds a pool seat only when it starts one, so it cannot
 mark a live session. A city that sets `pool_yield_after` therefore stays on
 the legacy reconciler: the v2 latch refuses v2 and says why.
 
+### When a shared cap holds a pool back
+
+`[workspace] max_active_sessions` and a rig's `max_active_sessions` are
+shared by every pool under them. When one is full, a pool whose routed
+work waits gets no new session until a place frees. The controller's
+pool demand cap watch (`cmd/gc/pool_demand_cap_watch.go`) says so once
+per wait, with no trace armed:
+
+- When a workspace or rig cap first cuts a template's new sessions, it
+  writes one line to the controller's stderr and records
+  `pool.demand_capped`. Both name the template, the cap, the routed beads
+  that got no place, and the templates that hold the cap's places.
+- When the wait ends, it writes one more line and records
+  `pool.demand_served`, with `since` (when the wait began) and `cause`:
+  `placed` when the work got its places, `gone` when no new work waits
+  for the template any more.
+
+A wait that goes on is not reported again. A pass that read the
+template's demand, or the city's work or sessions, only in part ends no
+wait. A template's own `max_active_sessions` is not reported: it is the
+pool's own setting, and `gc trace` shows it. An order on
+`pool.demand_capped` can tell a person that work waits for a free place.
+Only the legacy session reconciler feeds the watch today; the v2 decide
+pass, which must stay free of side effects, does not yet.
+
 ## Downscaling (full design — implement later)
 
 Three agent lifecycle states:
