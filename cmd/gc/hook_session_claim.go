@@ -326,6 +326,10 @@ const (
 	hookStartedStale
 	// hookStartedClosed: the row is closed; no turn of it can run the claim.
 	hookStartedClosed
+	// hookStartedStamped: the row's store has no conditional writes, so the
+	// claim is recorded by the execution backstop's started stamp instead of
+	// a work_started entry (stampClaimStarted).
+	hookStartedStamped
 )
 
 // hookStartedWriteAttempts bounds the CAS retries against the controller's
@@ -425,10 +429,13 @@ func recordWorkStartedVia(front sessionFrontGetter, sessionID string, fence hook
 }
 
 // recordWorkStarted runs decideWorkStarted under UpdateRowFenced. A CAS lost
-// on every attempt is an error, as is a store that cannot fence: the caller
-// fails open. A write that replaced an unreadable cell returns Recorded with
-// an error naming the reset, which the caller reports as it reports a
-// failure: the claims the old cell held are no longer recorded.
+// on every attempt is an error, as is any other failed write: the caller
+// fails open. A store with no conditional writes at all cannot hold the cell,
+// so the claim is recorded there by the execution backstop's started stamp
+// instead (stampClaimStarted). A write that replaced an unreadable cell
+// returns Recorded with an error naming the reset, which the caller reports
+// as it reports a failure: the claims the old cell held are no longer
+// recorded.
 func recordWorkStarted(front *session.Store, sessionID string, fence hookStartedFence, key hookStartedKey, via string, now time.Time) (hookStartedResult, error) {
 	var res hookStartedResult
 	var reset error
@@ -438,6 +445,8 @@ func recordWorkStarted(front *session.Store, sessionID string, fence hookStarted
 		return session.RowPatch{Metadata: patch}, len(patch) > 0
 	})
 	switch {
+	case errors.Is(err, beads.ErrConditionalWriteUnsupported):
+		return stampClaimStarted(front, sessionID, fence, key.Bead)
 	case err != nil && res == hookStartedAlreadyRecorded:
 		return res, fmt.Errorf("%w: %w", errWorkStartedRespell, err)
 	case err != nil:
@@ -467,7 +476,9 @@ func forgetWorkStartedVia(front sessionFrontGetter, sessionID string, key hookSt
 // forgetWorkStarted drops key from the row's work_started cell by a CAS, for
 // an unwind that gives the claim back: a released claim must not read as
 // started. A closed row, a cell that does not name it, and a cell it cannot
-// read are left alone.
+// read are left alone. On a store with no conditional writes, where the
+// claim was recorded by the started stamp, it clears that stamp instead
+// (forgetClaimStarted).
 func forgetWorkStarted(front *session.Store, sessionID string, key hookStartedKey) error {
 	_, err := front.UpdateRowFenced(sessionID, hookStartedWriteAttempts, func(fresh session.Info, _ session.PersistedResponse) (session.RowPatch, bool) {
 		cell, err := session.DecodeWorkStarted(fresh.WorkStartedRaw)
@@ -477,7 +488,72 @@ func forgetWorkStarted(front *session.Store, sessionID string, key hookStartedKe
 		}
 		return session.RowPatch{Metadata: session.MetadataPatch{session.WorkStartedKey: session.EncodeWorkStarted(cell.Without(key.Store, key.Bead, gen))}}, true
 	})
+	if errors.Is(err, beads.ErrConditionalWriteUnsupported) {
+		return forgetClaimStarted(front, sessionID, key.Bead)
+	}
 	return err
+}
+
+// stampClaimStarted records a claim the hook hands to a turn on a row whose
+// store has no conditional writes (beads.ErrConditionalWriteUnsupported, as
+// with a bd that has no --if-revision), where the work_started cell cannot be
+// written. It writes the execution backstop's started stamp instead,
+// execution_claim_started, as "<instance token>|<bead>" (startedStamp): the
+// stamp the backstop writes itself once it sees the claim's work_started
+// entry or its step_started. Without it, a claim no step_started can name (a
+// slung bead, which is no graph step) never reads as started there, and the
+// backstop drains a quiet seat that holds one as execution-stalled, then the
+// claim wakes the seat fresh on it again. With it, the backstop nudges such a
+// seat but never drains it, and the drain-ack keep (D5), the stalled stop's
+// give-back and the work ladder read it as they read the backstop's own.
+//
+// The write is blind, so a read fences it, and so does its value: the row
+// must be open and this incarnation's (its instance token, and its generation
+// when the fence has one), and a stamp under a token that is not the row's
+// current one is no evidence to any reader. A stamp that already names the
+// claim is not written again: the hook re-adopts its claim on every turn. A
+// row it may not stamp is an error, and the caller fails open on it, as it
+// did before: the claim is delivered and reported unrecorded.
+func stampClaimStarted(front *session.Store, sessionID string, fence hookStartedFence, beadID string) (hookStartedResult, error) {
+	beadID = strings.TrimSpace(beadID)
+	if fence.Token == "" || beadID == "" {
+		return hookStartedUnrecorded, fmt.Errorf("%w, and no instance token or bead to stamp started", beads.ErrConditionalWriteUnsupported)
+	}
+	fresh, err := front.Get(sessionID)
+	if err != nil {
+		return hookStartedUnrecorded, fmt.Errorf("%w, and reading the session row to stamp it failed: %w", beads.ErrConditionalWriteUnsupported, err)
+	}
+	rowGen, _ := strconv.ParseInt(strings.TrimSpace(fresh.Generation), 10, 64)
+	switch {
+	case fresh.Closed:
+		return hookStartedUnrecorded, fmt.Errorf("%w, and the session row is closed", beads.ErrConditionalWriteUnsupported)
+	case strings.TrimSpace(fresh.InstanceToken) != fence.Token || (fence.HasGen && rowGen != fence.Gen):
+		return hookStartedUnrecorded, fmt.Errorf("%w, and the session row names another incarnation", beads.ErrConditionalWriteUnsupported)
+	}
+	stamp := startedStamp(fence.Token, beadID)
+	if strings.TrimSpace(fresh.ExecutionClaimStarted) == stamp {
+		return hookStartedStamped, nil
+	}
+	if err := front.SetMarker(sessionID, executionClaimStartedKey, stamp); err != nil {
+		return hookStartedUnrecorded, fmt.Errorf("%w, and stamping it started failed: %w", beads.ErrConditionalWriteUnsupported, err)
+	}
+	return hookStartedStamped, nil
+}
+
+// forgetClaimStarted clears the started stamp stampClaimStarted wrote for
+// beadID, for an unwind that gives the claim back on a row whose store has no
+// conditional writes: a released claim must not read as started. A closed
+// row, and a stamp that names another claim or another incarnation, are left
+// alone.
+func forgetClaimStarted(front *session.Store, sessionID, beadID string) error {
+	fresh, err := front.Get(sessionID)
+	if err != nil {
+		return err
+	}
+	if fresh.Closed || strings.TrimSpace(fresh.ExecutionClaimStarted) != startedStamp(fresh.InstanceToken, beadID) {
+		return nil
+	}
+	return front.SetMarker(sessionID, executionClaimStartedKey, "")
 }
 
 // hookSessionWorkStarted is the production ReadWorkStarted seam: the session
