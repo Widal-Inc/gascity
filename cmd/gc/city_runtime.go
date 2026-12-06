@@ -197,6 +197,10 @@ type CityRuntime struct {
 	// same journal feed; created on first use.
 	claimStall     *claimStallGuard
 	claimStallOnce sync.Once
+	// capWatch is the pool demand cap watch (pool_demand_cap_watch.go), fed
+	// by the legacy demand pass; created on first use.
+	capWatch     *poolDemandCapWatch
+	capWatchOnce sync.Once
 
 	// ordersLane runs order dispatch off the tick (orders_lane.go). It owns
 	// od, retiredOrderDispatchers, the order-set bookkeeping and the watchdog
@@ -4408,7 +4412,7 @@ func (cr *CityRuntime) controlDispatcherTick(ctx context.Context) {
 
 	sessionBeads := cr.loadSessionBeadSnapshot()
 	tickTime := time.Now()
-	wfcResult := buildDesiredStateWithSessionBeadsAt(
+	wfcResult := buildDesiredStateWithSessionBeadsAtOpts(
 		cr.cityName,
 		cr.cityPath,
 		tickTime,
@@ -4420,6 +4424,7 @@ func (cr *CityRuntime) controlDispatcherTick(ctx context.Context) {
 		sessionBeads,
 		nil,
 		cr.stderr,
+		desiredStateOptions{agentSubset: true},
 	)
 	desiredState := wfcResult.State
 	cfgNames := configuredSessionNamesWithSnapshot(filteredCfg, cr.cityName, sessionBeads)

@@ -1267,7 +1267,7 @@ func TestLegacyRealizeWritesAndClearsTheYieldMarkOnALiveSeat(t *testing.T) {
 		bp := newAgentBuildParams("test-city", cityPath, cfg, sp, now, store, &stderr)
 		bp.sessionBeads = snapshot
 		desired := map[string]TemplateParams{}
-		for _, state := range computePoolDesiredStatesYieldingAt(cfg, work, nil, snapshot.OpenInfos(), counts, demand, now, nil, yield, nil) {
+		for _, state := range computePoolDesiredStatesYieldingAt(cfg, work, nil, snapshot.OpenInfos(), counts, demand, now, nil, yield, nil, nil) {
 			realizePoolDesiredSessionsAt(bp, findAgentByTemplate(cfg, state.Template), state, now, desired, &stderr)
 		}
 		return stderr.String()

@@ -366,7 +366,7 @@ func computePoolDesiredStatesParkedAt(
 	parked parkedSeats,
 	trace *sessionReconcilerTraceCycle,
 ) []PoolDesiredState {
-	return computePoolDesiredStatesYieldingAt(cfg, assignedWorkBeads, ready, sessionInfos, scaleCheckCounts, scaleCheckDemand, decisionTime, parked, nil, trace)
+	return computePoolDesiredStatesYieldingAt(cfg, assignedWorkBeads, ready, sessionInfos, scaleCheckCounts, scaleCheckDemand, decisionTime, parked, nil, trace, nil)
 }
 
 // computePoolDesiredStatesYieldingAt is computePoolDesiredStatesParkedAt with
@@ -375,6 +375,10 @@ func computePoolDesiredStatesParkedAt(
 // it which pools wait now. A nil yield marks nothing. The yield sets only
 // SessionRequest.YieldTo, never which requests there are, so a pass that only
 // counts sessions (PoolDesiredCounts) gets the same counts without it.
+//
+// report, when not nil, is told which templates had new demand and which of
+// them waits under a full workspace or rig cap (pool_demand_cap_watch.go).
+// Unlike the trace, it does not depend on anyone having armed a template.
 func computePoolDesiredStatesYieldingAt(
 	cfg *config.City,
 	assignedWorkBeads []beads.Bead,
@@ -386,6 +390,7 @@ func computePoolDesiredStatesYieldingAt(
 	parked parkedSeats,
 	yield *poolYield,
 	trace *sessionReconcilerTraceCycle,
+	report *poolDemandCapReport,
 ) []PoolDesiredState {
 	// Build reverse lookup: any identifier → session bead ID.
 	// Assignee on work beads may be a bead ID, session name, alias, or
@@ -723,6 +728,14 @@ func computePoolDesiredStatesYieldingAt(
 		recordNewDemandCapTrace(trace, share.template, share.agent, limits, usage, share.effectiveDemand, share.places)
 	}
 	markPoolYield(allRequests, shares, limits, usage, floorReservations, poolYieldMarkedRows(sessionInfos), decisionTime, yield, trace)
+	// The watch reads each template's share once, against the pass's final
+	// usage, so it sees the same full caps the yield does. The passes that
+	// report to no watch (the v2 decide, the count-only computes) skip it.
+	if report != nil {
+		for i := range shares {
+			report.noteShare(&shares[i], limits, usage, floorReservations)
+		}
+	}
 
 	return withParkedRequests(applyNestedCaps(cfg, allRequests, aliasHeldTemplates, trace), parkedRequests)
 }
@@ -889,7 +902,7 @@ type poolYieldWaiter struct {
 //
 // It runs only when yield.After is set ([workspace] pool_yield_after). A pool
 // waits when it wants a place its own agent cap allows, a full workspace or
-// rig cap keeps it out (poolYieldScope), and it holds fewer places than its
+// rig cap keeps it out (poolWaitsUnderSharedCap), and it holds fewer places than its
 // fair share of that cap: the cap divided by the number of pools under it
 // that hold a place or want one, and at least 1. The pass records in
 // yield.Waiting since when each such pool has waited, counted from the first
@@ -925,17 +938,12 @@ func markPoolYield(requests []SessionRequest, shares []poolNewDemandShare, limit
 	var waiters []poolYieldWaiter
 	for i := range shares {
 		share := &shares[i]
-		if !wanting[share.template] {
+		wait, waits := poolWaitsUnderSharedCap(share, limits, usage, floors)
+		if !waits {
 			continue
 		}
 		held := usage.agentCount[share.template]
-		if agentMax := limits.agentMax[share.template]; agentMax >= 0 && held >= agentMax {
-			continue
-		}
-		rig, capMax, full := poolYieldScope(limits, usage, floors, share.template)
-		if !full {
-			continue
-		}
+		rig, capMax := wait.rig, wait.capMax
 		inScope := func(template string) bool { return rig == "" || limits.agentRig[template] == rig }
 		members := make(map[string]bool)
 		for template, n := range usage.agentCount {
@@ -1062,22 +1070,54 @@ func markPoolYieldRequests(requests []SessionRequest, marks map[string][]string,
 	return marked
 }
 
-// poolYieldScope reports the shared cap that keeps template from a new
-// place: its rig's cap when that is full, else the workspace cap when that is
-// full. A cap is full when the places held plus those reserved for other
-// templates' floors reach it. rig is "" for the workspace cap.
-func poolYieldScope(limits nestedCapLimits, usage nestedCapUsage, floors nestedCapFloorReservations, template string) (rig string, capMax int, full bool) {
-	if agentRig := limits.agentRig[template]; agentRig != "" {
-		if rigMax, ok := limits.rigMax[agentRig]; ok && rigMax >= 0 &&
-			rigMax-usage.rigCount[agentRig]-floors.reservedForOthers(usage, template, agentRig, limits) <= 0 {
-			return agentRig, rigMax, true
+// poolSharedCapWait is a template's wait for a place under a full shared cap
+// (poolWaitsUnderSharedCap).
+type poolSharedCapWait struct {
+	// rig names the full cap: a rig, or "" for the workspace.
+	rig    string
+	capMax int
+	// held is how many of the cap's places sessions take, and kept how many
+	// more are kept for the floors (min_active_sessions) of other templates.
+	held int
+	kept int
+}
+
+// poolWaitsUnderSharedCap reports whether share waits for a place under a
+// full shared cap once the pass has given out its places: it still wants a
+// place, its own agent cap allows one, and its rig's cap or the workspace
+// cap is full. A cap is full when the places held plus those kept for other
+// templates' floors reach it, the same terms capNewDemandCount gives places
+// by. When both are full, the rig's cap is named, since a place freed in the
+// rig is free in the workspace too. usage must be the pass's final usage,
+// with every place givePoolNewDemandPlaces gave accepted.
+//
+// It is the one definition of such a wait. The pool yield (markPoolYield)
+// and the pool demand cap watch (poolDemandCapReport.noteShare) both read it;
+// the yield adds its own condition, that the pool holds fewer places than its
+// fair share.
+func poolWaitsUnderSharedCap(share *poolNewDemandShare, limits nestedCapLimits, usage nestedCapUsage, floors nestedCapFloorReservations) (poolSharedCapWait, bool) {
+	if share.unresolved || share.places >= share.effectiveDemand {
+		return poolSharedCapWait{}, false
+	}
+	template := share.template
+	if agentMax := limits.agentMax[template]; agentMax >= 0 && usage.agentCount[template] >= agentMax {
+		return poolSharedCapWait{}, false
+	}
+	if rig := limits.agentRig[template]; rig != "" {
+		if rigMax, ok := limits.rigMax[rig]; ok && rigMax >= 0 {
+			held, kept := usage.rigCount[rig], floors.reservedForOthers(usage, template, rig, limits)
+			if rigMax-held-kept <= 0 {
+				return poolSharedCapWait{rig: rig, capMax: rigMax, held: held, kept: kept}, true
+			}
 		}
 	}
-	if limits.workspaceMax >= 0 &&
-		limits.workspaceMax-usage.workspaceCount-floors.reservedForOthers(usage, template, "", limits) <= 0 {
-		return "", limits.workspaceMax, true
+	if limits.workspaceMax >= 0 {
+		held, kept := usage.workspaceCount, floors.reservedForOthers(usage, template, "", limits)
+		if limits.workspaceMax-held-kept <= 0 {
+			return poolSharedCapWait{capMax: limits.workspaceMax, held: held, kept: kept}, true
+		}
 	}
-	return "", 0, false
+	return poolSharedCapWait{}, false
 }
 
 // splitParkedRequests separates a parked seat's requests from the counted

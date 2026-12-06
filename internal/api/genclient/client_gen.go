@@ -4621,6 +4621,29 @@ type PendingInteraction struct {
 	RequestId string             `json:"request_id"`
 }
 
+// PoolDemandHolder defines model for PoolDemandHolder.
+type PoolDemandHolder struct {
+	Kept     *int64 `json:"kept,omitempty"`
+	Places   int64  `json:"places"`
+	Template string `json:"template"`
+}
+
+// PoolDemandPayload defines model for PoolDemandPayload.
+type PoolDemandPayload struct {
+	Cause     *string             `json:"cause,omitempty"`
+	Current   int64               `json:"current"`
+	HeldBy    *[]PoolDemandHolder `json:"held_by"`
+	Kept      int64               `json:"kept"`
+	Max       int64               `json:"max"`
+	Placed    int64               `json:"placed"`
+	Rig       *string             `json:"rig,omitempty"`
+	Scope     string              `json:"scope"`
+	Since     time.Time           `json:"since"`
+	Template  string              `json:"template"`
+	Wanted    int64               `json:"wanted"`
+	WorkBeads *[]string           `json:"work_beads"`
+}
+
 // PoolLimits defines model for PoolLimits.
 type PoolLimits struct {
 	// Max Maximum concurrent sessions; -1 means unlimited.
@@ -8865,6 +8888,38 @@ type TypedEventStreamEnvelopeOrderSuppressed struct {
 	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
 }
 
+// TypedEventStreamEnvelopePoolDemandCapped defines model for TypedEventStreamEnvelopePoolDemandCapped.
+type TypedEventStreamEnvelopePoolDemandCapped struct {
+	Actor            string                   `json:"actor"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          PoolDemandPayload        `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
+// TypedEventStreamEnvelopePoolDemandServed defines model for TypedEventStreamEnvelopePoolDemandServed.
+type TypedEventStreamEnvelopePoolDemandServed struct {
+	Actor            string                   `json:"actor"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          PoolDemandPayload        `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
 // TypedEventStreamEnvelopeProjectIdentityStamped defines model for TypedEventStreamEnvelopeProjectIdentityStamped.
 type TypedEventStreamEnvelopeProjectIdentityStamped struct {
 	Actor            string                        `json:"actor"`
@@ -11041,6 +11096,40 @@ type TypedTaggedEventStreamEnvelopeOrderSuppressed struct {
 	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
 	Message          *string                  `json:"message,omitempty"`
 	Payload          OrderSuppressedPayload   `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
+// TypedTaggedEventStreamEnvelopePoolDemandCapped defines model for TypedTaggedEventStreamEnvelopePoolDemandCapped.
+type TypedTaggedEventStreamEnvelopePoolDemandCapped struct {
+	Actor            string                   `json:"actor"`
+	City             string                   `json:"city"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          PoolDemandPayload        `json:"payload"`
+	RunId            *string                  `json:"run_id,omitempty"`
+	Seq              int64                    `json:"seq"`
+	SessionId        *string                  `json:"session_id,omitempty"`
+	StepId           *string                  `json:"step_id,omitempty"`
+	Subject          *string                  `json:"subject,omitempty"`
+	Ts               time.Time                `json:"ts"`
+	Type             string                   `json:"type"`
+	Workflow         *WorkflowEventProjection `json:"workflow,omitempty"`
+}
+
+// TypedTaggedEventStreamEnvelopePoolDemandServed defines model for TypedTaggedEventStreamEnvelopePoolDemandServed.
+type TypedTaggedEventStreamEnvelopePoolDemandServed struct {
+	Actor            string                   `json:"actor"`
+	City             string                   `json:"city"`
+	DependsOnStepIds *[]string                `json:"depends_on_step_ids,omitempty"`
+	Message          *string                  `json:"message,omitempty"`
+	Payload          PoolDemandPayload        `json:"payload"`
 	RunId            *string                  `json:"run_id,omitempty"`
 	Seq              int64                    `json:"seq"`
 	SessionId        *string                  `json:"session_id,omitempty"`
@@ -14909,6 +14998,32 @@ func (t *EventPayload) FromOutboundEventPayload(v OutboundEventPayload) error {
 
 // MergeOutboundEventPayload performs a merge with any union data inside the EventPayload, using the provided OutboundEventPayload
 func (t *EventPayload) MergeOutboundEventPayload(v OutboundEventPayload) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsPoolDemandPayload returns the union data inside the EventPayload as a PoolDemandPayload
+func (t EventPayload) AsPoolDemandPayload() (PoolDemandPayload, error) {
+	var body PoolDemandPayload
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromPoolDemandPayload overwrites any union data inside the EventPayload as the provided PoolDemandPayload
+func (t *EventPayload) FromPoolDemandPayload(v PoolDemandPayload) error {
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergePoolDemandPayload performs a merge with any union data inside the EventPayload, using the provided PoolDemandPayload
+func (t *EventPayload) MergePoolDemandPayload(v PoolDemandPayload) error {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return err
@@ -19590,6 +19705,62 @@ func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopeOrderSuppressed(
 	return err
 }
 
+// AsTypedEventStreamEnvelopePoolDemandCapped returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopePoolDemandCapped
+func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopePoolDemandCapped() (TypedEventStreamEnvelopePoolDemandCapped, error) {
+	var body TypedEventStreamEnvelopePoolDemandCapped
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedEventStreamEnvelopePoolDemandCapped overwrites any union data inside the TypedEventStreamEnvelope as the provided TypedEventStreamEnvelopePoolDemandCapped
+func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopePoolDemandCapped(v TypedEventStreamEnvelopePoolDemandCapped) error {
+	v.Type = "pool.demand_capped"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedEventStreamEnvelopePoolDemandCapped performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopePoolDemandCapped
+func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopePoolDemandCapped(v TypedEventStreamEnvelopePoolDemandCapped) error {
+	v.Type = "pool.demand_capped"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsTypedEventStreamEnvelopePoolDemandServed returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopePoolDemandServed
+func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopePoolDemandServed() (TypedEventStreamEnvelopePoolDemandServed, error) {
+	var body TypedEventStreamEnvelopePoolDemandServed
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedEventStreamEnvelopePoolDemandServed overwrites any union data inside the TypedEventStreamEnvelope as the provided TypedEventStreamEnvelopePoolDemandServed
+func (t *TypedEventStreamEnvelope) FromTypedEventStreamEnvelopePoolDemandServed(v TypedEventStreamEnvelopePoolDemandServed) error {
+	v.Type = "pool.demand_served"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedEventStreamEnvelopePoolDemandServed performs a merge with any union data inside the TypedEventStreamEnvelope, using the provided TypedEventStreamEnvelopePoolDemandServed
+func (t *TypedEventStreamEnvelope) MergeTypedEventStreamEnvelopePoolDemandServed(v TypedEventStreamEnvelopePoolDemandServed) error {
+	v.Type = "pool.demand_served"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedEventStreamEnvelopeProjectIdentityStamped returns the union data inside the TypedEventStreamEnvelope as a TypedEventStreamEnvelopeProjectIdentityStamped
 func (t TypedEventStreamEnvelope) AsTypedEventStreamEnvelopeProjectIdentityStamped() (TypedEventStreamEnvelopeProjectIdentityStamped, error) {
 	var body TypedEventStreamEnvelopeProjectIdentityStamped
@@ -21534,6 +21705,10 @@ func (t TypedEventStreamEnvelope) ValueByDiscriminator() (interface{}, error) {
 		return t.AsTypedEventStreamEnvelopeOrderSkipped()
 	case "order.suppressed":
 		return t.AsTypedEventStreamEnvelopeOrderSuppressed()
+	case "pool.demand_capped":
+		return t.AsTypedEventStreamEnvelopePoolDemandCapped()
+	case "pool.demand_served":
+		return t.AsTypedEventStreamEnvelopePoolDemandServed()
 	case "project.identity.stamped":
 		return t.AsTypedEventStreamEnvelopeProjectIdentityStamped()
 	case "provider.swapped":
@@ -23579,6 +23754,62 @@ func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopeOrde
 	return err
 }
 
+// AsTypedTaggedEventStreamEnvelopePoolDemandCapped returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopePoolDemandCapped
+func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopePoolDemandCapped() (TypedTaggedEventStreamEnvelopePoolDemandCapped, error) {
+	var body TypedTaggedEventStreamEnvelopePoolDemandCapped
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedTaggedEventStreamEnvelopePoolDemandCapped overwrites any union data inside the TypedTaggedEventStreamEnvelope as the provided TypedTaggedEventStreamEnvelopePoolDemandCapped
+func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopePoolDemandCapped(v TypedTaggedEventStreamEnvelopePoolDemandCapped) error {
+	v.Type = "pool.demand_capped"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedTaggedEventStreamEnvelopePoolDemandCapped performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopePoolDemandCapped
+func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopePoolDemandCapped(v TypedTaggedEventStreamEnvelopePoolDemandCapped) error {
+	v.Type = "pool.demand_capped"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
+// AsTypedTaggedEventStreamEnvelopePoolDemandServed returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopePoolDemandServed
+func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopePoolDemandServed() (TypedTaggedEventStreamEnvelopePoolDemandServed, error) {
+	var body TypedTaggedEventStreamEnvelopePoolDemandServed
+	err := json.Unmarshal(t.union, &body)
+	return body, err
+}
+
+// FromTypedTaggedEventStreamEnvelopePoolDemandServed overwrites any union data inside the TypedTaggedEventStreamEnvelope as the provided TypedTaggedEventStreamEnvelopePoolDemandServed
+func (t *TypedTaggedEventStreamEnvelope) FromTypedTaggedEventStreamEnvelopePoolDemandServed(v TypedTaggedEventStreamEnvelopePoolDemandServed) error {
+	v.Type = "pool.demand_served"
+	b, err := json.Marshal(v)
+	t.union = b
+	return err
+}
+
+// MergeTypedTaggedEventStreamEnvelopePoolDemandServed performs a merge with any union data inside the TypedTaggedEventStreamEnvelope, using the provided TypedTaggedEventStreamEnvelopePoolDemandServed
+func (t *TypedTaggedEventStreamEnvelope) MergeTypedTaggedEventStreamEnvelopePoolDemandServed(v TypedTaggedEventStreamEnvelopePoolDemandServed) error {
+	v.Type = "pool.demand_served"
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+
+	merged, err := runtime.JSONMerge(t.union, b)
+	t.union = merged
+	return err
+}
+
 // AsTypedTaggedEventStreamEnvelopeProjectIdentityStamped returns the union data inside the TypedTaggedEventStreamEnvelope as a TypedTaggedEventStreamEnvelopeProjectIdentityStamped
 func (t TypedTaggedEventStreamEnvelope) AsTypedTaggedEventStreamEnvelopeProjectIdentityStamped() (TypedTaggedEventStreamEnvelopeProjectIdentityStamped, error) {
 	var body TypedTaggedEventStreamEnvelopeProjectIdentityStamped
@@ -25523,6 +25754,10 @@ func (t TypedTaggedEventStreamEnvelope) ValueByDiscriminator() (interface{}, err
 		return t.AsTypedTaggedEventStreamEnvelopeOrderSkipped()
 	case "order.suppressed":
 		return t.AsTypedTaggedEventStreamEnvelopeOrderSuppressed()
+	case "pool.demand_capped":
+		return t.AsTypedTaggedEventStreamEnvelopePoolDemandCapped()
+	case "pool.demand_served":
+		return t.AsTypedTaggedEventStreamEnvelopePoolDemandServed()
 	case "project.identity.stamped":
 		return t.AsTypedTaggedEventStreamEnvelopeProjectIdentityStamped()
 	case "provider.swapped":

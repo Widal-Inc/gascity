@@ -15,6 +15,7 @@ const ATTENTION_EVENT_TYPES = new Set<string>([
 
 const WATCH_EVENT_TYPES = new Set<string>([
   'events.rotated',
+  'pool.demand_capped',
   'session.quarantined',
   'session.suspended',
   'supervisor.fs_pressure.skipped_tick',
