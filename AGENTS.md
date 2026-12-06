@@ -17,8 +17,8 @@ expressed — as beads composed into formulas — was powerful enough to abstrac
 roles into configuration. Gas City extracts that insight into an SDK where Gas
 Town becomes one configuration among many.
 
-This file holds only what applies everywhere. Rules for a specific area live
-next to that code; read the matching file before changing it.
+This file holds shared rules. Before changing an area, read its local
+`AGENTS.md`.
 
 ## Read first
 
