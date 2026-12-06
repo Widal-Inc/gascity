@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1236,5 +1239,42 @@ func TestDispatchClaimsReadTheirOwnCensusWithinAPass(t *testing.T) {
 	}
 	if delivered != 2 {
 		t.Fatalf("delivered=%d nudges=%v, want s1 and s2 each delivered once", delivered, msgs)
+	}
+}
+
+func TestNudgeDispatchTickUnreadSnapshotDoesNotReload(t *testing.T) {
+	dir := t.TempDir()
+	store := beads.NewBdStore(dir, func(string, string, ...string) ([]byte, error) {
+		t.Error("unread snapshot triggered a bd read")
+		return nil, errors.New("unavailable")
+	})
+	cr := &CityRuntime{
+		cityPath: dir, cfg: &config.City{Daemon: config.DaemonConfig{NudgeDispatcher: "supervisor"}},
+		standaloneCityStore: store, sp: runtime.NewFake(), stderr: io.Discard,
+	}
+	cr.nudgeDispatchTick(context.Background(), nil)
+	cr.nudgeDispatchTick(context.Background(), newSessionBeadSnapshotWithError(errors.New("partial census")))
+}
+
+func TestNudgeDispatchTickStandaloneLoadsEachPass(t *testing.T) {
+	dir := t.TempDir()
+	var reads atomic.Int64
+	store := beads.NewBdStore(dir, func(_ string, _ string, args ...string) ([]byte, error) {
+		if slices.Contains(args, "--status=open") &&
+			(slices.Contains(args, "--type=session") || slices.Contains(args, "--label=gc:session")) {
+			reads.Add(1)
+		}
+		return []byte("[]"), nil
+	})
+	cr := &CityRuntime{
+		cityPath: dir, cfg: &config.City{Daemon: config.DaemonConfig{NudgeDispatcher: "supervisor"}},
+		standaloneCityStore: store, sp: runtime.NewFake(), stderr: io.Discard,
+	}
+	for pass := range 2 {
+		reads.Store(0)
+		cr.nudgeDispatchTick(context.Background())
+		if got := reads.Load(); got != 2 {
+			t.Fatalf("standalone pass %d: census reads=%d, want 2", pass, got)
+		}
 	}
 }
