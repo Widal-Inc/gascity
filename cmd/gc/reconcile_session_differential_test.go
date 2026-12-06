@@ -178,7 +178,7 @@ var parityUsageCloseKeys = []string{session.MetadataKeyUsageClosePending, sessio
 
 // parityStartKeys are the row keys a legacy start writes.
 var parityStartKeys = []string{
-	"state", "state_reason", "generation", "instance_token", "last_woke_at", "awake_started_at", "creation_complete_at", "primed_at", "prompt_hash",
+	"state", "state_reason", "generation", session.ControllerStartGenerationKey, "instance_token", "last_woke_at", "awake_started_at", "creation_complete_at", "primed_at", "prompt_hash",
 	"core_hash_breakdown", "live_hash", "started_config_hash", "started_launch_hash", "started_live_hash", "started_provision_hash", "pending_create_claim", "pending_create_started_at",
 }
 
