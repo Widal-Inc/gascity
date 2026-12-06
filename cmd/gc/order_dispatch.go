@@ -383,8 +383,8 @@ type memoryOrderDispatcher struct {
 	// by cacheMu.
 	poursWorkFailedUntil map[string]time.Time
 	// eventFloors holds, per scoped event order, the event seq its checks have
-	// read through with no match (eventCheckStart). Guarded by cacheMu; memory
-	// only, carried across rebuilds by carryEventFloorsFrom.
+	// read through with no match, or a run has durably consumed. Guarded by
+	// cacheMu; memory only, carried across rebuilds by carryEventFloorsFrom.
 	eventFloors map[string]uint64
 	// eventSeeds holds, per scoped event order, the event seq it was first
 	// watched from (watchEventOrders): the start of an order that has never
@@ -627,6 +627,11 @@ type orderDispatchCandidate struct {
 	// conditionResult is the prefetched verdict, nil for every trigger the
 	// parallel pass does not own.
 	conditionResult *orders.TriggerResult
+
+	// eventResult is a possible fire found before opening stores. Reuse it
+	// only if the live persisted cursor still gives the same starting seq.
+	eventResult *orders.TriggerResult
+	eventStart  uint64
 }
 
 // prefetchConditionResults runs every candidate condition check concurrently,
@@ -770,6 +775,39 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 			}
 		}
 
+		// A checked event floor proves a quiet order cannot fire. Check the
+		// local log before opening stores or reading its open-work gate and
+		// cursor. A possible fire still takes every live gate below and reads
+		// the persisted cursor in fireCandidate, including external advances.
+		var eventResult *orders.TriggerResult
+		var eventStart uint64
+		if a.Trigger == "event" {
+			m.cacheMu.Lock()
+			_, checkedBefore := m.eventFloors[a.ScopedName()]
+			m.cacheMu.Unlock()
+			if checkedBefore {
+				opts, optsErr := orderTriggerOptionsForTarget(cityPath, m.cfg, target, a)
+				if optsErr == nil {
+					start, head, err := m.eventCheckStart(a.ScopedName(), 0)
+					if err != nil {
+						logDispatchError(m.stderr, "gc: order dispatch: reading event head for %s: %v", a.ScopedName(), err)
+						continue
+					}
+					result := orders.CheckTriggerWithOptions(a, now, nil, m.ep, func(string) uint64 { return start }, opts)
+					if !result.Due {
+						if result.ReadFailed {
+							logDispatchError(m.stderr, "gc: order dispatch: %s %s", a.ScopedName(), result.Reason)
+						} else {
+							m.advanceEventFloor(a.ScopedName(), head)
+							m.clearOpenWorkSuppression(a.ScopedName())
+						}
+						continue
+					}
+					eventResult, eventStart = &result, start
+				}
+			}
+		}
+
 		storeKey := orderStoreTargetKey(target)
 		store, ok := stores[storeKey]
 		if !ok {
@@ -826,6 +864,7 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 			idx: idx, order: a, scoped: scoped,
 			target: target, store: store, storeKey: storeKey,
 			gateStores: storesForGate, gateStoreKeys: storeKeysForGate,
+			eventResult: eventResult, eventStart: eventStart,
 		}
 		cand.triggerOpts, cand.triggerErr = orderTriggerOptionsForTarget(cityPath, m.cfg, target, a)
 		// Thread the dispatch tick's context into the condition check so a
@@ -1020,6 +1059,7 @@ func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDi
 	}
 	cursorFn := orders.CursorAcross(orderFrontDoorsForStores(storesForGate))
 	var eventHead uint64
+	var eventResult *orders.TriggerResult
 	if a.Trigger == "event" {
 		cursor, _, err := bdCursorAcrossStores(a.ScopedName(), nil, storesForGate...)
 		if err != nil {
@@ -1032,6 +1072,9 @@ func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDi
 			return false
 		}
 		eventHead = head
+		if cand.eventResult != nil && start == cand.eventStart {
+			eventResult = cand.eventResult
+		}
 		cursorFn = func(string) uint64 {
 			return start
 		}
@@ -1060,9 +1103,12 @@ func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDi
 	// A condition order's verdict was already computed by the parallel pass;
 	// re-running it here would fork the check a second time.
 	var result orders.TriggerResult
-	if cand.conditionResult != nil {
+	switch {
+	case cand.conditionResult != nil:
 		result = *cand.conditionResult
-	} else {
+	case eventResult != nil:
+		result = *eventResult
+	default:
 		result = orders.CheckTriggerWithOptions(a, now, lastRunFn, m.ep, cursorFn, triggerOpts)
 	}
 	if lastRunErr != nil {
@@ -1758,10 +1804,9 @@ func (m *memoryOrderDispatcher) watchEventOrders() {
 	}
 }
 
-// advanceEventFloor records that an event order's check matched nothing in
-// the events through head, the head eventCheckStart read before the check:
-// the order's next check starts there. Call it only for a check that read the
-// log; one that failed (TriggerResult.ReadFailed) proves nothing.
+// advanceEventFloor records the head a successful check found no match through,
+// or a run cursor that was successfully persisted. The next check starts there.
+// A failed log read or an unconfirmed cursor write proves nothing.
 func (m *memoryOrderDispatcher) advanceEventFloor(scoped string, head uint64) {
 	m.cacheMu.Lock()
 	defer m.cacheMu.Unlock()
@@ -2219,6 +2264,7 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 			})
 			return
 		}
+		m.advanceEventFloor(scoped, headSeq)
 	}
 
 	env, err := orderExecEnvWithError(cityPath, m.cfg, target, a, vars)
@@ -2912,6 +2958,9 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 		})
 		m.markTrackingFailure(store, trackingID, scoped, a, headSeq)
 		return
+	}
+	if a.Trigger == "event" && m.ep != nil {
+		m.advanceEventFloor(scoped, headSeq)
 	}
 
 	m.rec.Record(events.Event{

@@ -413,3 +413,64 @@ func TestOrderDispatchEventCheckThatCannotReadKeepsItsStart(t *testing.T) {
 		t.Fatalf("exec runs once the log reads again = %d, want 1; stderr:\n%s", runs, stderr.String())
 	}
 }
+
+// A quiet event order has already checked the log through its floor. Looking
+// up its durable run cursor again cannot produce a matching event above that
+// floor, but costs two bd starts per order on a two-tier ledger.
+func TestOrderDispatchQuietEventOrderSkipsStoreReads(t *testing.T) {
+	ep := events.NewFake()
+	store := &eventFloorReadStore{Store: beads.NewMemStore()}
+	var runs int
+	var stderr bytes.Buffer
+	m := eventFloorDispatcher(rareEventOrder(), store, ep, &runs, &stderr)
+	now := time.Now()
+	tickOrders(t, m, now) // establish the durable cursor and the checked floor
+	store.lists = 0
+	for i := range 5 {
+		ep.Record(events.Event{Type: events.BeadCreated, Actor: "test"})
+		tickOrders(t, m, now.Add(time.Duration(i+1)*time.Minute))
+	}
+	if store.lists != 0 {
+		t.Fatalf("store lists for quiet event checks = %d, want 0; stderr: %s", store.lists, stderr.String())
+	}
+	ep.Record(events.Event{Type: events.AgentClaimsStalled, Actor: "controller"})
+	tickOrders(t, m, now.Add(6*time.Minute))
+	if runs != 1 || store.lists == 0 {
+		t.Fatalf("runs/lists after a matching event = %d/%d, want one run with a live store check; stderr: %s", runs, store.lists, stderr.String())
+	}
+}
+
+type eventFloorReadStore struct {
+	beads.Store
+	lists int
+}
+
+func (s *eventFloorReadStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	s.lists++
+	return s.Store.List(q)
+}
+
+func TestOrderDispatchQuietEventCheckRechecksCursorBeforeFiring(t *testing.T) {
+	ep := events.NewFake()
+	store := beads.NewMemStore()
+	var runs int
+	var stderr bytes.Buffer
+	a := rareEventOrder()
+	m := eventFloorDispatcher(a, store, ep, &runs, &stderr)
+	now := time.Now()
+	tickOrders(t, m, now)
+	ep.Record(events.Event{Type: a.On, Actor: "test"})
+	seq, err := ep.LatestSeq()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cursor := orders.EventCursor(seq)
+	// Another process consumed this event after our last quiet check.
+	if _, err := orders.NewStore(beads.OrdersStore{Store: store}).CreateRunClosed(a.ScopedName(), orders.RunOutcomeExec, &cursor, "consumed"); err != nil {
+		t.Fatal(err)
+	}
+	tickOrders(t, m, now.Add(time.Minute))
+	if runs != 0 {
+		t.Fatalf("runs = %d, want the fresh persisted cursor to prevent replay; stderr: %s", runs, stderr.String())
+	}
+}
