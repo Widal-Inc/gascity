@@ -6939,6 +6939,10 @@
       "PoolDemandHolder": {
         "additionalProperties": false,
         "properties": {
+          "kept": {
+            "format": "int64",
+            "type": "integer"
+          },
           "places": {
             "format": "int64",
             "type": "integer"
@@ -6971,6 +6975,10 @@
               "array",
               "null"
             ]
+          },
+          "kept": {
+            "format": "int64",
+            "type": "integer"
           },
           "max": {
             "format": "int64",
@@ -7012,6 +7020,7 @@
           "scope",
           "max",
           "current",
+          "kept",
           "wanted",
           "placed",
           "work_beads",

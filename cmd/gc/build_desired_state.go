@@ -548,8 +548,9 @@ type desiredStateOptions struct {
 	readOnly bool
 	// agentSubset says the config holds only some of the city's agents (the
 	// workflow-control pass builds the control dispatchers alone). Its caps
-	// count only those agents' sessions, so the build reports no cap wait
-	// to the pool demand cap watch: the full pass is the one that can tell.
+	// count only those agents' sessions and it sees no other pool's wait, so
+	// the build keeps no pool wait: it tells the pool demand cap watch
+	// nothing and leaves the pool yield's clock as it was.
 	agentSubset bool
 }
 
@@ -813,17 +814,21 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		// A seat parked on pre-assigned blocked work stays desired but takes
 		// no cap headroom (ga-ylpbsy.16). A partial work read parks nothing.
 		parked := parkSeatsForDemand(cfg, [][]session.Info{sessionBeads.OpenInfos()}, assignedWorkBeads, assignedWorkStoreRefs, readyAssigned, storePartial, poolDecisionTime.UTC())
-		// The pool yield ([workspace] pool_yield_after) counts each pool's
-		// wait across passes; only a pass that may write keeps what it saw.
+		// Two features follow pools that wait under a full shared cap across
+		// passes, from one definition (poolWaitsUnderSharedCap): the pool
+		// yield ([workspace] pool_yield_after) counts how long each waits, and
+		// the city's pool demand cap watch tells a person when a wait begins
+		// and ends (pool_demand_cap_watch.go). Only a pass that may write and
+		// sees every agent of the city keeps what it saw. A read-only build, a
+		// plan, or the control-dispatcher pass (agentSubset: its config holds
+		// only the dispatchers, so it sees no pool wait) would end the waits of
+		// the pools it does not see.
+		keepsPoolWaits := !bp.readOnly && !bp.planOnly && !opts.agentSubset
 		yieldClock := poolYieldClockFor(cityPath)
 		yield := yieldClock.begin(cfg)
-		// The city's controller tells a person when a shared cap holds a
-		// pool's work back (pool_demand_cap_watch.go). A read-only build or
-		// one over a subset of the agents sees only part of the caps' use,
-		// so it tells nothing.
 		var capWatch *poolDemandCapWatch
 		var capReport *poolDemandCapReport
-		if !opts.readOnly && !opts.agentSubset {
+		if keepsPoolWaits {
 			if capWatch = poolDemandCapWatchFor(cityPath); capWatch != nil {
 				capReport = newPoolDemandCapReport()
 			}
@@ -841,7 +846,7 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			trace,
 			capReport,
 		)
-		if !bp.readOnly && !bp.planOnly {
+		if keepsPoolWaits {
 			yieldClock.end(yield)
 		}
 		capWatch.observe(capReport, scaleCheckPartialTemplates, storePartial || openSessionBeadsErr != nil)

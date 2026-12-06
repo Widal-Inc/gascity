@@ -2899,6 +2899,7 @@ export type PendingInteraction = {
 };
 
 export type PoolDemandHolder = {
+    kept?: number;
     places: number;
     template: string;
 };
@@ -2907,6 +2908,7 @@ export type PoolDemandPayload = {
     cause?: string;
     current: number;
     held_by: Array<PoolDemandHolder> | null;
+    kept: number;
     max: number;
     placed: number;
     rig?: string;

@@ -14,21 +14,34 @@ package main
 // and one when it ends, each written as one line to the controller's stderr
 // and recorded as an event:
 //
-//   - pool.demand_capped: a workspace or rig cap cut the new sessions the
-//     template's work asks for. It names the template, the cap, the work that
-//     waits and the templates that hold the cap's places.
-//   - pool.demand_served: the wait ended. The work got its places (cause
-//     placed), or no new work waits for the template any more (cause gone).
+//   - pool.demand_capped: a full workspace or rig cap holds back new sessions
+//     the template's work asks for. It names the template, the cap, the work
+//     that waits, and the templates that hold the cap's places or keep them
+//     for their min_active_sessions.
+//   - pool.demand_served: the wait ended. The work got every place it asks
+//     for (cause placed), the template's own max_active_sessions now limits
+//     it (cause own_cap), or no new work waits for it any more (cause gone).
 //
-// A wait that goes on is not reported again: a pass that cuts the template
-// again only refreshes what the end will report. A pass that read the
+// Whether a template waits is poolWaitsUnderSharedCap's answer, read once per
+// pass after givePoolNewDemandPlaces gave out the free places, against the
+// pass's final usage: the same definition the pool yield (markPoolYield)
+// uses, counting the places kept for other templates' floors as
+// capNewDemandCount does.
+//
+// A wait that goes on is not reported again: a pass that finds the template
+// waiting again only refreshes what the end will report. A pass that read the
 // template's demand, or the city's work or sessions, only in part ends no
-// wait, since it can miss work that still waits. A template's own
-// max_active_sessions is not reported here: it is the pool's own setting, and
-// the trace covers it. The watch holds no judgment and changes no decision:
-// it reads what the demand pass decided. Its state is in memory, so a
-// controller restart forgets it and reports a wait that still stands once
-// more.
+// wait, since it can miss work that still waits. The watch holds no judgment
+// and changes no decision: it reads what the demand pass decided. Its state is
+// in memory, so a controller restart forgets it and reports a wait that still
+// stands once more.
+//
+// The watch reads the legacy build pass (buildDesiredState's pool demand
+// compute). The number of sessions the reconciler keeps awake comes from a
+// count-only compute of the same inputs (loadDemandSnapshot's
+// second_pool_compute, or the tick's compute_pool_desired), and the build runs
+// only when the demand snapshot refreshes. So an end can be told one refresh
+// late, and while the snapshot is cached the watch hears nothing.
 
 import (
 	"context"
@@ -40,7 +53,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/events"
 )
 
@@ -48,97 +60,128 @@ import (
 // it only counts the rest. The event carries them all.
 const poolDemandCapLineBeads = 10
 
-// poolDemandCut is what a workspace or rig cap cut from one template's new
-// demand in one pass.
+// poolDemandCut is how a full workspace or rig cap holds back one template's
+// new demand in one pass, read against the pass's final usage.
 type poolDemandCut struct {
 	scope   string // events.PoolDemandScopeWorkspace or events.PoolDemandScopeRig
 	rig     string // the rig, for scope rig
 	max     int
-	current int // the cap's places taken when the template's turn came
+	current int // the cap's places held at the end of the pass
+	kept    int // places kept for other templates' min_active_sessions
 	wanted  int // new sessions the template's work asked for
 	placed  int // new sessions it got
 	heldBy  []events.PoolDemandHolder
 	waiting []string // routed beads that got no place
 }
 
-// newDemandCapCut is the cut a workspace or rig cap makes in template's new
-// demand, read from usage before the template's own requests are accepted. ok
-// is false when nothing is cut, or when what cuts is the template's own
-// max_active_sessions or a rig that does not resolve: those are the template's
-// own settings.
-func newDemandCapCut(template string, agent *config.Agent, limits nestedCapLimits, usage nestedCapUsage, wanted, placed int) (poolDemandCut, bool) {
-	if wanted <= 0 || placed >= wanted || limits.agentRigUnresolved[template] {
-		return poolDemandCut{}, false
-	}
-	_, reason, capMax, current, blockers := newDemandBlockingScope(template, agent, limits, usage)
-	cut := poolDemandCut{max: capMax, current: current, wanted: wanted, placed: placed, heldBy: poolDemandHolders(blockers)}
-	switch reason {
-	case TraceReasonWorkspaceCap:
-		cut.scope = events.PoolDemandScopeWorkspace
-	case TraceReasonRigCap:
-		cut.scope = events.PoolDemandScopeRig
-		cut.rig = limits.agentRig[template]
-	default:
-		return poolDemandCut{}, false
-	}
-	return cut, true
+// poolDemandTurn is one template's share of one pass, as the watch reads it.
+type poolDemandTurn struct {
+	wanted int // new sessions its work asked for
+	placed int // new sessions it got
+	// cut is set when a full shared cap holds its work back
+	// (poolWaitsUnderSharedCap), and nil when it does not.
+	cut *poolDemandCut
+	// ownLimit says what of the template's own holds it back when it got
+	// fewer than it wants and no shared cap is the reason: its
+	// max_active_sessions, or a rig that does not resolve.
+	ownLimit string
 }
 
-// poolDemandHolders counts the accepted requests that hold a cap's places by
-// template, most places first, then by name.
-func poolDemandHolders(requests []SessionRequest) []events.PoolDemandHolder {
-	counts := make(map[string]int)
-	for _, req := range requests {
-		counts[req.Template]++
+// poolDemandCapReport is what one demand pass tells the watch: every template
+// that had new demand, with what it wanted and got, and how a full shared cap
+// held it back, if one did.
+type poolDemandCapReport struct {
+	turns map[string]poolDemandTurn
+}
+
+func newPoolDemandCapReport() *poolDemandCapReport {
+	return &poolDemandCapReport{turns: map[string]poolDemandTurn{}}
+}
+
+// noteShare records share's turn in the pass. usage and floors are the pass's
+// final usage and its floor reservations. A nil report notes nothing.
+func (r *poolDemandCapReport) noteShare(share *poolNewDemandShare, limits nestedCapLimits, usage nestedCapUsage, floors nestedCapFloorReservations) {
+	if r == nil || share.effectiveDemand <= 0 {
+		return
 	}
-	holders := make([]events.PoolDemandHolder, 0, len(counts))
-	for template, places := range counts {
-		holders = append(holders, events.PoolDemandHolder{Template: template, Places: places})
+	turn := poolDemandTurn{wanted: share.effectiveDemand, placed: share.places}
+	wait, waits := poolWaitsUnderSharedCap(share, limits, usage, floors)
+	switch {
+	case waits:
+		turn.cut = poolDemandCutOf(share, wait, limits, usage, floors)
+	case share.unresolved:
+		turn.ownLimit = "its rig does not resolve, so it takes no new session"
+	case turn.placed < turn.wanted:
+		turn.ownLimit = fmt.Sprintf("its own max_active_sessions (%d) now limits it", limits.agentMax[share.template])
+	}
+	r.turns[share.template] = turn
+}
+
+// poolDemandCutOf describes wait for the line and the event: the cap, who
+// holds its places and who keeps them for a floor, and the routed beads of
+// share that got no place.
+func poolDemandCutOf(share *poolNewDemandShare, wait poolSharedCapWait, limits nestedCapLimits, usage nestedCapUsage, floors nestedCapFloorReservations) *poolDemandCut {
+	cut := &poolDemandCut{
+		scope:   events.PoolDemandScopeWorkspace,
+		max:     wait.capMax,
+		current: wait.held,
+		kept:    wait.kept,
+		wanted:  share.effectiveDemand,
+		placed:  share.places,
+	}
+	if wait.rig != "" {
+		cut.scope, cut.rig = events.PoolDemandScopeRig, wait.rig
+	}
+	inScope := func(template string) bool { return wait.rig == "" || limits.agentRig[template] == wait.rig }
+	held := make(map[string]int)
+	for _, req := range usage.requests {
+		if inScope(req.Template) {
+			held[req.Template]++
+		}
+	}
+	kept := make(map[string]int)
+	for template, minimum := range floors {
+		if template == share.template || !inScope(template) {
+			continue
+		}
+		if unmet := minimum - usage.agentCount[template]; unmet > 0 {
+			kept[template] = unmet
+		}
+	}
+	cut.heldBy = poolDemandHolders(held, kept)
+	given := make(map[string]bool, len(share.requests))
+	for _, req := range share.requests {
+		if req.WorkBeadID != "" {
+			given[req.WorkBeadID] = true
+		}
+	}
+	for _, id := range share.demand.WorkBeadIDs {
+		if id != "" && !given[id] {
+			cut.waiting = append(cut.waiting, id)
+		}
+	}
+	return cut
+}
+
+// poolDemandHolders lists the templates that hold a cap's places or keep them
+// for their floor, most places first, then by name.
+func poolDemandHolders(held, kept map[string]int) []events.PoolDemandHolder {
+	holders := make([]events.PoolDemandHolder, 0, len(held)+len(kept))
+	for template, places := range held {
+		holders = append(holders, events.PoolDemandHolder{Template: template, Places: places, Kept: kept[template]})
+	}
+	for template, n := range kept {
+		if held[template] == 0 {
+			holders = append(holders, events.PoolDemandHolder{Template: template, Kept: n})
+		}
 	}
 	sort.Slice(holders, func(i, j int) bool {
-		if holders[i].Places != holders[j].Places {
-			return holders[i].Places > holders[j].Places
+		if ti, tj := holders[i].Places+holders[i].Kept, holders[j].Places+holders[j].Kept; ti != tj {
+			return ti > tj
 		}
 		return holders[i].Template < holders[j].Template
 	})
 	return holders
-}
-
-// poolDemandCapReport is what one demand pass tells the watch: the templates
-// that had new demand, and the cuts a workspace or rig cap made in it.
-type poolDemandCapReport struct {
-	demanded map[string]bool
-	cuts     map[string]poolDemandCut
-}
-
-func newPoolDemandCapReport() *poolDemandCapReport {
-	return &poolDemandCapReport{demanded: map[string]bool{}, cuts: map[string]poolDemandCut{}}
-}
-
-// note records one template's turn in the pass: wanted new sessions, the cut
-// read before its requests were accepted (cutOK false: none), the beads its
-// demand names, and the requests it was given. A nil report notes nothing.
-func (r *poolDemandCapReport) note(template string, wanted int, cut poolDemandCut, cutOK bool, demandBeads []string, given []SessionRequest) {
-	if r == nil || wanted <= 0 {
-		return
-	}
-	r.demanded[template] = true
-	if !cutOK {
-		return
-	}
-	placed := make(map[string]bool, len(given))
-	for _, req := range given {
-		if req.WorkBeadID != "" {
-			placed[req.WorkBeadID] = true
-		}
-	}
-	cut.waiting = nil
-	for _, id := range demandBeads {
-		if id != "" && !placed[id] {
-			cut.waiting = append(cut.waiting, id)
-		}
-	}
-	r.cuts[template] = cut
 }
 
 // poolDemandWait is one template's open wait under a cap.
@@ -179,28 +222,28 @@ func (w *poolDemandCapWatch) observe(report *poolDemandCapReport, partial map[st
 	w.mu.Lock()
 	now := w.now().UTC()
 	var out []events.Event
-	for _, template := range sortedPoolDemandKeys(report.cuts) {
-		cut := report.cuts[template]
-		if wait, ok := w.waits[template]; ok {
-			wait.last = cut
+	for _, template := range sortedPoolDemandKeys(report.turns) {
+		turn := report.turns[template]
+		if turn.cut == nil {
 			continue
 		}
-		wait := &poolDemandWait{since: now, last: cut}
+		if wait, ok := w.waits[template]; ok {
+			wait.last = *turn.cut
+			continue
+		}
+		wait := &poolDemandWait{since: now, last: *turn.cut}
 		w.waits[template] = wait
 		out = append(out, poolDemandCappedEvent(template, wait, now))
 	}
 	if !partialPass {
 		for _, template := range sortedPoolDemandKeys(w.waits) {
-			if _, still := report.cuts[template]; still || partial[template] {
+			turn, demanded := report.turns[template]
+			if (demanded && turn.cut != nil) || partial[template] {
 				continue
 			}
 			wait := w.waits[template]
 			delete(w.waits, template)
-			cause := events.PoolDemandCauseGone
-			if report.demanded[template] {
-				cause = events.PoolDemandCausePlaced
-			}
-			out = append(out, poolDemandServedEvent(template, wait, cause, now))
+			out = append(out, poolDemandServedEvent(template, wait, turn, demanded, now))
 		}
 	}
 	w.mu.Unlock()
@@ -221,8 +264,15 @@ func sortedPoolDemandKeys[V any](m map[string]V) []string {
 	return keys
 }
 
-func poolDemandPayload(template string, wait *poolDemandWait, cause string) json.RawMessage {
+// poolDemandPayload is the event payload for template's wait. On the wait's
+// end, turn is the pass that ended it: its wanted and placed replace the
+// wait's last reading, and the other fields stay that reading.
+func poolDemandPayload(template string, wait *poolDemandWait, end *poolDemandTurn, cause string) json.RawMessage {
 	cut := wait.last
+	wanted, placed := cut.wanted, cut.placed
+	if end != nil {
+		wanted, placed = end.wanted, end.placed
+	}
 	waiting := cut.waiting
 	if waiting == nil {
 		waiting = []string{}
@@ -237,8 +287,9 @@ func poolDemandPayload(template string, wait *poolDemandWait, cause string) json
 		Rig:       cut.rig,
 		Max:       cut.max,
 		Current:   cut.current,
-		Wanted:    cut.wanted,
-		Placed:    cut.placed,
+		Kept:      cut.kept,
+		Wanted:    wanted,
+		Placed:    placed,
 		WorkBeads: waiting,
 		HeldBy:    heldBy,
 		Since:     wait.since,
@@ -249,31 +300,46 @@ func poolDemandPayload(template string, wait *poolDemandWait, cause string) json
 
 func poolDemandCappedEvent(template string, wait *poolDemandWait, now time.Time) events.Event {
 	cut := wait.last
+	label := poolDemandCapLabel(cut)
+	use := fmt.Sprintf("%d of its %d places are held", cut.current, cut.max)
+	if cut.kept > 0 {
+		use += fmt.Sprintf(" and %d are kept for other pools' min_active_sessions,", cut.kept)
+	}
 	return events.Event{
 		Type:    events.PoolDemandCapped,
 		Ts:      now,
 		Actor:   "controller",
 		Subject: template,
-		Message: fmt.Sprintf("pool %s gets no new session: %s is full, %d of %d places are held by %s. %d of the %d new sessions its work asks for wait for a free place. Waiting work: %s.",
-			template, poolDemandCapLabel(cut), cut.current, cut.max, poolDemandHolderList(cut.heldBy), cut.wanted-cut.placed, cut.wanted, poolDemandBeadList(cut.waiting)),
-		Payload: poolDemandPayload(template, wait, ""),
+		Message: fmt.Sprintf("pool %s waits for a free place. %s%s is full: %s by %s. It got %d of the %d new sessions its work asks for. Waiting work: %s.",
+			template, strings.ToUpper(label[:1]), label[1:], use, poolDemandHolderList(cut.heldBy), cut.placed, cut.wanted, poolDemandBeadList(cut.waiting)),
+		Payload: poolDemandPayload(template, wait, nil, ""),
 	}
 }
 
-func poolDemandServedEvent(template string, wait *poolDemandWait, cause string, now time.Time) events.Event {
+// poolDemandServedEvent ends template's wait. turn is the template's turn in
+// the pass that ended it; demanded is false when it had no new demand then.
+func poolDemandServedEvent(template string, wait *poolDemandWait, turn poolDemandTurn, demanded bool, now time.Time) events.Event {
 	waited := now.Sub(wait.since).Round(time.Second)
-	how := "its work got the new sessions it asks for"
-	if cause == events.PoolDemandCauseGone {
-		how = "no new work waits for it any more"
+	cause, how := events.PoolDemandCauseGone, "no new work waits for it any more"
+	end := &turn
+	switch {
+	case !demanded:
+		end = &poolDemandTurn{}
+	case turn.placed >= turn.wanted:
+		cause = events.PoolDemandCausePlaced
+		how = "its work got every new session it asks for"
+	default:
+		cause = events.PoolDemandCauseOwnCap
+		how = fmt.Sprintf("%s, and it got %d of the %d new sessions its work asks for", turn.ownLimit, turn.placed, turn.wanted)
 	}
 	return events.Event{
 		Type:    events.PoolDemandServed,
 		Ts:      now,
 		Actor:   "controller",
 		Subject: template,
-		Message: fmt.Sprintf("pool %s no longer waits under %s: %s. It waited %s, since %s.",
+		Message: fmt.Sprintf("pool %s no longer waits for a place under %s: %s. It waited %s, since %s.",
 			template, poolDemandCapLabel(wait.last), how, waited, wait.since.Format(time.RFC3339)),
-		Payload: poolDemandPayload(template, wait, cause),
+		Payload: poolDemandPayload(template, wait, end, cause),
 	}
 }
 
@@ -290,7 +356,14 @@ func poolDemandHolderList(holders []events.PoolDemandHolder) string {
 	}
 	parts := make([]string, 0, len(holders))
 	for _, h := range holders {
-		parts = append(parts, fmt.Sprintf("%s (%d)", h.Template, h.Places))
+		switch {
+		case h.Kept == 0:
+			parts = append(parts, fmt.Sprintf("%s (%d)", h.Template, h.Places))
+		case h.Places == 0:
+			parts = append(parts, fmt.Sprintf("%s (%d kept for its min_active_sessions)", h.Template, h.Kept))
+		default:
+			parts = append(parts, fmt.Sprintf("%s (%d, and %d kept for its min_active_sessions)", h.Template, h.Places, h.Kept))
+		}
 	}
 	return strings.Join(parts, ", ")
 }

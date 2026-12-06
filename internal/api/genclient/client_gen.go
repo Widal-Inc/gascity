@@ -4623,6 +4623,7 @@ type PendingInteraction struct {
 
 // PoolDemandHolder defines model for PoolDemandHolder.
 type PoolDemandHolder struct {
+	Kept     *int64 `json:"kept,omitempty"`
 	Places   int64  `json:"places"`
 	Template string `json:"template"`
 }
@@ -4632,6 +4633,7 @@ type PoolDemandPayload struct {
 	Cause     *string             `json:"cause,omitempty"`
 	Current   int64               `json:"current"`
 	HeldBy    *[]PoolDemandHolder `json:"held_by"`
+	Kept      int64               `json:"kept"`
 	Max       int64               `json:"max"`
 	Placed    int64               `json:"placed"`
 	Rig       *string             `json:"rig,omitempty"`

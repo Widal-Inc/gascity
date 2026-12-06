@@ -254,28 +254,49 @@ the legacy reconciler: the v2 latch refuses v2 and says why.
 
 ### When a shared cap holds a pool back
 
-`[workspace] max_active_sessions` and a rig's `max_active_sessions` are
-shared by every pool under them. When one is full, a pool whose routed
-work waits gets no new session until a place frees. The controller's
-pool demand cap watch (`cmd/gc/pool_demand_cap_watch.go`) says so once
-per wait, with no trace armed:
+When a shared cap is full, a pool whose routed work waits gets no new
+session until a place frees. The controller's pool demand cap watch
+(`cmd/gc/pool_demand_cap_watch.go`) says so once per wait, with no trace
+armed.
 
-- When a workspace or rig cap first cuts a template's new sessions, it
-  writes one line to the controller's stderr and records
-  `pool.demand_capped`. Both name the template, the cap, the routed beads
-  that got no place, and the templates that hold the cap's places.
+A pool waits under a full shared cap when, after the pass has given out
+the free places, it still wants a place, its own `max_active_sessions`
+allows one, and its rig's cap or the workspace cap is full. A cap is full
+when the places held plus the places kept for other pools'
+`min_active_sessions` reach it, the same terms the places are given by.
+The pool yield above reads this same definition
+(`poolWaitsUnderSharedCap`) and adds one condition of its own: the pool
+holds fewer places than its fair share. So the yield's clock counts only
+the part of a wait spent below the fair share, and a pool at its fair
+share can wait in the watch's sense while the yield leaves it alone.
+
+- When a pool starts to wait, the watch writes one line to the
+  controller's stderr and records `pool.demand_capped`. Both name the
+  pool, the cap, how many of its places are held and kept, the pools that
+  hold or keep them, how many new sessions the pool got of those its work
+  asks for, and the routed beads that got no place.
 - When the wait ends, it writes one more line and records
   `pool.demand_served`, with `since` (when the wait began) and `cause`:
-  `placed` when the work got its places, `gone` when no new work waits
-  for the template any more.
+  `placed` when the work got every place it asks for, `own_cap` when the
+  pool's own `max_active_sessions` now limits it (it still got fewer than
+  it asks for), and `gone` when no new work waits for it any more.
 
-A wait that goes on is not reported again. A pass that read the
-template's demand, or the city's work or sessions, only in part ends no
-wait. A template's own `max_active_sessions` is not reported: it is the
-pool's own setting, and `gc trace` shows it. An order on
-`pool.demand_capped` can tell a person that work waits for a free place.
-Only the legacy session reconciler feeds the watch today; the v2 decide
-pass, which must stay free of side effects, does not yet.
+A wait that goes on is not reported again. A pass that read the pool's
+demand, or the city's work or sessions, only in part ends no wait. Only a
+pass that may write and sees every agent keeps what it learns of a wait,
+for the watch and for the yield's clock alike: a read-only build and the
+control-dispatcher pass, which sees the dispatchers alone, keep nothing.
+An order on `pool.demand_capped` can tell a person that work waits for a
+free place.
+
+The watch reads the legacy build pass (`buildDesiredState`'s pool demand
+compute). The number of sessions the reconciler keeps awake comes from a
+count-only compute of the same inputs (`loadDemandSnapshot`'s
+`second_pool_compute`, or the tick's `compute_pool_desired`), and the
+build pass runs only when the demand snapshot refreshes. So the watch can
+tell an end one refresh late, and while the snapshot is cached it hears
+nothing. The v2 decide pass, which must stay free of side effects, does
+not feed the watch yet.
 
 ## Downscaling (full design — implement later)
 

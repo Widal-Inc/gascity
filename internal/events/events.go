@@ -87,17 +87,18 @@ const (
 	// template off it. Any hold on the template's demand is lifted.
 	AgentClaimsResumed = "agent.claims_resumed"
 	// PoolDemandCapped fires when the controller's pool demand cap watch
-	// (cmd/gc/pool_demand_cap_watch.go) sees the city's session cap
-	// ([workspace] max_active_sessions) or a rig's cap first cut the new
-	// sessions a pool template's routed work asks for. The payload names the
-	// template, the cap, the work that waits and the templates that hold the
-	// cap's places. It is raised once per wait, not once per tick, so an
-	// order can tell a person that work waits for a free place.
+	// (cmd/gc/pool_demand_cap_watch.go) first sees a full city session cap
+	// ([workspace] max_active_sessions) or rig cap hold back new sessions a
+	// pool template's routed work asks for. The payload names the template,
+	// the cap, the work that waits and the templates that hold the cap's
+	// places or keep them for their min_active_sessions. It is raised once per
+	// wait, not once per tick, so an order can tell a person that work waits
+	// for a free place.
 	PoolDemandCapped = "pool.demand_capped"
 	// PoolDemandServed fires when a wait that PoolDemandCapped began ends:
-	// the template's work got its places (cause placed), or no work waits
-	// for it any more (cause gone). Since in the payload is when the wait
-	// began.
+	// the template's work got every place it asks for (cause placed), its own
+	// max_active_sessions now limits it (cause own_cap), or no work waits for
+	// it any more (cause gone). Since in the payload is when the wait began.
 	PoolDemandServed = "pool.demand_served"
 	// HookClaimReclaimedStale fires when gc hook --claim (ga-7rj87d), opted in
 	// via config.Agent.AutoReclaimStaleClaims, recovers a route-matched
