@@ -513,7 +513,10 @@ func forgetWorkStarted(front *session.Store, sessionID string, key hookStartedKe
 // current one is no evidence to any reader. A stamp that already names the
 // claim is not written again: the hook re-adopts its claim on every turn. A
 // row it may not stamp is an error, and the caller fails open on it, as it
-// did before: the claim is delivered and reported unrecorded.
+// did before: the claim is delivered and reported unrecorded. The stamp goes
+// to the id the read returned, not the one from the environment, as in
+// SetCurrentClaim: bd looks ids up by prefix, so a write by the raw id could
+// land on another session row whose id starts the same way.
 func stampClaimStarted(front *session.Store, sessionID string, fence hookStartedFence, beadID string) (hookStartedResult, error) {
 	beadID = strings.TrimSpace(beadID)
 	if fence.Token == "" || beadID == "" {
@@ -534,7 +537,7 @@ func stampClaimStarted(front *session.Store, sessionID string, fence hookStarted
 	if strings.TrimSpace(fresh.ExecutionClaimStarted) == stamp {
 		return hookStartedStamped, nil
 	}
-	if err := front.SetMarker(sessionID, executionClaimStartedKey, stamp); err != nil {
+	if err := front.SetMarker(fresh.ID, executionClaimStartedKey, stamp); err != nil {
 		return hookStartedUnrecorded, fmt.Errorf("%w, and stamping it started failed: %w", beads.ErrConditionalWriteUnsupported, err)
 	}
 	return hookStartedStamped, nil
@@ -544,7 +547,7 @@ func stampClaimStarted(front *session.Store, sessionID string, fence hookStarted
 // beadID, for an unwind that gives the claim back on a row whose store has no
 // conditional writes: a released claim must not read as started. A closed
 // row, and a stamp that names another claim or another incarnation, are left
-// alone.
+// alone. Like stampClaimStarted, it writes to the id the read returned.
 func forgetClaimStarted(front *session.Store, sessionID, beadID string) error {
 	fresh, err := front.Get(sessionID)
 	if err != nil {
@@ -553,7 +556,7 @@ func forgetClaimStarted(front *session.Store, sessionID, beadID string) error {
 	if fresh.Closed || strings.TrimSpace(fresh.ExecutionClaimStarted) != startedStamp(fresh.InstanceToken, beadID) {
 		return nil
 	}
-	return front.SetMarker(sessionID, executionClaimStartedKey, "")
+	return front.SetMarker(fresh.ID, executionClaimStartedKey, "")
 }
 
 // hookSessionWorkStarted is the production ReadWorkStarted seam: the session

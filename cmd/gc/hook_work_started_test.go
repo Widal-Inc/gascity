@@ -587,7 +587,26 @@ type unfencedRow struct {
 
 func newUnfencedRow(t *testing.T) *unfencedRow {
 	t.Helper()
+	return newUnfencedRowOn(t, beads.NewMemStore())
+}
+
+// newRequireModeRow is newUnfencedRow on a store stamped with
+// conditional_writes = "require" that cannot make conditional writes: its
+// fenced write is refused with the typed ConditionalWritesRequiredError, not
+// beads.ErrConditionalWriteUnsupported.
+func newRequireModeRow(t *testing.T) *unfencedRow {
+	t.Helper()
 	m := beads.NewMemStore()
+	if err := beads.StampOpenedStore(m, "MemStore", gate.Require, false, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	m.DisableConditionalWrites = true
+	return newUnfencedRowOn(t, m)
+}
+
+// newUnfencedRowOn is newUnfencedRow on m.
+func newUnfencedRowOn(t *testing.T, m *beads.MemStore) *unfencedRow {
+	t.Helper()
 	m.HonorExplicitIDs = true
 	b, err := m.Create(sessionRow(startedSessionID, "session_name", "worker-1", "state", "active", "generation", "7", "instance_token", startedToken))
 	if err != nil {
@@ -667,18 +686,28 @@ func TestHookClaimStampsStartedWhereTheRowCannotBeFenced(t *testing.T) {
 // be fenced is written blind, so the hook reads the row first and stamps only
 // an open row of its own incarnation. A row it may not stamp leaves the claim
 // delivered, as before, and reported unrecorded once. Kills a stamp under
-// another incarnation's token or on a closed row.
+// another incarnation's token or on a closed row. A store in
+// conditional_writes = "require" mode that cannot make conditional writes
+// gets no blind write either: the mode forbids one, and the hook reports the
+// refusal and still delivers the claim. Kills a change that lets the typed
+// refusal match beads.ErrConditionalWriteUnsupported (an Unwrap on
+// ConditionalWritesRequiredError, say) and so turns on blind writes there.
 func TestHookClaimStampsOnlyItsOwnOpenRow(t *testing.T) {
 	for name, c := range map[string]struct {
-		env   []string
-		close bool
+		env     []string
+		close   bool
+		require bool
 	}{
 		"another token":      {env: startedEnv("tok-0", "7")},
 		"another generation": {env: startedEnv(startedToken, "6")},
 		"a closed row":       {env: startedEnv(startedToken, "7"), close: true},
+		"require mode":       {env: startedEnv(startedToken, "7"), require: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			row := newUnfencedRow(t)
+			if c.require {
+				row = newRequireModeRow(t)
+			}
 			if c.close {
 				if err := row.store.Close(row.id); err != nil {
 					t.Fatal(err)
@@ -697,6 +726,9 @@ func TestHookClaimStampsOnlyItsOwnOpenRow(t *testing.T) {
 			}
 			if len(l.unrecorded) != 1 || strings.Count(stderr.String(), "delivering it anyway") != 1 {
 				t.Fatalf("unrecorded %v, stderr %q; want one event and one line", l.unrecorded, stderr.String())
+			}
+			if c.require && !strings.Contains(stderr.String(), "conditional_writes refused") {
+				t.Fatalf("stderr %q; want the require mode's refusal named", stderr.String())
 			}
 		})
 	}
