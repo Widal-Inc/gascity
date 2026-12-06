@@ -93,6 +93,9 @@ func ValidateDurations(cfg *City, source string) []string {
 		}
 	}
 
+	// Workspace config durations.
+	check("[workspace]", "pool_yield_after", cfg.Workspace.PoolYieldAfter)
+
 	// Session config durations.
 	check("[session]", "setup_timeout", cfg.Session.SetupTimeout)
 	check("[session]", "setup_max_timeout", cfg.Session.SetupMaxTimeout)

@@ -34,6 +34,7 @@ var v2RefusalCases = []struct {
 		c.Agents = []config.Agent{{Name: "a", MaxSessionAge: "5h"}, {Name: "b"}, {Name: "c", MaxSessionAge: "1h"}}
 	}, "agent max_session_age on a, c", "PAR-AGE"},
 	{"chat idle_timeout", func(c *config.City) { c.ChatSessions.IdleTimeout = "30m" }, "[chat_sessions] idle_timeout", "PAR-CHAT"},
+	{"pool_yield_after", func(c *config.City) { c.Workspace.PoolYieldAfter = "10m" }, "[workspace] pool_yield_after", ""},
 	{"k8s", func(c *config.City) { c.Session.Provider = "k8s" }, `[session] provider = "k8s"`, "PAR-K8S"},
 	{"hybrid", func(c *config.City) { c.Session.Provider = "hybrid" }, `[session] provider = "hybrid"`, "PAR-K8S"},
 	{"herdr", func(c *config.City) { c.Session.Provider = " herdr " }, `[session] provider = "herdr"`, "PAR-HERDR"},
@@ -73,10 +74,11 @@ func TestV2LatchRefusesEachDeferredFeature(t *testing.T) {
 		c.Agents = []config.Agent{{Name: "worker", DependsOn: []string{"db"}, MaxSessionAge: "5h"}}
 		c.Session.ProgressStallTimeout, c.Session.ClaimHolderStallTimeout = "30m", "30m"
 		c.ChatSessions.IdleTimeout = "30m"
+		c.Workspace.PoolYieldAfter = "10m"
 		c.Session.Provider = "k8s"
 	})
-	if got := len(v2LatchRefusals(all, "", nil)); got != 4 {
-		t.Errorf("v2LatchRefusals(every feature) = %d refusals, want 4", got)
+	if got := len(v2LatchRefusals(all, "", nil)); got != 5 {
+		t.Errorf("v2LatchRefusals(every feature) = %d refusals, want 5", got)
 	}
 	_, err := latchReconcilerMode(all, "", noEnv)
 	if err == nil {
@@ -107,6 +109,7 @@ func TestV2LatchAdmitsInScopeFeatures(t *testing.T) {
 		}
 		c.Session.ProgressStallTimeout = "0"
 		c.ChatSessions.IdleTimeout = "0"
+		c.Workspace.PoolYieldAfter = "0"
 	})
 	for _, provider := range []string{"", "tmux", "acp", "subprocess", "fake", "fail"} {
 		cfg.Session.Provider = provider

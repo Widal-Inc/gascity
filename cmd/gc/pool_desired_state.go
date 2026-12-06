@@ -80,9 +80,9 @@ type SessionRequest struct {
 	// last binding recorded (poolSeatBindingPatch).
 	NameRefused bool
 	// YieldTo names the pool this request's session yields its place to, or
-	// is "". markPoolYield sets it on the concrete requests of a pool that
-	// holds more than its fair share of a full workspace or rig cap while
-	// another pool's work has waited for a place longer than poolYieldWait.
+	// is "". markPoolYield sets it on concrete requests of a pool that holds
+	// more than its fair share of a full workspace or rig cap while another
+	// pool has waited for a place longer than [workspace] pool_yield_after.
 	// The binding writes it to the session row (withPoolYieldMark), and
 	// `gc hook --claim` then gives the session no new routed work, so its
 	// place comes free once its own work is done.
@@ -364,6 +364,27 @@ func computePoolDesiredStatesParkedAt(
 	scaleCheckDemand map[string]scaleCheckDemand,
 	decisionTime time.Time,
 	parked parkedSeats,
+	trace *sessionReconcilerTraceCycle,
+) []PoolDesiredState {
+	return computePoolDesiredStatesYieldingAt(cfg, assignedWorkBeads, ready, sessionInfos, scaleCheckCounts, scaleCheckDemand, decisionTime, parked, nil, trace)
+}
+
+// computePoolDesiredStatesYieldingAt is computePoolDesiredStatesParkedAt with
+// the pass's pool yield (markPoolYield): yield carries [workspace]
+// pool_yield_after and how long each pool has waited, and the pass records in
+// it which pools wait now. A nil yield marks nothing. The yield sets only
+// SessionRequest.YieldTo, never which requests there are, so a pass that only
+// counts sessions (PoolDesiredCounts) gets the same counts without it.
+func computePoolDesiredStatesYieldingAt(
+	cfg *config.City,
+	assignedWorkBeads []beads.Bead,
+	ready []bool,
+	sessionInfos []sessionpkg.Info,
+	scaleCheckCounts map[string]int,
+	scaleCheckDemand map[string]scaleCheckDemand,
+	decisionTime time.Time,
+	parked parkedSeats,
+	yield *poolYield,
 	trace *sessionReconcilerTraceCycle,
 ) []PoolDesiredState {
 	// Build reverse lookup: any identifier → session bead ID.
@@ -662,7 +683,6 @@ func computePoolDesiredStatesParkedAt(
 			inFlight:        inFlight,
 			effectiveDemand: max(scaleCount, len(protected), inFlightFloor),
 			demand:          demand,
-			oldestWork:      demand.oldestCreatedAt(),
 			unresolved:      limits.agentRigUnresolved[template],
 		})
 	}
@@ -702,7 +722,7 @@ func computePoolDesiredStatesParkedAt(
 		share := &shares[i]
 		recordNewDemandCapTrace(trace, share.template, share.agent, limits, usage, share.effectiveDemand, share.places)
 	}
-	markPoolYield(allRequests, shares, limits, usage, floorReservations, decisionTime, trace)
+	markPoolYield(allRequests, shares, limits, usage, floorReservations, poolYieldMarkedRows(sessionInfos), decisionTime, yield, trace)
 
 	return withParkedRequests(applyNestedCaps(cfg, allRequests, aliasHeldTemplates, trace), parkedRequests)
 }
@@ -720,9 +740,6 @@ type poolNewDemandShare struct {
 	// effectiveDemand is how many places the template wants.
 	effectiveDemand int
 	demand          scaleCheckDemand
-	// oldestWork is when the oldest work bead its demand names was created,
-	// or zero when the demand knows the time of none.
-	oldestWork time.Time
 	// unresolved marks a template whose rig does not resolve: it takes no
 	// new place (capNewDemandCount) and keeps only its concrete sessions.
 	unresolved bool
@@ -804,31 +821,65 @@ func givePoolNewDemandPlaces(shares []poolNewDemandShare, limits nestedCapLimits
 }
 
 // poolShareGoesFirst reports whether a gets the next free place before b: the
-// template that holds fewer places goes first, then the one whose oldest
-// waiting work is older (a share that knows no work time goes after one that
-// does), then the one whose name sorts first.
+// template that holds fewer places goes first, then the one whose name sorts
+// first. Both are known to every pass, also to the passes that only count
+// sessions and have no demand detail, so every pass gives the places alike.
 func poolShareGoesFirst(a, b *poolNewDemandShare, usage nestedCapUsage) bool {
 	if heldA, heldB := usage.agentCount[a.template], usage.agentCount[b.template]; heldA != heldB {
 		return heldA < heldB
 	}
-	if !a.oldestWork.Equal(b.oldestWork) {
-		switch {
-		case a.oldestWork.IsZero():
-			return false
-		case b.oldestWork.IsZero():
-			return true
-		default:
-			return a.oldestWork.Before(b.oldestWork)
-		}
-	}
 	return a.template < b.template
 }
 
-// poolYieldWait is how long a pool's oldest waiting work bead must have
-// existed, while the pool holds fewer places than its fair share of a full
-// workspace or rig cap, before markPoolYield asks the pools above their fair
-// share to yield.
-const poolYieldWait = 10 * time.Minute
+// poolYield is one pass's pool yield (markPoolYield): what it reads and what
+// it leaves for the next pass.
+type poolYield struct {
+	// After is [workspace] pool_yield_after: how long a pool must have waited
+	// before the pools above their fair share are asked to yield. Zero turns
+	// the yield off.
+	After time.Duration
+	// Since maps a template to the decision time of the first pass that saw
+	// it waiting, as the passes before this one left it. The pass only reads
+	// it.
+	Since map[string]time.Time
+	// Waiting is set by the pass: each template that waits in this pass,
+	// with the time it has waited since (its Since entry, or this pass's
+	// decision time for a template that starts waiting now). A template that
+	// no longer waits is not in it, so the next pass counts its wait afresh.
+	Waiting map[string]time.Time
+}
+
+// poolYieldMarkedRows maps the ID of each open session row that carries a
+// yield mark to the pool it yields to (session.Info.PoolYieldTo).
+func poolYieldMarkedRows(infos []sessionpkg.Info) map[string]string {
+	var marked map[string]string
+	for _, info := range infos {
+		if info.Closed || strings.TrimSpace(info.PoolYieldTo) == "" {
+			continue
+		}
+		if marked == nil {
+			marked = make(map[string]string)
+		}
+		marked[info.ID] = strings.TrimSpace(info.PoolYieldTo)
+	}
+	return marked
+}
+
+// poolYieldWaiter is a template that waits for a place under a full shared
+// cap in this pass.
+type poolYieldWaiter struct {
+	template string
+	since    time.Time
+	// rig names the full cap: a rig, or "" for the workspace.
+	rig    string
+	capMax int
+	// members are the templates under that cap that hold or want a place.
+	members map[string]bool
+	fair    int
+	// short is how many more places it needs to reach its fair share, at
+	// most what it still wants.
+	short int
+}
 
 // markPoolYield keeps a pool from waiting with no end under a full shared
 // cap. givePoolNewDemandPlaces gives each free place to the pool that holds
@@ -836,59 +887,59 @@ const poolYieldWait = 10 * time.Minute
 // bead claims its own pool's next bead in the same turn, so no place comes
 // free while its pool has a queue.
 //
-// A pool waits when it wants a place its own agent cap allows, a full
-// workspace or rig cap keeps it out (poolYieldScope), it holds fewer places
-// than its fair share of that cap, and its oldest waiting work bead was
-// created more than poolYieldWait ago. A fair share is the cap divided by the
-// number of pools under it that hold a place or want one, and at least 1.
-// For each waiting pool, every concrete request of a pool under the same cap
-// that holds more than its fair share gets YieldTo set to the waiting pool
-// (the pool whose work waited longest, when several wait). Such a session
-// keeps its own claimed work, takes no new routed work (`gc hook --claim`),
-// and drains when that work is done; the next pass gives the place to the
-// pool that holds fewest. A pass in which no pool waits sets no YieldTo,
-// which clears the marks on the session rows.
+// It runs only when yield.After is set ([workspace] pool_yield_after). A pool
+// waits when it wants a place its own agent cap allows, a full workspace or
+// rig cap keeps it out (poolYieldScope), and it holds fewer places than its
+// fair share of that cap: the cap divided by the number of pools under it
+// that hold a place or want one, and at least 1. The pass records in
+// yield.Waiting since when each such pool has waited, counted from the first
+// pass that saw it waiting (yield.Since), not from when its work was created.
 //
-// A zero decisionTime marks nothing, as the wait cannot be measured.
-func markPoolYield(requests []SessionRequest, shares []poolNewDemandShare, limits nestedCapLimits, usage nestedCapUsage, floors nestedCapFloorReservations, decisionTime time.Time, trace *sessionReconcilerTraceCycle) {
-	if decisionTime.IsZero() {
+// Once a pool has waited yield.After, the pass marks as many concrete requests
+// as it is short of its fair share (and at most as many as it still wants),
+// one at a time from the pool under the same cap that is furthest above its
+// fair share. A request whose session row already carries a mark is taken
+// first, so the same sessions stay marked from pass to pass. A marked request
+// gets YieldTo set to the waiting pool (the pool that has waited longest,
+// when several wait). Its session keeps its own claimed work, takes no new
+// routed work (`gc hook --claim`), and drains when that work is done; the next
+// pass gives the place to the pool that holds fewest. A pass in which no pool
+// has waited long enough sets no YieldTo, which clears the marks on the
+// session rows.
+//
+// markedRows maps a session row ID to the pool its row yields to now
+// (poolYieldMarkedRows). A zero decisionTime marks nothing, as the wait cannot
+// be measured.
+func markPoolYield(requests []SessionRequest, shares []poolNewDemandShare, limits nestedCapLimits, usage nestedCapUsage, floors nestedCapFloorReservations, markedRows map[string]string, decisionTime time.Time, yield *poolYield, trace *sessionReconcilerTraceCycle) {
+	if yield == nil || yield.After <= 0 || decisionTime.IsZero() {
 		return
 	}
-	var waiting []*poolNewDemandShare
+	yield.Waiting = make(map[string]time.Time)
 	wanting := make(map[string]bool, len(shares))
 	for i := range shares {
 		share := &shares[i]
-		if share.unresolved || share.places >= share.effectiveDemand {
-			continue
+		if !share.unresolved && share.places < share.effectiveDemand {
+			wanting[share.template] = true
 		}
-		wanting[share.template] = true
-		if share.oldestWork.IsZero() || decisionTime.Sub(share.oldestWork) < poolYieldWait {
-			continue
-		}
-		if agentMax := limits.agentMax[share.template]; agentMax >= 0 && usage.agentCount[share.template] >= agentMax {
-			continue
-		}
-		waiting = append(waiting, share)
 	}
-	if len(waiting) == 0 {
-		return
-	}
-	sort.SliceStable(waiting, func(i, j int) bool {
-		if !waiting[i].oldestWork.Equal(waiting[j].oldestWork) {
-			return waiting[i].oldestWork.Before(waiting[j].oldestWork)
+	var waiters []poolYieldWaiter
+	for i := range shares {
+		share := &shares[i]
+		if !wanting[share.template] {
+			continue
 		}
-		return waiting[i].template < waiting[j].template
-	})
-	yieldTo := make(map[string]string)
-	for _, share := range waiting {
+		held := usage.agentCount[share.template]
+		if agentMax := limits.agentMax[share.template]; agentMax >= 0 && held >= agentMax {
+			continue
+		}
 		rig, capMax, full := poolYieldScope(limits, usage, floors, share.template)
 		if !full {
 			continue
 		}
 		inScope := func(template string) bool { return rig == "" || limits.agentRig[template] == rig }
 		members := make(map[string]bool)
-		for template, held := range usage.agentCount {
-			if held > 0 && inScope(template) {
+		for template, n := range usage.agentCount {
+			if n > 0 && inScope(template) {
 				members[template] = true
 			}
 		}
@@ -898,39 +949,117 @@ func markPoolYield(requests []SessionRequest, shares []poolNewDemandShare, limit
 			}
 		}
 		fair := max(1, capMax/len(members))
-		if usage.agentCount[share.template] >= fair {
+		if held >= fair {
 			continue
 		}
-		for _, template := range sortedBoolMapKeys(members) {
-			held := usage.agentCount[template]
-			if held <= fair || yieldTo[template] != "" {
-				continue
-			}
-			yieldTo[template] = share.template
-			if trace != nil {
-				scope := "workspace"
-				if rig != "" {
-					scope = "rig:" + rig
+		since := yield.Since[share.template]
+		if since.IsZero() || since.After(decisionTime) {
+			since = decisionTime
+		}
+		yield.Waiting[share.template] = since
+		if decisionTime.Sub(since) < yield.After {
+			continue
+		}
+		waiters = append(waiters, poolYieldWaiter{
+			template: share.template, since: since, rig: rig, capMax: capMax, members: members, fair: fair,
+			short: min(fair-held, share.effectiveDemand-share.places),
+		})
+	}
+	if len(waiters) == 0 {
+		return
+	}
+	sort.SliceStable(waiters, func(i, j int) bool {
+		if !waiters[i].since.Equal(waiters[j].since) {
+			return waiters[i].since.Before(waiters[j].since)
+		}
+		return waiters[i].template < waiters[j].template
+	})
+	// marks lists, per template, the pool each of its marked sessions yields
+	// to, one entry per session.
+	marks := make(map[string][]string)
+	for _, w := range waiters {
+		for n := 0; n < w.short; n++ {
+			from, over := "", 0
+			for _, template := range sortedBoolMapKeys(w.members) {
+				if o := usage.agentCount[template] - len(marks[template]) - w.fair; o > over {
+					from, over = template, o
 				}
-				trace.RecordDecision(TraceSitePoolYield, TraceReasonPoolYield, TraceOutcomeAccepted, template, "", traceRecordPayload{
-					"yield_to":       share.template,
-					"held":           held,
-					"fair_share":     fair,
-					"cap":            capMax,
-					"scope":          scope,
-					"waited_seconds": int(decisionTime.Sub(share.oldestWork).Seconds()),
-				})
 			}
+			if from == "" {
+				break
+			}
+			marks[from] = append(marks[from], w.template)
 		}
 	}
-	for i := range requests {
-		if requests[i].SessionBeadID == "" {
+	marked := markPoolYieldRequests(requests, marks, markedRows)
+	for _, w := range waiters {
+		recordPoolYieldTrace(trace, w, marked, usage, decisionTime)
+	}
+}
+
+// recordPoolYieldTrace records, for each template whose sessions yield places
+// to w, how many of them the pass marked and why. marked counts the marks set,
+// by template and then by the pool they yield to (markPoolYieldRequests).
+func recordPoolYieldTrace(trace *sessionReconcilerTraceCycle, w poolYieldWaiter, marked map[string]map[string]int, usage nestedCapUsage, decisionTime time.Time) {
+	if trace == nil {
+		return
+	}
+	scope := "workspace"
+	if w.rig != "" {
+		scope = "rig:" + w.rig
+	}
+	for _, template := range slices.Sorted(maps.Keys(marked)) {
+		n := marked[template][w.template]
+		if n == 0 {
 			continue
 		}
-		if to := yieldTo[requests[i].Template]; to != "" {
-			requests[i].YieldTo = to
+		trace.RecordDecision(TraceSitePoolYield, TraceReasonPoolYield, TraceOutcomeAccepted, template, "", traceRecordPayload{
+			"yield_to":       w.template,
+			"marked":         n,
+			"held":           usage.agentCount[template],
+			"fair_share":     w.fair,
+			"cap":            w.capMax,
+			"scope":          scope,
+			"waited_seconds": int(decisionTime.Sub(w.since).Seconds()),
+		})
+	}
+}
+
+// markPoolYieldRequests sets YieldTo on the concrete requests of each template
+// in marks, one per entry, and returns how many it set, by template and then
+// by the pool they yield to. A request whose session row already carries a
+// mark (markedRows) is taken first, then by session ID, so the marks stay on
+// the same sessions from pass to pass.
+func markPoolYieldRequests(requests []SessionRequest, marks map[string][]string, markedRows map[string]string) map[string]map[string]int {
+	marked := make(map[string]map[string]int)
+	byTemplate := make(map[string][]int)
+	for i := range requests {
+		if requests[i].SessionBeadID == "" || len(marks[requests[i].Template]) == 0 {
+			continue
+		}
+		byTemplate[requests[i].Template] = append(byTemplate[requests[i].Template], i)
+	}
+	for template, idx := range byTemplate {
+		sort.SliceStable(idx, func(a, b int) bool {
+			ra, rb := requests[idx[a]], requests[idx[b]]
+			ma, mb := markedRows[ra.SessionBeadID] != "", markedRows[rb.SessionBeadID] != ""
+			if ma != mb {
+				return ma
+			}
+			return ra.SessionBeadID < rb.SessionBeadID
+		})
+		for n, to := range marks[template] {
+			if n >= len(idx) {
+				break
+			}
+			requests[idx[n]].YieldTo = to
+			if marked[template] == nil {
+				marked[template] = make(map[string]int)
+			}
+			marked[template][to]++
 		}
 	}
+	return marked
 }
 
 // poolYieldScope reports the shared cap that keeps template from a new

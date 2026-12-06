@@ -227,21 +227,30 @@ template tells them what to do. No framework intelligence needed.
 Several pools can share one `max_active_sessions` cap, on the workspace or
 on a rig. Sessions that hold claimed work keep their places first. The
 places left are given one at a time: to the pool that holds the fewest
-places, then to the pool whose oldest waiting work bead is older, then by
-name. The order of the agents in the config decides nothing.
+places, then by name. The order of the agents in the config decides
+nothing.
 
 A shared cap can stay full while one pool has a queue: a session that
 closes a bead claims its pool's next bead in the same turn, so no place
-comes free. When a pool holds fewer places than its fair share (the cap
-divided by the number of pools under it that hold or want a place, at
-least 1), a full cap keeps it out, and its oldest waiting work bead is
-more than 10 minutes old, the controller marks the sessions of every pool
-above its fair share (`pool_yield_to` on the session bead). `gc hook
+comes free. `[workspace] pool_yield_after` (off when unset) lets a waiting
+pool get a place. A pool waits when it wants a place its own cap allows, a
+full cap keeps it out, and it holds fewer places than its fair share (the
+cap divided by the number of pools under it that hold or want a place, at
+least 1). The controller counts the wait from the first pass that saw the
+pool waiting, in memory, so a controller restart starts it again. Once a
+pool has waited `pool_yield_after`, the controller marks as many sessions
+as the pool is short of its fair share (at most as many as it still wants),
+taken from the pools furthest above their fair share (`pool_yield_to` on
+the session bead). A session already marked stays marked. `gc hook
 --claim` gives a marked session the work it already holds, but no new
 routed work, so the session drains when its work is done and the freed
 place goes to the waiting pool. The controller clears the marks in a pass
-where no pool waits (`internal/session/REQUIREMENTS.md`, SESSION-RECON-024
-and 025).
+where no pool has waited long enough (`internal/session/REQUIREMENTS.md`,
+SESSION-RECON-024 and 025).
+
+The v2 reconciler binds a pool seat only when it starts one, so it cannot
+mark a live session. A city that sets `pool_yield_after` therefore stays on
+the legacy reconciler: the v2 latch refuses v2 and says why.
 
 ## Downscaling (full design — implement later)
 

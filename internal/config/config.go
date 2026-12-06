@@ -1381,6 +1381,16 @@ type Workspace struct {
 	// MaxActiveSessions is the workspace-level cap on total concurrent sessions.
 	// Nil means unlimited. Agents and rigs inherit this if they don't set their own.
 	MaxActiveSessions *int `toml:"max_active_sessions,omitempty"`
+	// PoolYieldAfter turns on the pool yield: when one pool's work has waited
+	// this long for a place under a full workspace or rig max_active_sessions,
+	// while it holds fewer places than its fair share, the controller marks
+	// sessions of the pools above their fair share. A marked session finishes
+	// the work it holds, takes no new routed work, and so frees its place.
+	// The wait is counted from the first controller pass that saw the pool
+	// waiting, and a controller restart starts it again. Duration string
+	// (e.g. "10m"). Unset or "0" turns the yield off. Legacy reconciler only:
+	// v2 does not mark live sessions, so a city that sets it stays on legacy.
+	PoolYieldAfter string `toml:"pool_yield_after,omitempty"`
 	// SessionTemplate is a template string supporting placeholders: {{.City}},
 	// {{.Agent}} (sanitized), {{.Dir}}, {{.Name}}. Controls tmux session naming.
 	// Default (empty): "{{.Agent}}" — just the sanitized agent name. Per-city
@@ -1415,6 +1425,16 @@ type Workspace struct {
 	// agent, and patch env. Use for cross-cutting variables like
 	// GC_TARGET_BRANCH that every agent should inherit.
 	Env map[string]string `toml:"env,omitempty"`
+}
+
+// PoolYieldAfterDuration is [workspace] pool_yield_after as a duration, or 0
+// (the yield off) when it is unset, not positive or unparseable.
+// ValidateDurations reports an unparseable value at config load.
+func (w *Workspace) PoolYieldAfterDuration() time.Duration {
+	if d := durationOr(w.PoolYieldAfter, 0); d > 0 {
+		return d
+	}
+	return 0
 }
 
 // LegacyIncludes returns the compatibility-only city.toml include list.

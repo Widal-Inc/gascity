@@ -246,28 +246,6 @@ type scaleCheckDemand struct {
 	// scale_check count places (demandTargets.nameOnlyTemplates), so a
 	// request carrying one is SessionRequest.NameOnly.
 	NameOnly bool
-	// CreatedAt maps work-bead id → when the bead was created, for the beads
-	// whose time the probe read. The pool pass gives a free place first to
-	// the pool whose oldest waiting work is oldest, and asks pools above
-	// their fair share to yield to a pool whose work has waited too long
-	// (poolShareGoesFirst, markPoolYield).
-	CreatedAt map[string]time.Time
-}
-
-// oldestCreatedAt is the creation time of the oldest work bead d names, or
-// zero when d knows the time of none.
-func (d scaleCheckDemand) oldestCreatedAt() time.Time {
-	var oldest time.Time
-	for _, id := range d.WorkBeadIDs {
-		created := d.CreatedAt[strings.TrimSpace(id)]
-		if created.IsZero() {
-			continue
-		}
-		if oldest.IsZero() || created.Before(oldest) {
-			oldest = created
-		}
-	}
-	return oldest
 }
 
 var (
@@ -830,7 +808,11 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		// A seat parked on pre-assigned blocked work stays desired but takes
 		// no cap headroom (ga-ylpbsy.16). A partial work read parks nothing.
 		parked := parkSeatsForDemand(cfg, [][]session.Info{sessionBeads.OpenInfos()}, assignedWorkBeads, assignedWorkStoreRefs, readyAssigned, storePartial, poolDecisionTime.UTC())
-		poolDesiredStates := computePoolDesiredStatesParkedAt(
+		// The pool yield ([workspace] pool_yield_after) counts each pool's
+		// wait across passes; only a pass that may write keeps what it saw.
+		yieldClock := poolYieldClockFor(cityPath)
+		yield := yieldClock.begin(cfg)
+		poolDesiredStates := computePoolDesiredStatesYieldingAt(
 			cfg,
 			poolWorkBeads,
 			readyAssignedFlagsForBeads(readyAssigned, poolWorkBeads, poolWorkRefs),
@@ -839,8 +821,12 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			scaleCheckDemandByTemplate,
 			poolDecisionTime,
 			parked,
+			yield,
 			trace,
 		)
+		if !bp.readOnly && !bp.planOnly {
+			yieldClock.end(yield)
+		}
 		bp.configurePoolSessionCreateFairShare(poolDesiredStates)
 		recordDemandSubPhase(trace, "demand_snapshot.compute_pool_desired", subPhaseStart, map[string]any{
 			"pools":      len(poolDesiredStates),
@@ -2566,12 +2552,6 @@ func defaultScaleCheckCountsAndDemand(cfg *config.City, targets []defaultScaleCh
 				}
 				entry.ParentSIDs[b.ID] = parentSID
 			}
-			if !b.CreatedAt.IsZero() {
-				if entry.CreatedAt == nil {
-					entry.CreatedAt = make(map[string]time.Time)
-				}
-				entry.CreatedAt[b.ID] = b.CreatedAt
-			}
 			demand[template] = entry
 		}
 	}
@@ -2835,9 +2815,6 @@ func mergeScaleCheckDemand(existing, incoming scaleCheckDemand, count int) scale
 	if existing.WorktreeErrors == nil && len(incoming.WorktreeErrors) > 0 {
 		existing.WorktreeErrors = make(map[string]string, len(incoming.WorktreeErrors))
 	}
-	if existing.CreatedAt == nil && len(incoming.CreatedAt) > 0 {
-		existing.CreatedAt = make(map[string]time.Time, len(incoming.CreatedAt))
-	}
 	for _, id := range incoming.WorkBeadIDs[:limit] {
 		if strings.TrimSpace(id) == "" {
 			continue
@@ -2872,9 +2849,6 @@ func mergeScaleCheckDemand(existing, incoming scaleCheckDemand, count int) scale
 			if worktreeErr := incoming.WorktreeErrors[id]; worktreeErr != "" {
 				existing.WorktreeErrors[id] = worktreeErr
 			}
-		}
-		if created := incoming.CreatedAt[id]; !created.IsZero() {
-			existing.CreatedAt[id] = created
 		}
 	}
 	existing.Count = len(existing.WorkBeadIDs)

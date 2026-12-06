@@ -3254,14 +3254,9 @@ func sharedCapHeldWork(template string, n int) ([]beads.Bead, []beads.Bead) {
 	return work, sessions
 }
 
-// waitingDemand names ids as a pool's waiting work, each created at created.
-func waitingDemand(created time.Time, ids ...string) scaleCheckDemand {
-	d := scaleCheckDemand{Count: len(ids), CreatedAt: map[string]time.Time{}}
-	for _, id := range ids {
-		d.WorkBeadIDs = append(d.WorkBeadIDs, id)
-		d.CreatedAt[id] = created
-	}
-	return d
+// waitingDemand names ids as a pool's waiting work.
+func waitingDemand(ids ...string) scaleCheckDemand {
+	return scaleCheckDemand{Count: len(ids), WorkBeadIDs: ids}
 }
 
 func poolRequestsFor(states []PoolDesiredState, template string) []SessionRequest {
@@ -3271,6 +3266,24 @@ func poolRequestsFor(states []PoolDesiredState, template string) []SessionReques
 		}
 	}
 	return nil
+}
+
+// yieldMarks maps each session a pass marks to the pool it yields to.
+func yieldMarks(states []PoolDesiredState) map[string]string {
+	marks := map[string]string{}
+	for _, state := range states {
+		for _, req := range state.Requests {
+			if req.YieldTo != "" {
+				marks[req.SessionBeadID] = req.YieldTo
+			}
+		}
+	}
+	return marks
+}
+
+// yieldingPass is one pass of the pool pass with yield.
+func yieldingPass(cfg *config.City, work []beads.Bead, infos []sessionpkg.Info, counts map[string]int, demand map[string]scaleCheckDemand, now time.Time, yield *poolYield, trace *sessionReconcilerTraceCycle) []PoolDesiredState {
+	return computePoolDesiredStatesYieldingAt(cfg, work, nil, infos, counts, demand, now, nil, yield, trace)
 }
 
 // The shape the factory hit: one pool holds 3 of the city's 4 places with
@@ -3307,87 +3320,246 @@ func TestComputePoolDesiredStates_FreePlacesAreSharedRoundRobin(t *testing.T) {
 	}
 }
 
-// Between pools that hold the same number of places, the one whose waiting
-// work is older gets the place.
-func TestComputePoolDesiredStates_FreePlaceGoesToOlderWork(t *testing.T) {
-	cfg := sharedCapCity(1)
+// Between pools that hold the same number of places, the place goes by name,
+// not by the order of the config. The pass that creates sessions knows each
+// pool's waiting work and the passes that only count sessions do not, so
+// they must break the tie the same way, or the awake decisions disagree with
+// the sessions created.
+func TestComputePoolDesiredStates_TiedPoolsGetThePlaceByNameInEveryPass(t *testing.T) {
+	cfg := &config.City{
+		Workspace: config.Workspace{MaxActiveSessions: intPtr(1)},
+		Agents:    []config.Agent{poolAgent("beta", "", intPtr(4), 0), poolAgent("alpha", "", intPtr(4), 0)},
+	}
+	counts := map[string]int{"alpha": 1, "beta": 1}
+	demand := map[string]scaleCheckDemand{"alpha": waitingDemand("alpha-1"), "beta": waitingDemand("beta-1")}
 	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
-	demand := map[string]scaleCheckDemand{
-		"alpha": waitingDemand(now.Add(-time.Minute), "alpha-new"),
-		"beta":  waitingDemand(now.Add(-time.Hour), "beta-old"),
-	}
 
-	result := ComputePoolDesiredStatesWithDemandTraced(cfg, nil, nil, map[string]int{"alpha": 1, "beta": 1}, demand, nil)
-	counts := poolDesiredRequestCounts(result)
+	build := poolDesiredRequestCounts(ComputePoolDesiredStatesWithDemandTraced(cfg, nil, nil, counts, demand, nil))
+	countOnly := PoolDesiredCounts(computePoolDesiredStatesParkedAt(cfg, nil, nil, nil, counts, nil, now, nil, nil))
 
-	if counts["alpha"] != 0 || counts["beta"] != 1 {
-		t.Fatalf("request counts = %#v, want the one place for beta, whose work is older", counts)
+	if build["alpha"] != 1 || build["beta"] != 0 {
+		t.Fatalf("build pass counts = %#v, want the place for alpha", build)
 	}
-	if req := poolRequestsFor(result, "beta")[0]; req.WorkBeadID != "beta-old" {
-		t.Fatalf("beta request = %+v, want it started for beta-old", req)
+	if countOnly["alpha"] != 1 || countOnly["beta"] != 0 {
+		t.Fatalf("count-only pass counts = %#v, want the place for alpha, as the build pass gives it", countOnly)
 	}
 }
 
-// One pool holds every place with claimed work, so no place comes free. Once
-// the other pool's work has waited longer than poolYieldWait, every session
-// of the pool above its fair share is marked to yield to it.
-func TestComputePoolDesiredStates_FullCapMarksPoolAboveFairShareToYield(t *testing.T) {
+// One pool holds every place with claimed work, so no place comes free. The
+// yield marks nothing while it is off, and nothing in the first pass that
+// sees the other pool waiting: the wait counts from that pass. Once the pool
+// has waited pool_yield_after, the pass marks as many sessions as it is
+// short, here one, as it wants one bead.
+func TestComputePoolDesiredStates_FullCapMarksAfterThePoolHasWaited(t *testing.T) {
 	cfg := sharedCapCity(4)
 	work, sessions := sharedCapHeldWork("alpha", 4)
 	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
 	infos := sessionInfosFromBeads(sessions)
 	counts := map[string]int{"beta": 1}
+	demand := map[string]scaleCheckDemand{"beta": waitingDemand("beta-1")}
 
-	waited := map[string]scaleCheckDemand{"beta": waitingDemand(now.Add(-poolYieldWait-time.Minute), "beta-1")}
+	if marks := yieldMarks(yieldingPass(cfg, work, infos, counts, demand, now, nil, nil)); len(marks) != 0 {
+		t.Fatalf("marks with the yield off = %v, want none", marks)
+	}
+
+	first := &poolYield{After: 10 * time.Minute}
+	if marks := yieldMarks(yieldingPass(cfg, work, infos, counts, demand, now, first, nil)); len(marks) != 0 {
+		t.Fatalf("marks in the first pass that sees beta wait = %v, want none", marks)
+	}
+	if got := first.Waiting["beta"]; !got.Equal(now) {
+		t.Fatalf("first pass Waiting[beta] = %v, want this pass's time %v", got, now)
+	}
+
+	notYet := &poolYield{After: 10 * time.Minute, Since: map[string]time.Time{"beta": now.Add(-9 * time.Minute)}}
+	if marks := yieldMarks(yieldingPass(cfg, work, infos, counts, demand, now, notYet, nil)); len(marks) != 0 {
+		t.Fatalf("marks after 9 of 10 minutes = %v, want none", marks)
+	}
+
+	since := now.Add(-11 * time.Minute)
+	waited := &poolYield{After: 10 * time.Minute, Since: map[string]time.Time{"beta": since}}
 	trace := newPoolDesiredStateTestTrace("alpha", "beta")
-	result := computePoolDesiredStatesAt(cfg, work, infos, counts, waited, now, trace)
+	result := yieldingPass(cfg, work, infos, counts, demand, now, waited, trace)
 
 	if got := poolDesiredRequestCounts(result); got["alpha"] != 4 || got["beta"] != 0 {
 		t.Fatalf("request counts = %#v, want alpha=4 and beta=0 while the cap is full", got)
 	}
-	for _, req := range poolRequestsFor(result, "alpha") {
-		if req.YieldTo != "beta" {
-			t.Fatalf("alpha request = %+v, want YieldTo=beta", req)
-		}
+	if marks := yieldMarks(result); len(marks) != 1 || marks["alpha-sess-1"] != "beta" {
+		t.Fatalf("marks = %v, want only alpha-sess-1 to yield to beta", marks)
+	}
+	if got := waited.Waiting["beta"]; !got.Equal(since) {
+		t.Fatalf("Waiting[beta] = %v, want the wait kept since %v", got, since)
 	}
 	rec := poolTraceDecision(t, trace, TraceSitePoolYield)
-	if rec.Fields["yield_to"] != "beta" || poolTraceFieldInt(t, rec.Fields, "fair_share") != 2 || poolTraceFieldInt(t, rec.Fields, "held") != 4 {
-		t.Fatalf("yield trace = %#v, want yield_to=beta, fair_share=2, held=4", rec.Fields)
+	if rec.Fields["yield_to"] != "beta" || poolTraceFieldInt(t, rec.Fields, "marked") != 1 ||
+		poolTraceFieldInt(t, rec.Fields, "fair_share") != 2 || poolTraceFieldInt(t, rec.Fields, "held") != 4 ||
+		poolTraceFieldInt(t, rec.Fields, "waited_seconds") != 660 || rec.Fields["scope"] != "workspace" {
+		t.Fatalf("yield trace = %#v, want yield_to=beta, marked=1, fair_share=2, held=4, waited_seconds=660, scope=workspace", rec.Fields)
 	}
 
-	// Work that has not waited long enough marks nothing.
-	fresh := map[string]scaleCheckDemand{"beta": waitingDemand(now.Add(-poolYieldWait+time.Minute), "beta-1")}
-	for _, req := range poolRequestsFor(computePoolDesiredStatesAt(cfg, work, infos, counts, fresh, now, nil), "alpha") {
-		if req.YieldTo != "" {
-			t.Fatalf("alpha request = %+v, want no YieldTo before poolYieldWait", req)
-		}
-	}
 	// With no decision time the wait cannot be measured: nothing is marked.
-	for _, req := range poolRequestsFor(computePoolDesiredStatesAt(cfg, work, infos, counts, waited, time.Time{}, nil), "alpha") {
-		if req.YieldTo != "" {
-			t.Fatalf("alpha request = %+v, want no YieldTo without a decision time", req)
-		}
+	if marks := yieldMarks(yieldingPass(cfg, work, infos, counts, demand, time.Time{}, &poolYield{After: 10 * time.Minute, Since: map[string]time.Time{"beta": since}}, nil)); len(marks) != 0 {
+		t.Fatalf("marks without a decision time = %v, want none", marks)
 	}
 }
 
-// A pool that already holds its fair share does not make others yield, even
-// when its work has waited long.
+// A pool that waits for more places is given marks up to its fair share,
+// never more: cap 4 and two pools make a fair share of 2.
+func TestComputePoolDesiredStates_YieldMarksUpToTheFairShare(t *testing.T) {
+	cfg := sharedCapCity(4)
+	work, sessions := sharedCapHeldWork("alpha", 4)
+	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+	yield := &poolYield{After: 10 * time.Minute, Since: map[string]time.Time{"beta": now.Add(-time.Hour)}}
+	demand := map[string]scaleCheckDemand{"beta": waitingDemand("beta-1", "beta-2", "beta-3")}
+
+	marks := yieldMarks(yieldingPass(cfg, work, sessionInfosFromBeads(sessions), map[string]int{"beta": 3}, demand, now, yield, nil))
+
+	if len(marks) != 2 || marks["alpha-sess-1"] != "beta" || marks["alpha-sess-2"] != "beta" {
+		t.Fatalf("marks = %v, want alpha-sess-1 and alpha-sess-2 to yield to beta", marks)
+	}
+}
+
+// Three pools under a cap of 4 make a fair share of 1. When a third pool
+// waits for one bead, one session is marked, from the pool furthest above
+// its share (a tie goes by name), not every session of both pools above it.
+func TestComputePoolDesiredStates_YieldMarksOnlyThePlacesShort(t *testing.T) {
+	cfg := sharedCapCity(4)
+	cfg.Agents = append(cfg.Agents, poolAgent("gamma", "", intPtr(4), 0))
+	alphaWork, alphaSessions := sharedCapHeldWork("alpha", 2)
+	betaWork, betaSessions := sharedCapHeldWork("beta", 2)
+	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+	yield := &poolYield{After: 10 * time.Minute, Since: map[string]time.Time{"gamma": now.Add(-time.Hour)}}
+
+	marks := yieldMarks(yieldingPass(cfg, append(alphaWork, betaWork...), sessionInfosFromBeads(append(alphaSessions, betaSessions...)),
+		map[string]int{"gamma": 1}, map[string]scaleCheckDemand{"gamma": waitingDemand("gamma-1")}, now, yield, nil))
+
+	if len(marks) != 1 || marks["alpha-sess-1"] != "gamma" {
+		t.Fatalf("marks = %v, want only alpha-sess-1 to yield to gamma", marks)
+	}
+}
+
+// A session whose row already carries a mark keeps it, so a pass does not
+// move the mark to another session while the marked one finishes its bead.
+func TestComputePoolDesiredStates_YieldKeepsTheMarkOnAMarkedRow(t *testing.T) {
+	cfg := sharedCapCity(4)
+	work, sessions := sharedCapHeldWork("alpha", 4)
+	sessions[2].Metadata = map[string]string{sessionpkg.PoolYieldToMetadataKey: "beta"}
+	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+	yield := &poolYield{After: 10 * time.Minute, Since: map[string]time.Time{"beta": now.Add(-time.Hour)}}
+
+	marks := yieldMarks(yieldingPass(cfg, work, sessionInfosFromBeads(sessions), map[string]int{"beta": 1},
+		map[string]scaleCheckDemand{"beta": waitingDemand("beta-1")}, now, yield, nil))
+
+	if len(marks) != 1 || marks["alpha-sess-3"] != "beta" {
+		t.Fatalf("marks = %v, want the mark kept on alpha-sess-3", marks)
+	}
+}
+
+// A full rig cap makes the pools in that rig yield, as a full workspace cap
+// does.
+func TestComputePoolDesiredStates_FullRigCapMarksPoolAboveFairShare(t *testing.T) {
+	cfg := &config.City{
+		Rigs: []config.Rig{{Name: "rig", Path: "/tmp/rig", MaxActiveSessions: intPtr(2)}},
+		Agents: []config.Agent{
+			poolAgent("alpha", "rig", intPtr(4), 0),
+			poolAgent("beta", "rig", intPtr(4), 0),
+		},
+	}
+	work, sessions := sharedCapHeldWork("rig/alpha", 2)
+	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+	yield := &poolYield{After: 10 * time.Minute, Since: map[string]time.Time{"rig/beta": now.Add(-time.Hour)}}
+	trace := newPoolDesiredStateTestTrace("rig/alpha", "rig/beta")
+
+	result := yieldingPass(cfg, work, sessionInfosFromBeads(sessions), map[string]int{"rig/beta": 1},
+		map[string]scaleCheckDemand{"rig/beta": waitingDemand("beta-1")}, now, yield, trace)
+
+	if marks := yieldMarks(result); len(marks) != 1 || marks["rig/alpha-sess-1"] != "rig/beta" {
+		t.Fatalf("marks = %v, want rig/alpha-sess-1 to yield to rig/beta", marks)
+	}
+	if rec := poolTraceDecision(t, trace, TraceSitePoolYield); rec.Fields["scope"] != "rig:rig" || poolTraceFieldInt(t, rec.Fields, "cap") != 2 {
+		t.Fatalf("yield trace = %#v, want scope=rig:rig and cap=2", rec.Fields)
+	}
+}
+
+// Two passes. In the first, alpha holds every place and one of its sessions
+// is marked. That session then closes its bead, so in the second pass alpha
+// holds one place less: the waiting pool gets it, it no longer waits, and no
+// session is marked, which clears the mark on the row.
+func TestComputePoolDesiredStates_YieldClearsWhenTheWaitingPoolGetsAPlace(t *testing.T) {
+	cfg := sharedCapCity(4)
+	work, sessions := sharedCapHeldWork("alpha", 4)
+	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+	counts := map[string]int{"beta": 1}
+	demand := map[string]scaleCheckDemand{"beta": waitingDemand("beta-1")}
+
+	first := &poolYield{After: 10 * time.Minute, Since: map[string]time.Time{"beta": now.Add(-time.Hour)}}
+	if marks := yieldMarks(yieldingPass(cfg, work, sessionInfosFromBeads(sessions), counts, demand, now, first, nil)); marks["alpha-sess-1"] != "beta" {
+		t.Fatalf("first pass marks = %v, want alpha-sess-1 to yield to beta", marks)
+	}
+
+	// alpha-sess-1 closed its bead and drained; its row is gone.
+	second := &poolYield{After: 10 * time.Minute, Since: first.Waiting}
+	result := yieldingPass(cfg, work[1:], sessionInfosFromBeads(sessions[1:]), counts, demand, now.Add(time.Minute), second, nil)
+
+	if got := poolDesiredRequestCounts(result); got["alpha"] != 3 || got["beta"] != 1 {
+		t.Fatalf("second pass counts = %#v, want alpha=3 and beta=1", got)
+	}
+	if marks := yieldMarks(result); len(marks) != 0 {
+		t.Fatalf("second pass marks = %v, want none once beta has its place", marks)
+	}
+	if len(second.Waiting) != 0 {
+		t.Fatalf("second pass Waiting = %v, want none", second.Waiting)
+	}
+}
+
+// A pool at its fair share does not make others yield, even when its work
+// has waited long.
 func TestComputePoolDesiredStates_PoolAtFairShareMarksNothing(t *testing.T) {
 	cfg := sharedCapCity(4)
 	alphaWork, alphaSessions := sharedCapHeldWork("alpha", 2)
 	betaWork, betaSessions := sharedCapHeldWork("beta", 2)
 	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
-	demand := map[string]scaleCheckDemand{"beta": waitingDemand(now.Add(-time.Hour), "beta-3")}
+	yield := &poolYield{After: 10 * time.Minute, Since: map[string]time.Time{"beta": now.Add(-time.Hour)}}
 
-	result := computePoolDesiredStatesAt(cfg, append(alphaWork, betaWork...), sessionInfosFromBeads(append(alphaSessions, betaSessions...)),
-		map[string]int{"beta": 1}, demand, now, nil)
+	result := yieldingPass(cfg, append(alphaWork, betaWork...), sessionInfosFromBeads(append(alphaSessions, betaSessions...)),
+		map[string]int{"beta": 1}, map[string]scaleCheckDemand{"beta": waitingDemand("beta-3")}, now, yield, nil)
 
-	for _, state := range result {
-		for _, req := range state.Requests {
-			if req.YieldTo != "" {
-				t.Fatalf("%s request = %+v, want no YieldTo when every pool holds its fair share", state.Template, req)
-			}
-		}
+	if marks := yieldMarks(result); len(marks) != 0 {
+		t.Fatalf("marks = %v, want none when every pool holds its fair share", marks)
+	}
+	if len(yield.Waiting) != 0 {
+		t.Fatalf("Waiting = %v, want none: beta holds its fair share", yield.Waiting)
+	}
+}
+
+// The clock keeps each pool's wait from pass to pass, forgets it when the
+// yield is turned off, and is kept per city in memory, so a new controller
+// process starts every wait again.
+func TestPoolYieldClockKeepsTheWaitBetweenPasses(t *testing.T) {
+	cityPath := t.TempDir()
+	on := &config.City{Workspace: config.Workspace{PoolYieldAfter: "10m"}}
+	since := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+
+	clock := poolYieldClockFor(cityPath)
+	first := clock.begin(on)
+	if first == nil || first.After != 10*time.Minute || len(first.Since) != 0 {
+		t.Fatalf("first begin = %+v, want After=10m and no waits", first)
+	}
+	first.Waiting = map[string]time.Time{"beta": since}
+	clock.end(first)
+	if again := poolYieldClockFor(cityPath).begin(on); !again.Since["beta"].Equal(since) {
+		t.Fatalf("next begin Since = %v, want beta since %v", again.Since, since)
+	}
+	if off := clock.begin(&config.City{}); off != nil {
+		t.Fatalf("begin with the yield off = %+v, want nil", off)
+	}
+	if after := clock.begin(on); len(after.Since) != 0 {
+		t.Fatalf("begin after the yield was off = %v, want every wait forgotten", after.Since)
+	}
+	if other := poolYieldClockFor(t.TempDir()).begin(on); len(other.Since) != 0 {
+		t.Fatalf("another city's clock = %v, want its own, empty", other.Since)
+	}
+	if poolYieldClockFor("") != nil {
+		t.Fatal("poolYieldClockFor(\"\") made a clock, want nil")
 	}
 }
 
