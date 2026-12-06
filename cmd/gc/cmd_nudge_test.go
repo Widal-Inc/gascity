@@ -9064,3 +9064,104 @@ func TestSplitStaleMailQueuedNudgesKeepsMailReminderWhenUnreadStateUnknown(t *te
 		t.Fatalf("keep = %#v, want only the non-mail item", keep)
 	}
 }
+
+// A poller already holds its session's stable id. Re-resolving the runtime
+// name lists both tiers of every session before reading that same row again.
+func TestWorkerObserveNudgeTargetUsesKnownSessionRecord(t *testing.T) {
+	clearGCEnv(t)
+	mem := beads.NewMemStore()
+	b, err := mem.Create(beads.Bead{
+		Type: session.BeadType, Status: "open", Labels: []string{session.LabelSession},
+		Metadata: map[string]string{"session_name": "worker-session", "state": "active"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := runtime.NewFake()
+	if err := fake.Start(context.Background(), "worker-session", runtime.Config{}); err != nil {
+		t.Fatal(err)
+	}
+	store := &nudgeObservationReadStore{Store: mem}
+	obs, err := workerObserveNudgeTarget(nudgeTarget{sessionID: b.ID, sessionName: "worker-session"}, store, fake)
+	if err != nil || !obs.Running {
+		t.Fatalf("observation = %+v, %v, want running", obs, err)
+	}
+	if store.lists != 0 || len(store.gets) > 2 {
+		t.Fatalf("observation reads = %d lists, gets %v; want no lists and at most two row reads", store.lists, store.gets)
+	}
+}
+
+type nudgeObservationReadStore struct {
+	beads.Store
+	lists int
+	gets  []string
+}
+
+func (s *nudgeObservationReadStore) List(q beads.ListQuery) ([]beads.Bead, error) {
+	s.lists++
+	return s.Store.List(q)
+}
+
+func (s *nudgeObservationReadStore) Get(id string) (beads.Bead, error) {
+	s.gets = append(s.gets, id)
+	return s.Store.Get(id)
+}
+
+func TestWorkerObserveNudgeTargetKnownIDKeepsRuntimeNameFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		closed      bool
+		storedName  string
+		wantRunning bool
+	}{
+		{name: "closed id with a reused runtime name", closed: true, storedName: "worker-session", wantRunning: true},
+		{name: "id now names another runtime", storedName: "other-session", wantRunning: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearGCEnv(t)
+			mem := beads.NewMemStore()
+			status := "open"
+			if tc.closed {
+				status = "closed"
+			}
+			old, err := mem.Create(beads.Bead{Type: session.BeadType, Status: status, Labels: []string{session.LabelSession}, Metadata: map[string]string{"session_name": tc.storedName}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.closed {
+				if _, err := mem.Create(beads.Bead{Type: session.BeadType, Status: "open", Labels: []string{session.LabelSession}, Metadata: map[string]string{"session_name": "worker-session"}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fake := runtime.NewFake()
+			if err := fake.Start(context.Background(), "worker-session", runtime.Config{}); err != nil {
+				t.Fatal(err)
+			}
+			obs, err := workerObserveNudgeTarget(nudgeTarget{sessionID: old.ID, sessionName: "worker-session"}, mem, fake)
+			if err != nil || obs.Running != tc.wantRunning {
+				t.Fatalf("observation running = %t, %v; want %t", obs.Running, err, tc.wantRunning)
+			}
+		})
+	}
+}
+
+// Runtime-only idle observations still reject a reused runtime name before
+// allowing a poller to treat that runtime as its session.
+func TestWorkerObserveNudgeTargetWithoutStoreChecksRuntimeGeneration(t *testing.T) {
+	for _, liveID := range []string{"session-current", "session-reused"} {
+		t.Run(liveID, func(t *testing.T) {
+			clearGCEnv(t)
+			fake := runtime.NewFake()
+			if err := fake.Start(context.Background(), "worker-session", runtime.Config{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := fake.SetMeta("worker-session", "GC_SESSION_ID", liveID); err != nil {
+				t.Fatal(err)
+			}
+			obs, err := workerObserveNudgeTarget(nudgeTarget{sessionID: "session-current", sessionName: "worker-session"}, nil, fake)
+			if err != nil || obs.Running != (liveID == "session-current") {
+				t.Fatalf("runtime-only observation = %+v, %v for live id %s", obs, err, liveID)
+			}
+		})
+	}
+}

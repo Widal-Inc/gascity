@@ -6472,3 +6472,27 @@ func TestInvalidWorkspaceBdBinStillFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestBdStoreCityOptionsDetectUnifiedListFromPinnedBinary(t *testing.T) {
+	clearGCEnv(t)
+	city := t.TempDir()
+	bin := filepath.Join(city, "bd")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '%s\\n' '  --include-ephemeral Include ephemeral rows'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte("[workspace.env]\nBD_BIN = "+strconv.Quote(bin)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	store := beads.NewBdStore(city, func(_ string, _ string, args ...string) ([]byte, error) {
+		calls++
+		if len(args) == 0 || args[0] != "list" || !slices.Contains(args, "--include-ephemeral") {
+			t.Errorf("args = %v, want a unified list", args)
+		}
+		return []byte(`[{"id":"gc-wisp","title":"work","status":"open","issue_type":"task","ephemeral":true}]`), nil
+	}, bdStoreOptionsForCityConfig(city, &config.City{})...)
+	rows, err := store.List(beads.ListQuery{AllowScan: true, TierMode: beads.TierBoth})
+	if err != nil || len(rows) != 1 || !rows[0].Ephemeral || calls != 1 {
+		t.Fatalf("rows = %+v, calls = %d, error = %v", rows, calls, err)
+	}
+}
