@@ -474,3 +474,35 @@ func TestOrderDispatchQuietEventCheckRechecksCursorBeforeFiring(t *testing.T) {
 		t.Fatalf("runs = %d, want the fresh persisted cursor to prevent replay; stderr: %s", runs, stderr.String())
 	}
 }
+
+func TestOrderDispatchQuietCooldownSkipsStoreReads(t *testing.T) {
+	store := &eventFloorReadStore{Store: beads.NewMemStore()}
+	var runs int
+	var stderr bytes.Buffer
+	a := orders.Order{Name: "periodic-probe", Trigger: "cooldown", Interval: "1h", Exec: "scripts/probe.sh"}
+	m := eventFloorDispatcher(a, store, events.NewFake(), &runs, &stderr)
+	cityPath := t.TempDir()
+	tick := func(now time.Time) {
+		m.dispatch(context.Background(), cityPath, now)
+		m.drain(context.Background())
+	}
+	now := time.Now()
+	tick(now)
+	if runs != 1 {
+		t.Fatalf("initial runs = %d, want 1: %s", runs, stderr.String())
+	}
+	store.lists = 0
+	for i := range 5 {
+		tick(now.Add(time.Duration(i+1) * time.Minute))
+	}
+	if store.lists != 0 {
+		t.Fatalf("store reads for undue cooldown checks = %d, want 0", store.lists)
+	}
+	if _, err := orders.NewStore(beads.OrdersStore{Store: store}).CreateRun(a.ScopedName(), orders.RunOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	tick(now.Add(2 * time.Hour))
+	if store.lists == 0 || runs != 1 {
+		t.Fatalf("due runs/lists = %d/%d, want a live gate to block the external open run: %s", runs, store.lists, stderr.String())
+	}
+}
