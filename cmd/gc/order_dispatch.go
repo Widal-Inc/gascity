@@ -774,6 +774,10 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 				continue
 			}
 		}
+		if m.cachedClockNotDue(cityPath, target, a, now) {
+			m.clearOpenWorkSuppression(a.ScopedName())
+			continue
+		}
 
 		// A checked event floor proves a quiet order cannot fire. Check the
 		// local log before opening stores or reading its open-work gate and
@@ -1625,6 +1629,25 @@ func (m *memoryOrderDispatcher) cachedLastRun(orderName string, storeKeys []stri
 	}
 	m.rememberLastRun(orderName, storeKeys, last)
 	return last, false, nil
+}
+
+// cachedClockNotDue uses an established last-run time only to rule out a fire.
+// Once due, the normal path still reads the live gates and refreshes history.
+func (m *memoryOrderDispatcher) cachedClockNotDue(cityPath string, target execStoreTarget, a orders.Order, now time.Time) bool {
+	if !a.IsExec() || !orderTriggerUsesLastRun(a) || legacyOrderCityFallbackNeeded(cityPath, target) {
+		return false
+	}
+	// Exec orders do not pour work. Resolve the same gate keys without opening
+	// the target store; a relocated binding is already held by storageRoutes.
+	_, keys := m.gateStoresFor(cityPath, nil, orderStoreTargetKey(target), nil, nil)
+	m.cacheMu.Lock()
+	last, ok := m.lastRunCache[orderHistoryCacheKey(a.ScopedName(), keys)]
+	m.cacheMu.Unlock()
+	if !ok {
+		return false
+	}
+	result := orders.CheckTriggerWithOptions(a, now, func(string) (time.Time, error) { return last, nil }, m.ep, nil, orders.TriggerOptions{})
+	return !result.Due
 }
 
 func (m *memoryOrderDispatcher) rememberLastRun(orderName string, storeKeys []string, last time.Time) {
