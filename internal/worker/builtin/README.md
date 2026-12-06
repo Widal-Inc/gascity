@@ -159,6 +159,12 @@ python3 scripts/worker_conformance_grid.py \
 
 ## Verification notes
 
+- The Codex CLI profile uses `--no-daemon` to keep its tool executor within
+  the terminal session's lifetime. A shared background server can continue a
+  turn after that terminal has been retired. Provider wrappers inherit this
+  default argument, and generated resume commands keep it. An explicit
+  `resume_command` must include `--no-daemon` itself. Use a Codex release
+  that supports the flag; the installed CLI's `codex --help` lists it.
 - Live results were last recorded on the maintainer verification host; 🔒
   cells mean the credentials or account state for that provider were not
   available there at generation time, not that the integration is broken.
