@@ -68,7 +68,10 @@ func TestCmdNudgePollSkipsDeliveryAttemptWithEmptyQueue(t *testing.T) {
 	const liveTicks = 5
 	observeCalls := 0
 	origObserve := nudgeObserveTarget
-	nudgeObserveTarget = func(_ nudgeTarget, _ beads.Store, _ runtime.Provider) (worker.LiveObservation, error) {
+	nudgeObserveTarget = func(_ nudgeTarget, observedStore beads.Store, _ runtime.Provider) (worker.LiveObservation, error) {
+		if observedStore != nil {
+			t.Error("empty-queue liveness observation has a bead store; want runtime-only")
+		}
 		observeCalls++
 		if observeCalls <= liveTicks {
 			last := time.Now()
@@ -228,9 +231,12 @@ func TestCmdNudgePollDeliversDueWorkPromptly(t *testing.T) {
 	start := time.Now()
 	observeCalls := 0
 	origObserve := nudgeObserveTarget
-	nudgeObserveTarget = func(_ nudgeTarget, _ beads.Store, _ runtime.Provider) (worker.LiveObservation, error) {
+	nudgeObserveTarget = func(_ nudgeTarget, observedStore beads.Store, _ runtime.Provider) (worker.LiveObservation, error) {
 		observeCalls++
 		if observeCalls == 1 {
+			if observedStore == nil {
+				t.Error("due-work observation has no bead store; want a fresh session record")
+			}
 			// Idle long enough to clear the quiescence gate so the due item
 			// delivers on this very tick.
 			idle := time.Now().Add(-time.Hour)
