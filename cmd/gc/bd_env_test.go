@@ -6472,3 +6472,82 @@ func TestInvalidWorkspaceBdBinStillFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestBdStoreCityOptionsDetectUnifiedListFromPinnedBinary(t *testing.T) {
+	clearGCEnv(t)
+	city := t.TempDir()
+	bin := filepath.Join(city, "bd")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\nprintf '%s\\n' '  --include-ephemeral Include ephemeral rows'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte("[workspace.env]\nBD_BIN = "+strconv.Quote(bin)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	store := beads.NewBdStore(city, func(_ string, _ string, args ...string) ([]byte, error) {
+		calls++
+		if len(args) == 0 || args[0] != "list" || !slices.Contains(args, "--include-ephemeral") {
+			t.Errorf("args = %v, want a unified list", args)
+		}
+		return []byte(`[{"id":"gc-wisp","title":"work","status":"open","issue_type":"task","ephemeral":true}]`), nil
+	}, bdStoreOptionsForCityConfig(city, &config.City{})...)
+	rows, err := store.List(beads.ListQuery{AllowScan: true, TierMode: beads.TierBoth})
+	if err != nil || len(rows) != 1 || !rows[0].Ephemeral || calls != 1 {
+		t.Fatalf("rows = %+v, calls = %d, error = %v", rows, calls, err)
+	}
+}
+
+// A file-backed city can keep a legacy bd-backed rig. The
+// controller opens that rig through openRigStore, without the CLI city's
+// requireBdBinaryForCity preflight, so its runner keeps optional pin semantics.
+func TestManagedMixedTierReadWithToolsOnlyWorkspacePath(t *testing.T) {
+	clearGCEnv(t)
+	city, ambientDir, workspaceTools := t.TempDir(), t.TempDir(), t.TempDir()
+	writeExecutable(t, filepath.Join(ambientDir, "bd"), "#!/bin/sh\nprintf '%s\\n' '[{\"id\":\"gc-one\",\"title\":\"work\",\"status\":\"open\",\"issue_type\":\"task\"}]'\n")
+	t.Setenv("PATH", ambientDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	toml := "[workspace]\nname = \"demo\"\nprefix = \"gc\"\n[workspace.env]\nPATH = " + strconv.Quote(workspaceTools) + "\n[beads]\nprovider = \"file\"\n"
+	if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte(toml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rig := filepath.Join(city, "rigs", "legacy")
+	if err := os.MkdirAll(filepath.Join(rig, ".beads"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(scopeMetadataJSONPath(rig), []byte(`{"backend":"doltlite"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.City{Beads: config.BeadsConfig{Provider: "file"}}
+	query := beads.ListQuery{AllowScan: true, TierMode: beads.TierBoth}
+	legacy := beads.NewBdStore(rig, bdCommandRunnerForRig(city, cfg, rig), bdStoreOptionsForConfig(cfg)...)
+	if rows, err := legacy.List(query); err != nil || len(rows) == 0 {
+		t.Fatalf("pre-change rig read = %+v, %v", rows, err)
+	}
+	t.Log("pre-change rig adapter read passed using the production rig runner")
+	cs := &controllerState{cityPath: city, nativeTransport: beads.NativeTransportOff}
+	current := cs.openRigStore("bd", "legacy", rig, "gc", cfg)
+	if rows, err := current.List(query); err != nil || len(rows) == 0 {
+		t.Fatalf("controller rig read = %+v, %v", rows, err)
+	}
+	control := controlBdStoreForRig(rig, city, cfg, "gc")
+	if rows, err := control.List(query); err != nil || len(rows) != 1 || rows[0].ID != "gc-one" {
+		t.Fatalf("control rig read = %+v, %v", rows, err)
+	}
+}
+
+func TestBoundMixedTierReadWithToolsOnlyWorkspacePathFailsClosed(t *testing.T) {
+	clearGCEnv(t)
+	city, ambientDir, workspaceTools := t.TempDir(), t.TempDir(), t.TempDir()
+	// The probe may inspect the ambient executable, but the bound runner must
+	// reject the workspace configuration before issuing a data command.
+	writeExecutable(t, filepath.Join(ambientDir, "bd"), "#!/bin/sh\nif [ \"$1\" = list ] && [ \"$2\" = --help ]; then\n  printf '%s\\n' '  --include-ephemeral Include ephemeral rows'\nelse\n  exit 72\nfi\n")
+	t.Setenv("PATH", ambientDir)
+	if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte("[workspace.env]\nPATH = "+strconv.Quote(workspaceTools)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeBoundCityFixture(t, city)
+	store := bdStoreForCityWithConfig(city, city, &config.City{})
+	_, err := store.List(beads.ListQuery{AllowScan: true, TierMode: beads.TierBoth})
+	if err == nil || !strings.Contains(err.Error(), "workspace.env PATH is configured but contains no executable bd") {
+		t.Fatalf("bound mixed-tier read error = %v, want workspace PATH error", err)
+	}
+}

@@ -1242,7 +1242,14 @@ func cmdNudgePoll(args []string, sessionName string, interval, quiescence time.D
 			fmt.Fprintf(stderr, "gc nudge poll: city controller and session %q are not running; exiting and leaving queued nudges for the next start\n", target.sessionName) //nolint:errcheck
 			return 0
 		}
-		obs, err := nudgeObserveTarget(target, sessStore, sp)
+		observeStore := sessStore
+		if !hasDue {
+			// Empty-queue observations only retire pollers whose runtime is
+			// gone. Use the worker's runtime-only handle; a due nudge still
+			// reloads the session record and checks its live generation.
+			observeStore = nil
+		}
+		obs, err := nudgeObserveTarget(target, observeStore, sp)
 		if err != nil {
 			fmt.Fprintf(stderr, "gc nudge poll: %v\n", err) //nolint:errcheck
 			// Transient observation failures (store hiccup, runtime probe
@@ -1989,7 +1996,31 @@ func workerHandleForNudgeTarget(target nudgeTarget, store beads.Store, sp runtim
 func workerObserveNudgeTarget(target nudgeTarget, store beads.Store, sp runtime.Provider) (worker.LiveObservation, error) {
 	programShadowDecideForTarget(target)
 	if target.sessionName != "" {
-		obs, err := workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionName)
+		// The poller already knows its id. Reuse its current record when
+		// it still owns this runtime name instead of listing both session
+		// tiers to resolve that name again. Closed or renamed records keep
+		// the name lookup, and the worker observation still reloads the row.
+		var handle worker.Handle
+		if store != nil && target.sessionID != "" {
+			info, pr, err := sessionFrontDoor(store).GetPersistedResponse(target.sessionID)
+			if err == nil && !info.Closed && info.SessionName == target.sessionName {
+				factory, err := workerFactoryWithConfig(target.cityPath, store, sp, target.cfg)
+				if err != nil {
+					return worker.LiveObservation{}, err
+				}
+				handle, err = factory.SessionByRecord(info, pr)
+				if err != nil {
+					return worker.LiveObservation{}, err
+				}
+			}
+		}
+		var obs worker.LiveObservation
+		var err error
+		if handle != nil {
+			obs, err = worker.ObserveHandle(context.Background(), handle)
+		} else {
+			obs, err = workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionName)
+		}
 		if err != nil {
 			return worker.LiveObservation{}, err
 		}
