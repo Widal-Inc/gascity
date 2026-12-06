@@ -6228,3 +6228,21 @@ func TestBdStoreUnifiedListFallsBackForLegacyBinary(t *testing.T) {
 		t.Fatalf("calls = %d, want both legacy tier reads", calls)
 	}
 }
+
+func TestBdStoreUnifiedListKeepsClientFilteredBoundedReadsInOneProcess(t *testing.T) {
+	calls := 0
+	store := beads.NewBdStore("/city", func(_ string, _ string, args ...string) ([]byte, error) {
+		calls++
+		if !slices.Contains(args, "--include-ephemeral") || !strings.Contains(strings.Join(args, " "), "--limit 0") {
+			t.Errorf("args = %v, want one already-unbounded combined read", args)
+		}
+		return []byte(`[
+		 {"id":"bd-one","status":"open","issue_type":"session","metadata":{"pending":"true"},"created_at":"2026-05-01T00:00:00Z"},
+		 {"id":"bd-two","status":"closed","issue_type":"session","ephemeral":true,"metadata":{"pending":"true"},"created_at":"2026-05-01T00:00:01Z"}
+		]`), nil
+	}, beads.WithBdStoreEphemeralListProbe(func() (bool, error) { return true, nil }))
+	rows, err := store.List(beads.ListQuery{Type: "session", TierMode: beads.TierBoth, IncludeClosed: true, Metadata: map[string]string{"pending": "true"}, Limit: 1, Sort: beads.SortCreatedAsc})
+	if err != nil || calls != 1 || len(rows) != 1 || rows[0].ID != "bd-one" {
+		t.Fatalf("rows = %+v, calls = %d, error = %v", rows, calls, err)
+	}
+}

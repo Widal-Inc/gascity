@@ -2969,9 +2969,11 @@ func (s *BdStore) List(query ListQuery) ([]Bead, error) {
 // listByTier runs the query against bd. It is the body List wraps, so the
 // empty-result notice has exactly one place to sit across all three tier modes.
 func (s *BdStore) listByTier(query ListQuery) ([]Bead, error) {
-	// Keep bounded reads on their existing pushdown path: fetching every row
-	// merely to save a subprocess can make a large history read slower.
-	if query.Limit == 0 && (query.TierMode == TierBoth || query.TierMode == TierWisps) && s.ephemeralListProbe != nil {
+	// Combine reads only when both legacy legs already fetch all candidates.
+	// Preserve limit pushdown where fetching every row would add work.
+	serverQuery, clientFilteredAssignees := bdServerQueryForAssignees(query)
+	unbounded := query.Limit <= 0 || (bdListRequiresClientLimit(query, serverQuery, clientFilteredAssignees) && !canApplyWispsServerLimit(query))
+	if unbounded && (query.TierMode == TierBoth || query.TierMode == TierWisps) && s.ephemeralListProbe != nil {
 		supported, err := s.ephemeralListProbe()
 		if err != nil {
 			return nil, fmt.Errorf("checking bd mixed-tier list support: %w", err)
