@@ -50,7 +50,8 @@ package main
 //
 // A seat whose claimed step started this incarnation (an execution.step_started,
 // or its own hook's work_started entry at the row's generation, stamped on the
-// row as executionClaimStartedKey) is never escalated: draining
+// row as executionClaimStartedKey; on a store without conditional writes the
+// hook writes that stamp itself) is never escalated: draining
 // it throws its work away and wakes it onto the same claim again (v5.10x,
 // mc-muv2x). The evidence proves the step started, not that a turn is still
 // running it, so it does not hold the nudge (ga-ba7k1f). A turn that dies on a
@@ -148,7 +149,10 @@ const (
 	// executionClaimStartedKey persists execution evidence (mc-muv2x):
 	// "<instance_token>|<bead id>" once the backstop has seen an
 	// execution.step_started of that claimed bead from this incarnation, or
-	// the row's work_started entry for it (workStartedAtGen). The
+	// the row's work_started entry for it (workStartedAtGen). On a store with
+	// no conditional writes, where the work_started cell cannot be written,
+	// the seat's own `gc hook --claim` writes it as it hands the claim to a
+	// turn (stampClaimStarted), for any claim, a slung bead included. The
 	// veto reads it, so the evidence outlives the event log's tail: a long
 	// turn's step_started can scroll out of any bounded window before its
 	// pane next goes quiet. A value for another token or bead is no evidence,
@@ -707,7 +711,13 @@ func workStartedAtGen(s beads.Bead, claim executionClaim) bool {
 // startedValue is executionClaimStartedKey's value for s's incarnation and
 // beadID.
 func startedValue(s beads.Bead, beadID string) string {
-	return strings.TrimSpace(s.Metadata["instance_token"]) + "|" + strings.TrimSpace(beadID)
+	return startedStamp(s.Metadata["instance_token"], beadID)
+}
+
+// startedStamp is executionClaimStartedKey's value for the incarnation whose
+// instance token is token, and its claim beadID.
+func startedStamp(token, beadID string) string {
+	return strings.TrimSpace(token) + "|" + strings.TrimSpace(beadID)
 }
 
 // markedStarted reports the row's persisted execution evidence for its
