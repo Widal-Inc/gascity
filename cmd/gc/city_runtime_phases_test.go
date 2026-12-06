@@ -365,15 +365,12 @@ func runFixtureTickCtx(ctx context.Context, cr *CityRuntime, trigger string) {
 	cr.tick(ctx, cr.configDirty, &lastProviderName, cr.cityPath, &prevPoolRunning, trigger)
 }
 
-// Kills: the phase-driven tick drifting from the tick it replaced. The traced
-// operation records (beadReconcileTick's steps included) and the full store
-// call log of two fixture ticks (a manual soft reload that reaches every
-// config-gated phase with the inventory lane up, and a plain patrol with no
-// lane) are pinned exactly as main's tick produced them before the split: any
-// phase reordered, dropped, duplicated or changed in what it reads or writes
-// fails here, and so does a moved beadReconcileTick helper
-// (runDetachedHandoffOrphansDelta, runNudgeDispatchTick) no longer called, or
-// a read-only phase body (the extmsg reapers) gutted under its record.
+// Pins the traced phase order and full store-call budget for a soft reload
+// reaching every config-gated phase with the inventory lane up, and a plain
+// patrol without the lane. Post-reconcile dispatch reuses the folded session
+// snapshot; authoritative guard reads remain in this log. A reordered or
+// omitted phase, a missing maintenance helper, or a read-only phase gutted
+// under its trace record fails here.
 func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -456,8 +453,6 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 				"SetMetadataBatch gc-1 effective_sleep_after_idle,requested_sleep_after_idle,sleep_capability,sleep_policy_source",
 				"Get gc-1",
 				"Get gc-1",
-				"List status=open type=session label= metadata= include_closed=false live=false",
-				"List status=open type= label=gc:session metadata= include_closed=false live=false",
 				"List status=open type= label=session:gc-1 metadata= include_closed=false live=false",
 				"List status= type=session label= metadata= include_closed=false live=false",
 				"List status= type= label=gc:session metadata= include_closed=false live=false",
@@ -547,8 +542,6 @@ func TestCityRuntimeTickPhasesMatchLegacyTickRecordsAndStoreOps(t *testing.T) {
 				"SetMetadataBatch gc-1 effective_sleep_after_idle,requested_sleep_after_idle,sleep_capability,sleep_policy_source",
 				"Get gc-1",
 				"Get gc-1",
-				"List status=open type=session label= metadata= include_closed=false live=false",
-				"List status=open type= label=gc:session metadata= include_closed=false live=false",
 				"List status=open type= label=session:gc-1 metadata= include_closed=false live=false",
 				"List status= type=session label= metadata= include_closed=false live=false",
 				"List status= type= label=gc:session metadata= include_closed=false live=false",
