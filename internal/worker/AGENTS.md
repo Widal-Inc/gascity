@@ -4,6 +4,17 @@
 and lifecycle operations. Callers outside `internal/session` reach sessions
 through `worker.Handle`, not through `session.Manager`.
 
+## Provider execution lifetime
+
+The builtin Codex CLI profile passes `--no-daemon` so its tool executor ends
+with the session's terminal. Keep this argument on fresh starts and generated
+resume commands. A detached background server can otherwise continue a retired
+turn in a directory already claimed by a replacement. Explicit `start_command`,
+`args`, or `resume_command` overrides own this lifetime choice; wrappers that replace a
+resume command must preserve `--no-daemon` themselves. Do not replace this
+provider setting with a sweep of every process inheriting the session's
+environment: shared build servers can inherit that same environment.
+
 ## Active migration: worker boundary
 
 Started `12a0a848` on Apr 17 2026, in progress. New code on affected paths
