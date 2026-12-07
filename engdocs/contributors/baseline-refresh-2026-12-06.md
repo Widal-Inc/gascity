@@ -5,13 +5,13 @@ The new baseline starts from upstream main
 It carries 22 of the 23 non-merge commits on `baseline/her-551-a8aa15f`:
 the original 17, four from fork PR 14, the PR 15 backport, and the
 baseline adaptation of PR 16 (published through fork PR 20).
-It also carries the review repair described below.
+It also carries the two review repairs described below.
 
 The review branch is `polecat/wgc-h7s.1`, targeting the new
 `baseline/her-710-113c778`. The target was created at the exact upstream
 commit above. This replay does not replace the previous baseline or move
 the factory pin; the factory takes the new baseline in a separate pin
-change after review. The repair to the previous baseline is a separate PR.
+change after review. The repairs to the previous baseline are separate PRs.
 
 ## Patch inventory
 
@@ -48,8 +48,11 @@ upstream review process; this refresh publishes nothing upstream.
 | `838d38b60` | Dropped | fix(session): keep fresh workers alive after anchor handoff | Merged upstream: [#9506](https://github.com/gastownhall/gascity/pull/9506). Dropped: stable patch-id a393a46a112e5876e2ff404d9d0af659a9c8fed1 matches upstream 77143ecd18ff6f0199dfee3a412825f1fd9fa8a2. |
 | `6c853d97c` | `924f098c1` | perf(reconciler): carry census reuse onto baseline | Upstream PR open: [#9625](https://github.com/gastownhall/gascity/pull/9625). Adapted census-reuse subset; upstream read-attribution machinery is not carried. |
 | `f6e1c49f3` | `6c8eb1c4f` | fix(drain-ack): retain work started during a stop | Ours only. Review repair for the inherited race in `fcdb49451` / `5908e38c1`, published first as fork [PR 23](https://github.com/Widal-Inc/gascity/pull/23) into the previous baseline. No upstream post made. |
+| `64131f191` | `2afb5c839` | fix(beads): preserve per-tier default status visibility | Ours only. Review repair for the mixed-tier default-status broadening in `bc8422d15` / `829c419bd`, merged first through fork [PR 24](https://github.com/Widal-Inc/gascity/pull/24) into the previous baseline. No upstream post made. |
 
-## Review repair
+## Review repairs
+
+### Started work during a v2 stop
 
 Independent review of fork PR 21 reproduced an inherited race: a hook can
 record that work started after stop planning but before the provider stop
@@ -79,6 +82,45 @@ passed the normal pre-commit lint for all 74 CLI targets, generation and
 docs sync. Final baseline-head commands, results and named-test coverage
 are recorded with the work bead separately from the initial replay evidence
 below.
+
+### Default status visibility in mixed-tier reads
+
+The second review found that preserving ephemeral pinned and custom statuses
+with a combined `bd list --all` also exposed durable and no-history rows that
+the previous default reads omitted. Raw pinned and custom statuses normalize
+to open, so filtering the normalized rows cannot restore the original
+visibility or ordered limits.
+
+The repair retains the existing parallel per-tier reads for default queries,
+letting `bd` own its configured status categories. Explicit-status and
+all-status queries retain the single-read optimization. The expanded real-bd
+fixture compares both adapters across durable, no-history and ephemeral rows,
+including custom done, frozen and active statuses and ascending and descending
+client limits.
+
+This repair landed first in the previous baseline through fork
+[PR 24](https://github.com/Widal-Inc/gascity/pull/24), source
+`64131f191e1f59dbee026a68639d914e174aa1da`, and was carried unchanged here
+as `2afb5c83988344e6624637d59b5cfa3cd9b6b548`. Their stable patch-id is
+`8edb5b7ac4d2c6b8d7bd199afdb9d35767602f68`. All fourteen real-bd
+status-and-limit cases passed there. Explicit configured custom-status
+selectors remain outside that parity claim: the pinned `bd query` rejects
+them before comparison. No new live performance measurement is claimed.
+
+### Outstanding legacy stop-release defect
+
+The second review also identified a possible stale-census release in the
+legacy finalizer. A subsequent production-path diagnostic confirmed it:
+a real work-start CAS after the session census is missed when the stopped
+session's held claims are released. The fresh-census control keeps the claim;
+the stale-census case reopens and unassigns it and closes the session.
+
+This inherited legacy defect is tracked by `wgc-cew`. It also exists on the
+previous factory baseline and needs a repair there followed by the same patch
+carry here. The v2 repair above does not cover this legacy call. This baseline
+is not ready for merge until that defect is resolved. The diagnostic assertions
+completed, but the invocation was interrupted during remaining nogo work;
+it is failure evidence, not a lint or validation pass.
 
 ## Dropped patch and overlap checks
 
