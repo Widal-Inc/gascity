@@ -3,6 +3,7 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestValidateDurationsAllValid(t *testing.T) {
@@ -583,5 +584,31 @@ func TestValidateDurationsBadChatSessionsGracePeriod(t *testing.T) {
 	}
 	if !strings.Contains(warnings[0], "bogus") {
 		t.Errorf("warning should mention bad value: %s", warnings[0])
+	}
+}
+
+// [workspace] pool_yield_after turns the pool yield on with a positive
+// duration. Unset, "0" or a negative value turns it off, and a typo is
+// reported at load instead of silently turning it off.
+func TestWorkspacePoolYieldAfter(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want time.Duration
+		warn bool
+	}{
+		{"", 0, false},
+		{"10m", 10 * time.Minute, false},
+		{"0", 0, false},
+		{"-5m", 0, false},
+		{"10mins", 0, true},
+	} {
+		cfg := &City{Workspace: Workspace{PoolYieldAfter: tc.raw}}
+		if got := cfg.Workspace.PoolYieldAfterDuration(); got != tc.want {
+			t.Errorf("PoolYieldAfterDuration(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+		warnings := ValidateDurations(cfg, "city.toml")
+		if warned := len(warnings) == 1 && strings.Contains(warnings[0], "[workspace] pool_yield_after"); warned != tc.warn || len(warnings) > 1 {
+			t.Errorf("ValidateDurations(pool_yield_after = %q) = %v, want a pool_yield_after warning: %v", tc.raw, warnings, tc.warn)
+		}
 	}
 }

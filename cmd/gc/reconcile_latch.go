@@ -70,6 +70,11 @@ func v2LatchRefusals(cfg *config.City, cityPath string, lookupEnv func(string) (
 	if cfg.ChatSessions.IdleTimeoutDuration() > 0 {
 		out = append(out, latchRefusal{Feature: "chat auto-suspend", Config: "[chat_sessions] idle_timeout", ParityPR: "PAR-CHAT"})
 	}
+	// v2 binds a pool seat only as a start candidate, so it would never mark
+	// a live session to yield its place (markPoolYield, withPoolYieldMark).
+	if cfg.Workspace.PoolYieldAfterDuration() > 0 {
+		out = append(out, latchRefusal{Feature: "the pool yield's mark on live sessions", Config: "[workspace] pool_yield_after"})
+	}
 	if r, ok := v2ProviderSwapRefusal(cfg, cityPath, lookupEnv); ok {
 		out = append(out, r)
 	}

@@ -808,7 +808,11 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 		// A seat parked on pre-assigned blocked work stays desired but takes
 		// no cap headroom (ga-ylpbsy.16). A partial work read parks nothing.
 		parked := parkSeatsForDemand(cfg, [][]session.Info{sessionBeads.OpenInfos()}, assignedWorkBeads, assignedWorkStoreRefs, readyAssigned, storePartial, poolDecisionTime.UTC())
-		poolDesiredStates := computePoolDesiredStatesParkedAt(
+		// The pool yield ([workspace] pool_yield_after) counts each pool's
+		// wait across passes; only a pass that may write keeps what it saw.
+		yieldClock := poolYieldClockFor(cityPath)
+		yield := yieldClock.begin(cfg)
+		poolDesiredStates := computePoolDesiredStatesYieldingAt(
 			cfg,
 			poolWorkBeads,
 			readyAssignedFlagsForBeads(readyAssigned, poolWorkBeads, poolWorkRefs),
@@ -817,8 +821,12 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			scaleCheckDemandByTemplate,
 			poolDecisionTime,
 			parked,
+			yield,
 			trace,
 		)
+		if !bp.readOnly && !bp.planOnly {
+			yieldClock.end(yield)
+		}
 		bp.configurePoolSessionCreateFairShare(poolDesiredStates)
 		recordDemandSubPhase(trace, "demand_snapshot.compute_pool_desired", subPhaseStart, map[string]any{
 			"pools":      len(poolDesiredStates),
@@ -4562,11 +4570,29 @@ func computePoolTriggerBindingPatch(info session.Info, request SessionRequest, w
 // keeps the seat where it is: legacy passes none for a live seat
 // (poolTriggerBindWorkDir).
 func poolSeatBindingPatch(info session.Info, request SessionRequest, workDir string) session.MetadataPatch {
-	patch := computePoolTriggerBindingPatch(info, request, workDir)
+	patch := withPoolYieldMark(computePoolTriggerBindingPatch(info, request, workDir), info, request)
 	if !request.NameRefused || workDir == "" || preparedStartSessionWorkDir(info) == "" {
 		return patch
 	}
 	return withRederivedWorkDir(patch, info, workDir)
+}
+
+// withPoolYieldMark adds the session's yield mark to patch when the row does
+// not carry the request's: pool_yield_to set to the pool the session yields
+// its place to (SessionRequest.YieldTo, markPoolYield), or cleared when the
+// request yields to none. A row that already carries the request's mark adds
+// nothing, so the mark costs a write only when it changes. `gc hook --claim`
+// reads it (hookClaimPoolYieldTo).
+func withPoolYieldMark(patch session.MetadataPatch, info session.Info, request SessionRequest) session.MetadataPatch {
+	yieldTo := strings.TrimSpace(request.YieldTo)
+	if strings.TrimSpace(info.PoolYieldTo) == yieldTo {
+		return patch
+	}
+	if patch == nil {
+		patch = session.MetadataPatch{}
+	}
+	patch[session.PoolYieldToMetadataKey] = yieldTo
+	return patch
 }
 
 // bindPoolSessionTriggerBead reconciles a pool session bead's trigger/pack/

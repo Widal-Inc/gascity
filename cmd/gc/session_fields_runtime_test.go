@@ -424,6 +424,9 @@ func TestSessionFieldsClearSitesClear(t *testing.T) {
 		"cmd/gc/reconcile_arms_lifecycle.go:restartHandoff": {[]string{"restart_requested", "true"}, patchSite(func(session.Info) session.MetadataPatch {
 			return restartHandoff("", true, finalizeFacts{Now: now})
 		})},
+		"cmd/gc/build_desired_state.go:withPoolYieldMark": {[]string{session.PoolYieldToMetadataKey, "beta"}, patchSite(func(info session.Info) session.MetadataPatch {
+			return withPoolYieldMark(nil, info, SessionRequest{Template: "alpha"}) // a pass in which nothing waits
+		})},
 		"cmd/gc/reconcile_arms_lifecycle.go:armRestartRequested": { // a pinned named row's collateral clear (SESS-521)
 			[]string{"restart_requested", "true", "configured_named_session", "true", "configured_named_identity", "worker", "pin_awake", "true"},
 			func(t *testing.T, meta []string) map[string]string {

@@ -1219,3 +1219,82 @@ func TestPoolSeatLeaving(t *testing.T) {
 		}
 	})
 }
+
+// The legacy realization writes a pass's yield mark to a live seat's own row
+// and clears it in a later pass in which nothing waits. Two live alpha seats
+// hold both places of a workspace cap of 2 with claimed work, and beta's work
+// has waited past pool_yield_after: one seat's row gets pool_yield_to=beta.
+func TestLegacyRealizeWritesAndClearsTheYieldMarkOnALiveSeat(t *testing.T) {
+	store := beads.NewMemStore()
+	sp := runtime.NewFake()
+	pool := func(name string) config.Agent {
+		return config.Agent{Name: name, StartCommand: "true", WorkDir: filepath.Join(t.TempDir(), name), MaxActiveSessions: intPtr(2)}
+	}
+	cfg := &config.City{
+		Workspace: config.Workspace{Name: "test-city", MaxActiveSessions: intPtr(2), PoolYieldAfter: "10m"},
+		Agents:    []config.Agent{pool("alpha"), pool("beta")},
+	}
+	var work []beads.Bead
+	var ids []string
+	for slot := 1; slot <= 2; slot++ {
+		name := "alpha-" + strconv.Itoa(slot)
+		seat, err := store.Create(beads.Bead{
+			Title: "alpha", Type: sessionBeadType, Labels: []string{sessionBeadLabel, "agent:alpha"},
+			Metadata: map[string]string{
+				"template": "alpha", "agent_name": name, "alias": name, "session_name": name,
+				"session_origin": "ephemeral", "state": "active", "pool_slot": strconv.Itoa(slot),
+				"instance_token": "tok-" + name, poolManagedMetadataKey: boolMetadata(true),
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := sp.Start(context.Background(), name, runtime.Config{WorkDir: cfg.Agents[0].WorkDir}); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, seat.ID)
+		work = append(work, workBead("held-"+name, "alpha", seat.ID, "in_progress", 2))
+	}
+	cityPath := t.TempDir()
+	now := time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC)
+	pass := func(counts map[string]int, demand map[string]scaleCheckDemand, yield *poolYield) string {
+		t.Helper()
+		snapshot, err := loadSessionBeadSnapshot(store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stderr bytes.Buffer
+		bp := newAgentBuildParams("test-city", cityPath, cfg, sp, now, store, &stderr)
+		bp.sessionBeads = snapshot
+		desired := map[string]TemplateParams{}
+		for _, state := range computePoolDesiredStatesYieldingAt(cfg, work, nil, snapshot.OpenInfos(), counts, demand, now, nil, yield, nil) {
+			realizePoolDesiredSessionsAt(bp, findAgentByTemplate(cfg, state.Template), state, now, desired, &stderr)
+		}
+		return stderr.String()
+	}
+	marks := func() map[string]string {
+		t.Helper()
+		got := map[string]string{}
+		for _, id := range ids {
+			row, err := store.Get(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mark := row.Metadata[session.PoolYieldToMetadataKey]; mark != "" {
+				got[id] = mark
+			}
+		}
+		return got
+	}
+
+	out := pass(map[string]int{"beta": 1}, map[string]scaleCheckDemand{"beta": {Count: 1, WorkBeadIDs: []string{"beta-1"}}},
+		&poolYield{After: 10 * time.Minute, Since: map[string]time.Time{"beta": now.Add(-time.Hour)}})
+	if got := marks(); len(got) != 1 || got[ids[0]] != "beta" {
+		t.Fatalf("rows' pool_yield_to after the waiting pass = %v, want only %s marked for beta; stderr:\n%s", got, ids[0], out)
+	}
+
+	out = pass(nil, nil, &poolYield{After: 10 * time.Minute})
+	if got := marks(); len(got) != 0 {
+		t.Fatalf("rows' pool_yield_to after a pass with nothing waiting = %v, want cleared; stderr:\n%s", got, out)
+	}
+}

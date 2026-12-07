@@ -214,6 +214,13 @@ type hookClaimOptions struct {
 	// fence did not read the row, which turns the seat checks of the
 	// fresh-claim tier off (hookClaimSeatLeaves).
 	PoolSeat hookPoolSeat
+	// PoolYieldTo is the pool this session yields its place to, read off the
+	// session row the claim fence verified (hookClaimPoolYieldTo), or "".
+	// While it is set the fresh-claim tier claims nothing: the session keeps
+	// the work it holds or was assigned, takes no new routed work, and so
+	// drains no_work once its own work is done, which frees its place for the
+	// waiting pool (markPoolYield).
+	PoolYieldTo string
 }
 
 // continuationPinAssignee returns the identity a continuation sibling is pinned
@@ -659,6 +666,10 @@ func tryHookClaim(workQuery, dir string, opts *hookClaimOptions, ops *hookClaimO
 	readyResult := claimFirstReadyHookAssignment(candidates, *opts, *ops, dir, stdout, stderr)
 	if readyResult.terminal {
 		return readyResult
+	}
+	if yieldTo := strings.TrimSpace(opts.PoolYieldTo); yieldTo != "" {
+		reportHookClaimYield(candidates, yieldTo, *opts, now(), stderr)
+		return hookClaimResult{claimsErrored: readyResult.claimsErrored}
 	}
 	eligibleResult := claimFirstEligibleHookCandidate(candidates, *opts, *ops, dir, stdout, stderr)
 	// A skipped assigned-tier claim error must survive the handoff to the routed
@@ -3277,6 +3288,20 @@ func (s hookPoolSeat) unboundWorkDir(candidate beads.Bead) string {
 // listing never shows work the claim would leave.
 func hookClaimSeatLeaves(candidate beads.Bead, seat hookPoolSeat, seatManaged func() bool) bool {
 	return hookClaimWorktreeHeldElsewhere(candidate, seat.WorkDir) || hookClaimUnboundWorkOutsideSeat(candidate, seat, seatManaged)
+}
+
+// reportHookClaimYield says on stderr, when routed work this session could
+// claim is left because its session row asks it to yield its place
+// (hookClaimOptions.PoolYieldTo), which pool it yields to. It writes nothing
+// when no such work was served, so a yielding session that only drains stays
+// quiet.
+func reportHookClaimYield(candidates []beads.Bead, yieldTo string, opts hookClaimOptions, now time.Time, stderr io.Writer) {
+	for _, candidate := range candidates {
+		if hookCandidateClaimable(candidate, opts.RouteTargets, now) {
+			fmt.Fprintf(stderr, "%s: this session yields its place to pool %q, whose work has waited for a place under the shared session cap; it takes no new routed work, such as %s, and drains when its own work is done\n", hookClaimLabel, yieldTo, candidate.ID) //nolint:errcheck
+			return
+		}
+	}
 }
 
 // reportHookClaimLeftToAnotherSession names on stderr each claimable bead the

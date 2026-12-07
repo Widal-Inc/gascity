@@ -245,6 +245,14 @@ type Info struct {
 	// canonical→legacy precedence. Additive, internal-only (absent from the HTTP
 	// wire).
 	WorkerDir string // worker_dir (raw)
+	// PoolYieldTo is the RAW pool_yield_to metadata (PoolYieldToMetadataKey):
+	// the pool template this pool session yields its place to, or "". The
+	// controller's pool binding (cmd/gc poolSeatBindingPatch) sets it while
+	// another pool has waited too long for a place under a full workspace or
+	// rig cap, and clears it once nothing waits; `gc hook --claim` then takes
+	// no new routed work for the session. Additive, internal-only (absent from
+	// the HTTP wire).
+	PoolYieldTo string // pool_yield_to (raw)
 
 	// --- state / bookkeeping cluster (controller read surface) ---
 	//
@@ -2561,6 +2569,11 @@ const MetadataKeyInvocationUsageCursor = "invocation_usage_cursor"
 // MetadataKeyUsageClosePending marks a session row closed while it may still
 // hold an unaccounted awake interval ("true"); see UsageClosePatch.
 const MetadataKeyUsageClosePending = "usage_close_pending"
+
+// PoolYieldToMetadataKey names the pool template a pool session yields its
+// place to (Info.PoolYieldTo). The controller writes it with the session's
+// pool binding and clears it there; `gc hook --claim` reads it.
+const PoolYieldToMetadataKey = "pool_yield_to"
 
 // MetadataKeyUsageClosedAt is the close time (RFC3339Nano) that ends the
 // interval a pending usage close accounts; see UsageClosePatch.

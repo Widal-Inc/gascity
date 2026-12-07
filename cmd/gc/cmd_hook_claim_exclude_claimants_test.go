@@ -381,3 +381,64 @@ func TestHookDrainAckFenceHoldsAnExcludedStartedClaim(t *testing.T) {
 		t.Fatalf("result %+v, acked %v, stderr %q; want started_claim_held for p-1 and no ack", got, l.acked, stderr)
 	}
 }
+
+// A session whose row asks it to yield its place (pool_yield_to) takes no new
+// routed bead: the claim CAS never runs, the result is the no_work drain, and
+// stderr names the pool it yields to. The same poll without the mark claims
+// the bead.
+func TestHookClaimYieldingSessionTakesNoNewRoutedBead(t *testing.T) {
+	output := `[` + excludeTestRow("next-1", "open", "", "") + `]`
+	opts := excludeTestOptions(excludeTestReviewer)
+	opts.PoolYieldTo = "other-pool"
+
+	rec := &excludeTestRecorder{}
+	var stdout, stderr bytes.Buffer
+	doHookClaim("query", "/rig", opts, rec.ops(t, output), &stdout, &stderr)
+	if len(rec.claims) != 0 {
+		t.Fatalf("claims = %v, want none for a session that yields its place", rec.claims)
+	}
+	if got := decodeExcludeTestResult(t, stdout.String()); got.Action != "drain" || got.Reason != hookClaimReasonNoWork {
+		t.Fatalf("got action=%q reason=%q bead=%q, want drain/%s", got.Action, got.Reason, got.BeadID, hookClaimReasonNoWork)
+	}
+	if !strings.Contains(stderr.String(), `yields its place to pool "other-pool"`) || !strings.Contains(stderr.String(), "next-1") {
+		t.Fatalf("stderr = %q, want it to name the pool yielded to and the bead left", stderr.String())
+	}
+
+	unmarked := &excludeTestRecorder{}
+	stdout.Reset()
+	stderr.Reset()
+	doHookClaim("query", "/rig", excludeTestOptions(excludeTestReviewer), unmarked.ops(t, output), &stdout, &stderr)
+	if got := decodeExcludeTestResult(t, stdout.String()); got.Action != "work" || got.BeadID != "next-1" {
+		t.Fatalf("unmarked session got action=%q bead=%q, want work next-1 (stderr %q)", got.Action, got.BeadID, stderr.String())
+	}
+}
+
+// A session that yields its place still gets back the bead it already holds
+// (existing_assignment, ga-i44k), even with routed work behind it.
+func TestHookClaimYieldingSessionKeepsItsOwnBead(t *testing.T) {
+	output := `[` + excludeTestRow("held-1", "in_progress", excludeTestReviewer, "") + `,` +
+		excludeTestRow("next-1", "open", "", "") + `]`
+	opts := excludeTestOptions(excludeTestReviewer)
+	opts.PoolYieldTo = "other-pool"
+
+	rec := &excludeTestRecorder{}
+	var stdout, stderr bytes.Buffer
+	doHookClaim("query", "/rig", opts, rec.ops(t, output), &stdout, &stderr)
+	got := decodeExcludeTestResult(t, stdout.String())
+	if got.Action != "work" || got.Reason != "existing_assignment" || got.BeadID != "held-1" {
+		t.Fatalf("got action=%q reason=%q bead=%q, want work existing_assignment held-1 (stderr %q)", got.Action, got.Reason, got.BeadID, stderr.String())
+	}
+	if len(rec.claims) != 0 {
+		t.Fatalf("claims = %v, want no new claim", rec.claims)
+	}
+}
+
+// The claim reads the yield mark off the row its fence verified.
+func TestHookClaimPoolYieldToReadsTheFencedRow(t *testing.T) {
+	if got := hookClaimPoolYieldTo(nil); got != "" {
+		t.Fatalf("hookClaimPoolYieldTo(nil) = %q, want empty", got)
+	}
+	if got := hookClaimPoolYieldTo(&session.Info{PoolYieldTo: " other-pool "}); got != "other-pool" {
+		t.Fatalf("hookClaimPoolYieldTo = %q, want other-pool", got)
+	}
+}

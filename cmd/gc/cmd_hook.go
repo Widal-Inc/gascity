@@ -618,6 +618,8 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 			StartedFence: hookStartedFenceOf(os.Environ()),
 			// The fenced row, so the worktree check costs no extra read.
 			PoolSeat: hookClaimPoolSeatFor(cityPath, cityName, cfg.Rigs, fencedSession, &a),
+			// The same row's yield mark.
+			PoolYieldTo: hookClaimPoolYieldTo(fencedSession),
 		}
 		var provisionWorktree hookProvisionWorktreeFunc
 		if opts.Worktree {
@@ -644,6 +646,16 @@ func cmdHookWithOptions(args []string, opts hookCommandOptions, stdout, stderr i
 	visibility := hookDiscoveryVisibility(city, cityName, &a, identityCandidates, routeTargets, stderr)
 	runner := hookDiscoveryRunner(stores, hookRigLegRunner(cityPath, cfg, stores, shellWorkQueryWithEnv), visibility, emitQueryFailure, stderr)
 	return hookDiscover(workQuery, workDir, false, hookDiscoveryOptions(assignee, identityCandidates, queryEnv, opts, strictDrainAck), city.claimOps(), runner, stdout, stderr, visibility)
+}
+
+// hookClaimPoolYieldTo is the pool the session whose row the claim fence
+// verified, info, yields its place to (session.Info.PoolYieldTo, written by
+// the controller's pool binding), or "" when no row was read.
+func hookClaimPoolYieldTo(info *session.Info) string {
+	if info == nil {
+		return ""
+	}
+	return strings.TrimSpace(info.PoolYieldTo)
 }
 
 // hookDiscoveryVisibility is what plain `gc hook` may list for the session of
