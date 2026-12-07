@@ -568,8 +568,9 @@ var (
 // BdStoreOption configures optional bd CLI behavior for a BdStore.
 type BdStoreOption func(*BdStore)
 
-// WithBdStoreEphemeralListProbe enables a single unbounded mixed-tier list when the
-// installed bd advertises --include-ephemeral. A nil probe keeps legacy reads.
+// WithBdStoreEphemeralListProbe enables a single unbounded mixed-tier list when
+// both tiers share an explicit status policy and bd advertises --include-ephemeral.
+// A nil probe keeps legacy reads.
 func WithBdStoreEphemeralListProbe(probe func() (bool, error)) BdStoreOption {
 	return func(s *BdStore) { s.ephemeralListProbe = probe }
 }
@@ -3011,7 +3012,12 @@ func (s *BdStore) listByTier(query ListQuery) ([]Bead, error) {
 	// Preserve limit pushdown where fetching every row would add work.
 	serverQuery, clientFilteredAssignees := bdServerQueryForAssignees(query)
 	unbounded := query.Limit <= 0 || (bdListRequiresClientLimit(query, serverQuery, clientFilteredAssignees) && !canApplyWispsServerLimit(query))
-	if unbounded && (query.TierMode == TierBoth || query.TierMode == TierWisps) && s.ephemeralListProbe != nil {
+	// bd list hides pinned and custom done/frozen statuses by default, while
+	// the ephemeral bd query leg includes them. A combined list cannot express
+	// those tier-specific defaults. Keep them in bd, before toBead normalizes
+	// raw statuses, and combine only when both legs share a status policy.
+	sharedStatusPolicy := query.IncludeClosed || query.Status != ""
+	if unbounded && sharedStatusPolicy && (query.TierMode == TierBoth || query.TierMode == TierWisps) && s.ephemeralListProbe != nil {
 		supported, err := s.ephemeralListProbe()
 		if err != nil {
 			return nil, fmt.Errorf("checking bd mixed-tier list support: %w", err)
@@ -3204,11 +3210,7 @@ func (s *BdStore) fetchViaBDList(query ListQuery, includeEphemeral bool) ([]Bead
 	if serverQuery.Type != "" {
 		args = append(args, "--type="+serverQuery.Type)
 	}
-	// bd list's default hides pinned and custom done/frozen statuses that
-	// the legacy ephemeral query returns. Fetch every status for an unbounded
-	// combined read, then let applyListQuery exclude closed rows and apply the
-	// caller's limit after normalization. Explicit statuses remain pushed down.
-	if serverQuery.IncludeClosed || serverQuery.Status == "closed" || (includeEphemeral && serverQuery.Status == "") {
+	if serverQuery.IncludeClosed || serverQuery.Status == "closed" {
 		args = append(args, "--all")
 	}
 	if !serverQuery.CreatedBefore.IsZero() {
