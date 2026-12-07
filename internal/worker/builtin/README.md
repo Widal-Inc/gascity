@@ -159,6 +159,17 @@ python3 scripts/worker_conformance_grid.py \
 
 ## Verification notes
 
+- The Codex CLI profile uses `--no-daemon` to keep its tool executor within
+  the terminal session's lifetime. A shared background server can continue a
+  turn after that terminal has been retired. Provider wrappers inherit this
+  default argument, and generated resume commands keep it. An explicit
+  `resume_command` must include `--no-daemon` itself. Setup pins and tests
+  **Codex CLI 0.174.0**. The CLI must accept this flag on launch, resume and
+  exec; 0.125.0 is incompatible. `make setup-worker-inference PROFILE=codex/tmux-cli`
+  checks all three parser forms, including for an existing binary or a
+  `CODEX_CLI_VERSION` override, without auth or a model call. To replace an
+  incompatible installation with the tested pin, unset `CODEX_CLI_VERSION`
+  and run `python3 scripts/worker_inference_setup.py install --profile codex/tmux-cli --force`.
 - Live results were last recorded on the maintainer verification host; 🔒
   cells mean the credentials or account state for that provider were not
   available there at generation time, not that the integration is broken.

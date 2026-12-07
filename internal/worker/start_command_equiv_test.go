@@ -4,14 +4,67 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/beadstest"
+	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/runtime"
 	sessionpkg "github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/sessionlog"
+	"github.com/gastownhall/gascity/internal/shellquote"
 )
+
+func TestCodexLaunchAndResumeKeepTheExecutorInTheSession(t *testing.T) {
+	for _, command := range []string{"codex", "/opt/tools/agent-wrapper"} {
+		t.Run(command, func(t *testing.T) {
+			base := "builtin:codex"
+			provider := config.ProviderSpec{Base: &base, Command: command}
+			if command != "codex" {
+				// A wrapper owns its explicit resume invocation, including the
+				// foreground-execution flag the builtin uses on first start.
+				provider.ResumeCommand = command + " resume {{.SessionKey}} --no-daemon"
+			}
+			resolved, err := config.ResolveProvider(&config.Agent{Provider: "coding"}, nil,
+				map[string]config.ProviderSpec{"coding": provider},
+				func(name string) (string, error) { return name, nil })
+			if err != nil {
+				t.Fatal(err)
+			}
+			launch, err := config.BuildProviderLaunchCommand("", resolved, map[string]string{"permission_mode": "auto-edit"}, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resume := sessionpkg.ProviderResume{
+				ResumeFlag: resolved.ResumeFlag, ResumeStyle: resolved.ResumeStyle, ResumeCommand: resolved.ResumeCommand,
+			}
+			handle, store, info := newStartCommandHandle(t,
+				SessionSpec{Command: launch.Command, Provider: "coding", Resume: resume}, resume, launch.Command)
+			for _, key := range []string{"", "conversation-key"} {
+				if key != "" {
+					if err := store.SetMetadata(info.ID, "session_key", key); err != nil {
+						t.Fatal(err)
+					}
+				}
+				got, err := handle.startCommand(info.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				args := shellquote.Split(got)
+				if !slices.Contains(args, "--no-daemon") {
+					t.Errorf("session key %q: command %q allows a detached tool executor", key, got)
+				}
+				if key != "" {
+					resumeAt := slices.Index(args, "resume")
+					if resumeAt < 1 || slices.Index(args, key) <= resumeAt {
+						t.Errorf("resume command = %q, want resume followed by session key %s", got, key)
+					}
+				}
+			}
+		})
+	}
+}
 
 // newStartCommandHandle builds an un-started session handle plus the persisted
 // session bead its startCommand reads, so the equivalence tests can pin the

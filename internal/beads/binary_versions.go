@@ -204,3 +204,59 @@ func bdReadsStandardOTELEnv(ctx context.Context, execName string) bool {
 		return false
 	}
 }
+
+var (
+	bdEphemeralListByBinary sync.Map
+	bdEphemeralListProbes   singleflight.Group
+)
+
+// ProbeBDListIncludesEphemeral reports whether the selected bd advertises a
+// combined list of durable and ephemeral rows. Successful probes are shared by
+// resolved binary path, size and modification time, so replacing bd refreshes
+// the answer. Failures are returned and retried on the next read.
+func ProbeBDListIncludesEphemeral(preferredBin string) (bool, error) {
+	lookup := preferredBin
+	if lookup == "" {
+		lookup = "bd"
+	}
+	path, err := exec.LookPath(lookup)
+	if err != nil {
+		return false, fmt.Errorf("locating bd list: %w", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return false, fmt.Errorf("inspecting bd list binary: %w", err)
+	}
+	key := fmt.Sprintf("%s\x00%d\x00%d", path, info.Size(), info.ModTime().UnixNano())
+	if supported, ok := bdEphemeralListByBinary.Load(key); ok {
+		return supported.(bool), nil
+	}
+	value, err, _ := bdEphemeralListProbes.Do(key, func() (any, error) {
+		if supported, ok := bdEphemeralListByBinary.Load(key); ok {
+			return supported, nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), binaryVersionProbeTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, path, "list", "--help")
+		cmd.Env = bdVersionProbeEnv()
+		cmd.WaitDelay = time.Second
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return false, fmt.Errorf("probing bd list flags: %w", err)
+		}
+		supported := false
+		for _, line := range strings.Split(string(out), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) > 0 && fields[0] == "--include-ephemeral" {
+				supported = true
+				break
+			}
+		}
+		bdEphemeralListByBinary.Store(key, supported)
+		return supported, nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return value.(bool), nil
+}
