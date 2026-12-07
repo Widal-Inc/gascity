@@ -16,6 +16,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
+	"github.com/gastownhall/gascity/internal/rollout/gate"
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/session"
 	"github.com/gastownhall/gascity/internal/workladder"
@@ -32,9 +33,9 @@ func signaled(reason string, extra ...string) []string {
 // stopRun decides gc-1 with meta and entry (a live own runtime on a fence
 // leaf, admittedBeginOn), checks the stop verb is proposed, applies setup, and
 // runs it.
-func stopRun(t *testing.T, meta []string, entry func(*selectionEntry), setup func(*effectPass, *fenceLeaf, beads.Store, string)) (settlement, beads.Bead, *fenceLeaf) {
+func stopRun(t *testing.T, meta []string, entry func(*selectionEntry), setup func(*effectPass, *fenceLeaf, beads.Store, string), world ...func(*World)) (settlement, beads.Bead, *fenceLeaf) {
 	t.Helper()
-	p, it, store, leaf := admittedBeginOn(t, meta, entry)
+	p, it, store, leaf := admittedBeginOn(t, meta, entry, world...)
 	if it.Kind != intentStop {
 		t.Fatalf("decided %+v, want the stop verb", it)
 	}
@@ -1424,4 +1425,132 @@ func TestOnlyASignaledStopGivesBackHeldClaims(t *testing.T) {
 			stillHeld(t, mustGetBead(t, store, claim), id, "after the stop")
 		})
 	}
+}
+
+// TestSignaledStopKeepsWorkStartedAfterPlanning exercises the real hook CAS
+// between stopDecide and the provider call (SESSION-WORK-006). The confirmed
+// stop must judge the new started record, leaving the seat asleep with its
+// claim instead of reopening that claim and closing the seat.
+func TestSignaledStopKeepsWorkStartedAfterPlanning(t *testing.T) {
+	for _, reason := range []string{drainOrphaned, executionStalledDrainReason} {
+		for _, split := range []bool{false, true} {
+			for _, cached := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/split=%t/cached=%t", reason, split, cached), func(t *testing.T) {
+					var cache *beads.CachingStore
+					var claim string
+					var work beads.Store
+					var recorded bool
+					s, row, leaf := stopRun(t, signaled(reason, append(ackAt("3"), "pool_managed", "true")...), undesired(reason), func(p *effectPass, _ *fenceLeaf, store beads.Store, id string) {
+						work = store
+						if split {
+							work, _ = stampedMem(t, gate.Require)
+						}
+						p.World.Env.Cfg.Daemon.WorkLadder = "off"
+						claim = unheldClaim(t, work, id)
+						legs := testWorkLegs(p.World.CityPath, p.World.Env.Cfg, work, nil)
+						if refused := holdDrainAckClaimsForStop(legs, mustGetBead(t, store, id), false, time.Minute, io.Discard); len(refused) != 0 {
+							t.Fatalf("hold refused: %v", refused)
+						}
+						stillHeld(t, mustGetBead(t, work, claim), id, "before the stop")
+						p.reads.legs = legs.readOnly()
+						if reason == executionStalledDrainReason {
+							markStalledClaim(t, store, id, claim)
+						}
+						withReleases(p, work, io.Discard)
+						p.seam = func(_ context.Context, at txSeam, _ intent, section, _ int) error {
+							if at == seamBeforeCall && section == 0 {
+								front := session.NewStore(beads.SessionStore{Store: store})
+								res, err := recordWorkStarted(front, id, hookStartedFence{Token: "tok-3", Gen: 3, HasGen: true}, hookStartedKey{Bead: claim}, session.WorkStartedViaAdopt, time.Now())
+								if err != nil || res != hookStartedRecorded {
+									t.Fatalf("real hook started CAS = %v, %v", res, err)
+								}
+								if cache != nil {
+									old := mustGetBead(t, cache, id)
+									if old.Metadata[session.WorkStartedKey] != "" {
+										t.Fatal("premise: cache already saw the outside work-start CAS")
+									}
+								}
+								recorded = true
+							}
+							return nil
+						}
+					}, func(w *World) {
+						if cached {
+							cache = beads.NewCachingStoreForTest(w.SessionsStore, nil)
+							if err := cache.Prime(context.Background()); err != nil {
+								t.Fatal(err)
+							}
+							w.SessionsStore = cache
+						}
+					})
+					if !recorded || row.Metadata[session.WorkStartedKey] == "" || s.Outcome != settledLanded || stops(leaf) != 1 || leaf.IsRunning("s-gc-1") {
+						t.Fatalf("recorded %t, settlement %+v, stops %d, row %v; want persisted start and confirmed stop", recorded, s, stops(leaf), row.Metadata)
+					}
+					stillHeld(t, mustGetBead(t, work, claim), row.ID, "after the confirmed stop with a new started record")
+					if row.Status == "closed" || row.Metadata["state"] != "asleep" {
+						t.Fatalf("row %s %v; want asleep with its started claim", row.Status, row.Metadata)
+					}
+				})
+			}
+		}
+	}
+}
+
+// TestSignaledStopKeepsHeldClaimsWhenSessionEvidenceMoves checks that a
+// confirmed stop authorizes release only for its planned incarnation. An
+// unreadable session or a row that moved during the call keeps its claims.
+func TestSignaledStopKeepsHeldClaimsWhenSessionEvidenceMoves(t *testing.T) {
+	for _, change := range []string{"unreadable", "generation", "instance_token", "session_name", "closed", "stop canceled", "unreadable started cell", "no live reader"} {
+		t.Run(change, func(t *testing.T) {
+			var claim string
+			var work beads.Store
+			var crossed bool
+			_, row, leaf := stopRun(t, ackedPoolRow(), undesired(drainOrphaned), func(p *effectPass, _ *fenceLeaf, store beads.Store, id string) {
+				work = store
+				claim = heldClaim(t, p, store, id)
+				withReleases(p, store, io.Discard)
+				switch change {
+				case "unreadable":
+					p.reads.sessionRows = stoppedSessionReadFailure{p.reads.sessionRows}
+				case "no live reader":
+					p.reads.sessionRows = nil
+				}
+				p.seam = func(_ context.Context, at txSeam, _ intent, section, _ int) error {
+					if at != seamBeforeCall || section != 0 {
+						return nil
+					}
+					crossed = true
+					switch change {
+					case "generation":
+						casSetMeta(t, store, id, "generation", "4")
+					case "instance_token":
+						casSetMeta(t, store, id, "instance_token", "tok-4")
+					case "session_name":
+						casSetMeta(t, store, id, "session_name", "replacement-session")
+					case "closed":
+						if err := store.Close(id); err != nil {
+							t.Fatal(err)
+						}
+					case "stop canceled":
+						casSetMeta(t, store, id, "state_reason", "")
+					case "unreadable started cell":
+						casSetMeta(t, store, id, session.WorkStartedKey, "unreadable")
+					}
+					return nil
+				}
+			})
+			if !crossed || stops(leaf) != 1 || leaf.IsRunning("s-gc-1") {
+				t.Fatalf("crossed %t, stops %d; want the old runtime confirmed stopped", crossed, stops(leaf))
+			}
+			stillHeld(t, mustGetBead(t, work, claim), row.ID, "after stop with session evidence "+change)
+		})
+	}
+}
+
+// stoppedSessionReadFailure leaves the other live read methods available.
+type stoppedSessionReadFailure struct{ beads.LiveReader }
+
+// Get makes the session row unreadable at release.
+func (stoppedSessionReadFailure) Get(string) (beads.Bead, error) {
+	return beads.Bead{}, errors.New("session store unreachable")
 }

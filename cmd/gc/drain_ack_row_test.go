@@ -737,12 +737,21 @@ func TestRuntimeDrainAckReleasesARoutelessClaimInBothModes(t *testing.T) {
 			}
 			// The seat's runtime is stopped: the release its reconciler makes
 			// at the confirmed stop.
-			info, err := sessionFrontDoor(cliSessionStore(fresh, cfg, cityPath)).Get(id)
+			sessionStore := cliSessionStore(fresh, cfg, cityPath)
+			if v2 {
+				// The controller signals the acknowledged stop before its
+				// stop effect can confirm it and release the held claims.
+				if err := sessionFrontDoor(sessionStore).ApplyPatch(id, sessionpkg.DrainAckStopPendingPatch(drainAckRowNow)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			info, err := sessionFrontDoor(sessionStore).Get(id)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if v2 {
-				releaseHeldClaims(&closeReleases{legs: testWorkLegs(cityPath, cfg, fresh, nil), cfg: cfg, stderr: &stderr}, info, drainAckRowNow)
+				reads := effectReads{sessionRows: beads.LiveFor(sessionStore)}
+				releaseHeldClaims(&closeReleases{legs: testWorkLegs(cityPath, cfg, fresh, nil), cfg: cfg, stderr: &stderr}, reads, info, drainAckRowNow)
 			} else {
 				releaseHeldForStop(testSeatWork(cityPath, cfg, fresh, nil), info, drainAckRowNow, &stderr)
 			}
