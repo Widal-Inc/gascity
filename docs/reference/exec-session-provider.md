@@ -1285,6 +1285,15 @@ box gc runs `peek` itself. The script must:
 
 Its exit 2 is a failure, not the unknown-op no-op.
 
+gc also reads a running box's screen before it nudges a pool session that
+has not claimed the work it was started for. When the newest lines show the
+provider refusing turns with a usage or rate limit (Claude Code's "You've hit
+your weekly limit", for example), gc does not nudge: it records the hold on
+the session (`idle_claim_nudge_hold`, reason `provider_limit`), counts the
+session as failed for the claims-stall alert, and nudges once the hold has
+stood for ten minutes, to see whether the limit has reset. A failed `peek`
+there holds nothing.
+
 ### `observe <name>`
 
 Stdin carries zero or more agent process names, one per line. Stdout is
