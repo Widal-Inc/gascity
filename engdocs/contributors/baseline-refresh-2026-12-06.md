@@ -5,11 +5,13 @@ The new baseline starts from upstream main
 It carries 22 of the 23 non-merge commits on `baseline/her-551-a8aa15f`:
 the original 17, four from fork PR 14, the PR 15 backport, and the
 baseline adaptation of PR 16 (published through fork PR 20).
+It also carries the review repair described below.
 
 The review branch is `polecat/wgc-h7s.1`, targeting the new
 `baseline/her-710-113c778`. The target was created at the exact upstream
-commit above. The previous baseline and the factory pin remain unchanged;
-the factory takes the new baseline in a separate pin change after review.
+commit above. This replay does not replace the previous baseline or move
+the factory pin; the factory takes the new baseline in a separate pin
+change after review. The repair to the previous baseline is a separate PR.
 
 ## Patch inventory
 
@@ -45,6 +47,38 @@ upstream review process; this refresh publishes nothing upstream.
 | `bc8422d15` | `829c419bd` | fix(beads): retain pinned rows in combined tier reads | Ours only. Pinned/custom-status parity fix for combined tier lists. |
 | `838d38b60` | Dropped | fix(session): keep fresh workers alive after anchor handoff | Merged upstream: [#9506](https://github.com/gastownhall/gascity/pull/9506). Dropped: stable patch-id a393a46a112e5876e2ff404d9d0af659a9c8fed1 matches upstream 77143ecd18ff6f0199dfee3a412825f1fd9fa8a2. |
 | `6c853d97c` | `924f098c1` | perf(reconciler): carry census reuse onto baseline | Upstream PR open: [#9625](https://github.com/gastownhall/gascity/pull/9625). Adapted census-reuse subset; upstream read-attribution machinery is not carried. |
+| `f6e1c49f3` | `6c8eb1c4f` | fix(drain-ack): retain work started during a stop | Ours only. Review repair for the inherited race in `fcdb49451` / `5908e38c1`, published first as fork [PR 23](https://github.com/Widal-Inc/gascity/pull/23) into the previous baseline. No upstream post made. |
+
+## Review repair
+
+Independent review of fork PR 21 reproduced an inherited race: a hook can
+record that work started after stop planning but before the provider stop
+completes. Releasing held claims from the planned session row then reopens
+and unassigns started work.
+
+The repair reads the authoritative session row after stop confirmation,
+bypassing the census cache. Release requires the same session incarnation
+and a pending stop. Unreadable or changed evidence retains the claims; the
+execution-stalled fallback cannot release a held claim from its older
+snapshot.
+
+Because the previous baseline also contained this defect, the repair was
+first committed there as
+`f6e1c49f34c7883b6fc9133d313c0810c9feb7b8` and published in fork PR 23,
+targeting `baseline/her-551-a8aa15f`. The unchanged patch was then carried
+here as `6c8eb1c4f792915fe4b903694d763277701ea8d3`. Both have stable
+patch-id `a9ab4556da2f73ab0dadf900b098532e94875b44`.
+
+The production stop-transaction regression performs a real work-start CAS
+after planning. Its eight cases cover orphaned and execution-stalled stops,
+shared and split stores, and raw and primed stale session caches. Eight
+additional cases retain claims when session evidence is unavailable or
+changes. The factory repair's exact source head passed 193 top-level CLI
+tests, 376 XML cases, with no failures or skips. The baseline carry also
+passed the normal pre-commit lint for all 74 CLI targets, generation and
+docs sync. Final baseline-head commands, results and named-test coverage
+are recorded with the work bead separately from the initial replay evidence
+below.
 
 ## Dropped patch and overlap checks
 
@@ -78,17 +112,19 @@ and no carried patch was dropped on that basis.
 
 ## Pending fork work
 
-Fork PRs 17, 18 and 19 were open when the inventory was checked. They are
+Fork PRs 17, 18 and 19 were still open and unmerged on 7 December 2026. They are
 not part of this baseline replay, and their branches were left untouched.
 In particular, PR 17's session-cap fairness work remains pending and needs
 its own review and integration decision. No claim is made that upstream's
 creation-wave change implements that fairness behavior.
 
-## Validation
+## Initial replay validation
 
 The production replay at
 `924f098c1a248bbd70cb3cb19b075a76b3ca127f` passed the checks below.
-The final audit commit changes contributor documentation only.
+Its original audit commit,
+`e8737d11824c44da4a1a13201d5de20dd1772d94`, changed contributor
+documentation only. These results predate the review repair above.
 
 | Check | Result |
 |---|---|
