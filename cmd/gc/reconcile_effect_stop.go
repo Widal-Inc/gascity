@@ -296,18 +296,15 @@ func signaledStop(it intent) bool {
 // started work while the provider call ran, outside the row mutation lock.
 // A failed read or a changed stop incarnation authorizes no release.
 func releaseHeldClaims(r *closeReleases, reads effectReads, row session.Info, now time.Time) {
-	if r == nil || reads.sessionRows == nil || strings.TrimSpace(row.ID) == "" {
+	if r == nil {
 		return
 	}
-	b, err := reads.sessionRows.Get(row.ID)
+	fresh, ok, err := stoppedClaimReleaseInfo(reads.sessionRows, row)
 	if err != nil {
 		fmt.Fprintf(r.stderr, "stopped session %s: reading held-claim release evidence: %v\n", row.ID, err) //nolint:errcheck // best-effort release; the claims stay assigned
 		return
 	}
-	fresh := sessionInfoFromBead(b)
-	if !session.IsSessionBeadOrRepairable(b) || fresh.Closed || fresh.ID != row.ID ||
-		fresh.Generation != row.Generation || fresh.InstanceToken != row.InstanceToken || fresh.SessionName != row.SessionName ||
-		!isDrainAckStopPendingInfo(fresh) {
+	if !ok {
 		return
 	}
 	releaseHeldForStop(seatWorkFor(r.legs, releaseScope(fresh, r.cfg)), fresh, now, r.stderr)
