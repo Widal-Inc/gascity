@@ -8,7 +8,7 @@ import subprocess
 
 
 NPM_PACKAGE_BY_PROVIDER = {
-    "codex": ("@openai/codex", "CODEX_CLI_VERSION", "0.125.0"),
+    "codex": ("@openai/codex", "CODEX_CLI_VERSION", "0.174.0"),
     "gemini": ("@google/gemini-cli", "GEMINI_CLI_VERSION", "0.40.0"),
     "mimocode": ("@mimo-ai/cli", "MIMOCODE_CLI_VERSION", "0.1.0"),
     "opencode": ("opencode-ai", "OPENCODE_CLI_VERSION", "1.14.33"),
@@ -36,6 +36,32 @@ def parse_args() -> argparse.Namespace:
     install.add_argument("--profile", required=True)
     install.add_argument("--force", action="store_true")
     return parser.parse_args()
+
+
+def check_codex_parser() -> None:
+    """Check the builtin launch, generated resume and one-shot argument forms.
+
+    Help exits at argument parsing: these probes need no auth or model call.
+    Check existing installs and version overrides too, rather than accepting
+    an old CLI that cannot run the builtin profile's --no-daemon argument.
+    """
+    forms = [
+        ["--no-daemon", "--dangerously-bypass-approvals-and-sandbox", "--help"],
+        ["resume", "conversation-key", "--no-daemon", "--dangerously-bypass-approvals-and-sandbox", "--help"],
+        ["--no-daemon", "exec", "--help"],
+    ]
+    for form in forms:
+        try:
+            subprocess.run(["codex", *form], check=True, capture_output=True, text=True, timeout=15)
+        except (subprocess.SubprocessError, OSError) as err:
+            detail = getattr(err, "stderr", None) or str(err)
+            raise SystemExit(
+                f"Codex parser check failed for codex {' '.join(form)}: {detail}\n"
+                "The builtin profile requires --no-daemon support; setup pins and tests Codex 0.174.0. "
+                "Upgrade with python3 scripts/worker_inference_setup.py install --profile codex/tmux-cli --force "
+                "(unset CODEX_CLI_VERSION to use the tested pin)."
+            ) from err
+    print("Codex launch, resume and exec parser checks passed")
 
 
 def install_zcode_adapter(force: bool) -> int:
@@ -93,6 +119,8 @@ def main() -> int:
     binary = BINARY_BY_PROVIDER.get(provider, provider)
     already_present = shutil.which(binary) is not None
     if already_present and not args.force and provider != "pi":
+        if provider == "codex":
+            check_codex_parser()
         print(f"{binary} already present in PATH; skipping install")
         return 0
 
@@ -115,6 +143,8 @@ def main() -> int:
 
     if not shutil.which(binary):
         raise SystemExit(f"{binary} was not found in PATH after installation")
+    if provider == "codex":
+        check_codex_parser()
     return 0
 
 
