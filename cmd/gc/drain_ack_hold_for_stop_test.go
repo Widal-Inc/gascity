@@ -886,39 +886,47 @@ func TestLegacyDrainAckFinalizeKeepsWorkStartedAfterCensus(t *testing.T) {
 // a session read that cannot answer. The runtime below really has stopped;
 // only its planned session evidence moves before the production finalizer.
 func TestLegacyDrainAckFinalizeKeepsClaimsWhenSessionEvidenceMoves(t *testing.T) {
-	for _, change := range []string{"unreadable", "generation", "instance_token", "session_name", "closed", "stop canceled", "unreadable started cell"} {
-		t.Run(change, func(t *testing.T) {
-			e, work, claim, sw := newLegacyHeldReleaseCase(t, true)
-			info := e.info()
-			live := beads.LiveFor(e.store)
-			switch change {
-			case "unreadable":
-				live = stoppedSessionReadFailure{live}
-			case "generation":
-				casSetMeta(t, e.store, e.seat.ID, "generation", "2")
-			case "instance_token":
-				casSetMeta(t, e.store, e.seat.ID, "instance_token", "replacement-token")
-			case "session_name":
-				casSetMeta(t, e.store, e.seat.ID, "session_name", "replacement-session")
-			case "closed":
-				if err := e.store.Close(e.seat.ID); err != nil {
+	for _, state := range []string{"draining", "active", "asleep"} {
+		for _, change := range []string{"unreadable", "generation", "instance_token", "session_name", "closed", "stop canceled", "state changed", "unreadable started cell"} {
+			t.Run(state+"/"+change, func(t *testing.T) {
+				e, work, claim, sw := newLegacyHeldReleaseCase(t, true)
+				if state != "draining" {
+					casSetMeta(t, e.store, e.seat.ID, "state", state)
+					casSetMeta(t, e.store, e.seat.ID, "state_reason", "")
+				}
+				info := e.info()
+				live := beads.LiveFor(e.store)
+				switch change {
+				case "unreadable":
+					live = stoppedSessionReadFailure{live}
+				case "generation":
+					casSetMeta(t, e.store, e.seat.ID, "generation", "2")
+				case "instance_token":
+					casSetMeta(t, e.store, e.seat.ID, "instance_token", "replacement-token")
+				case "session_name":
+					casSetMeta(t, e.store, e.seat.ID, "session_name", "replacement-session")
+				case "closed":
+					if err := e.store.Close(e.seat.ID); err != nil {
+						t.Fatal(err)
+					}
+				case "stop canceled":
+					casSetMeta(t, e.store, e.seat.ID, "state_reason", "canceled")
+				case "state changed":
+					casSetMeta(t, e.store, e.seat.ID, "state", "creating")
+				case "unreadable started cell":
+					casSetMeta(t, e.store, e.seat.ID, sessionpkg.WorkStartedKey, "unreadable")
+				}
+				if err := e.fake.Stop(e.name); err != nil {
 					t.Fatal(err)
 				}
-			case "stop canceled":
-				casSetMeta(t, e.store, e.seat.ID, "state_reason", "")
-			case "unreadable started cell":
-				casSetMeta(t, e.store, e.seat.ID, sessionpkg.WorkStartedKey, "unreadable")
-			}
-			if err := e.fake.Stop(e.name); err != nil {
-				t.Fatal(err)
-			}
-			store := heldReleaseSessionHandles{Store: e.store, live: live}
-			finalizeDrainAckStoppedSession(e.cityPath, e.cfg, store, sw, info, heldClaimTemplate, true, nil, nil, e.clk, e.rec, e.out)
-			got := mustGetBead(t, work, claim.ID)
-			if got.Status != "in_progress" || got.Assignee != e.name || got.Metadata[beadmeta.ReleasedFromMetadataKey] != "" || got.Metadata[beadmeta.ReleasedAtMetadataKey] != "" {
-				t.Fatalf("claim released without matching live session evidence: %+v; journal:\n%s", got, e.out.String())
-			}
-		})
+				store := heldReleaseSessionHandles{Store: e.store, live: live}
+				finalizeDrainAckStoppedSession(e.cityPath, e.cfg, store, sw, info, heldClaimTemplate, true, nil, nil, e.clk, e.rec, e.out)
+				got := mustGetBead(t, work, claim.ID)
+				if got.Status != "in_progress" || got.Assignee != e.name || got.Metadata[beadmeta.ReleasedFromMetadataKey] != "" || got.Metadata[beadmeta.ReleasedAtMetadataKey] != "" {
+					t.Fatalf("claim released without matching live session evidence: %+v; journal:\n%s", got, e.out.String())
+				}
+			})
+		}
 	}
 }
 
@@ -957,3 +965,82 @@ func (s heldReleaseSessionHandles) Handles() beads.StoreHandles {
 }
 
 func (s heldReleaseSessionHandles) ConditionalWritesResolveTarget() beads.Store { return s.Store }
+
+// An agent can acknowledge and exit before the controller parks its row.
+// Both legacy reconcile arms must release the unstarted claim after observing
+// that exit, even though no stop-pending transition was needed.
+func TestLegacyDrainAckExitBeforeStopPendingReleasesHeldClaim(t *testing.T) {
+	for _, wanted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("wanted=%t", wanted), func(t *testing.T) {
+			c := newAckToStopCity(t, wanted)
+			work := c.claim("unstarted work given up before agent exits")
+			c.ack()
+			if c.parked() {
+				t.Fatal("premise: controller has not yet marked stop pending")
+			}
+			if got := c.bead(work.ID).Metadata[beadmeta.ReleaseOnStopMetadataKey]; got != c.seat.ID {
+				t.Fatalf("hold marker = %q, want %q", got, c.seat.ID)
+			}
+			if err := c.env.sp.Stop(c.name); err != nil {
+				t.Fatal(err)
+			}
+			c.tick()
+			got := c.bead(work.ID)
+			if got.Status != "open" || got.Assignee != "" || got.Metadata[beadmeta.ReleasedFromMetadataKey] != c.seat.ID {
+				t.Fatalf("confirmed dead acknowledged seat kept its unstarted held claim: %+v; session=%+v; journal:\n%s", got, c.bead(c.seat.ID), c.out.String())
+			}
+			if c.bead(c.seat.ID).Status != "closed" {
+				t.Fatalf("seat remained open after releasing its last claim; journal:\n%s", c.out.String())
+			}
+		})
+	}
+}
+
+// Without a persisted pending stop, legacy release still needs the live
+// session's started evidence, including a hook CAS that bypassed its cache.
+func TestLegacyDrainAckUnparkedFinalizeUsesFreshStartedEvidence(t *testing.T) {
+	for _, state := range []string{"active", "asleep"} {
+		for _, split := range []bool{false, true} {
+			for _, cached := range []bool{false, true} {
+				for _, started := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/split=%t/cached=%t/started=%t", state, split, cached, started), func(t *testing.T) {
+						e, work, claim, sw := newLegacyHeldReleaseCase(t, split)
+						casSetMeta(t, e.store, e.seat.ID, "state", state)
+						casSetMeta(t, e.store, e.seat.ID, "state_reason", "")
+						info := e.info()
+						store := e.store
+						if cached {
+							cache := beads.NewCachingStoreForTest(e.store, nil)
+							if err := cache.Prime(context.Background()); err != nil {
+								t.Fatal(err)
+							}
+							store = cache
+						}
+						if started {
+							front := sessionpkg.NewStore(beads.SessionStore{Store: e.store})
+							res, err := recordWorkStarted(front, e.seat.ID, hookStartedFence{Token: "tok-sewl", Gen: 1, HasGen: true}, hookStartedKey{Bead: claim.ID}, sessionpkg.WorkStartedViaAdopt, e.now)
+							if err != nil || res != hookStartedRecorded {
+								t.Fatalf("real work-start CAS = %v, %v", res, err)
+							}
+							if cached && mustGetBead(t, store, e.seat.ID).Metadata[sessionpkg.WorkStartedKey] != "" {
+								t.Fatal("premise: cache already observed the outside work-start CAS")
+							}
+						}
+						if err := e.fake.Stop(e.name); err != nil {
+							t.Fatal(err)
+						}
+						finalizeDrainAckStoppedSession(e.cityPath, e.cfg, store, sw, info, heldClaimTemplate, true, nil, nil, e.clk, e.rec, e.out)
+						got := mustGetBead(t, work, claim.ID)
+						if started {
+							if got.Status != "in_progress" || got.Assignee != e.name || got.Metadata[beadmeta.ReleasedFromMetadataKey] != "" || e.bead(e.seat.ID).Status == "closed" {
+								t.Fatalf("started claim or its seat released: %+v; journal:\n%s", got, e.out.String())
+							}
+						} else if got.Status != "open" || got.Assignee != "" || got.Metadata[beadmeta.ReleasedFromMetadataKey] != e.seat.ID || got.Metadata[beadmeta.ReleasedAtMetadataKey] != e.now.UTC().Format(time.RFC3339) || got.Metadata[beadmeta.ReleaseOnStopMetadataKey] != "" || e.bead(e.seat.ID).Status != "closed" {
+							t.Fatalf("unstarted claim or its seat retained after confirmed exit: %+v; journal:\n%s", got, e.out.String())
+						}
+					})
+				}
+			}
+		}
+	}
+}

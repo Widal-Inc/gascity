@@ -1547,6 +1547,26 @@ func TestSignaledStopKeepsHeldClaimsWhenSessionEvidenceMoves(t *testing.T) {
 	}
 }
 
+// V2 releases only for a persisted pending stop, even though the legacy
+// finalizer also accepts an acknowledged exit before that transition.
+func TestSignaledStopHeldReleaseRequiresStopPending(t *testing.T) {
+	for _, state := range []string{"active", "asleep"} {
+		t.Run(state, func(t *testing.T) {
+			e, work, claim, sw := newLegacyHeldReleaseCase(t, true)
+			casSetMeta(t, e.store, e.seat.ID, "state", state)
+			casSetMeta(t, e.store, e.seat.ID, "state_reason", "")
+			if err := e.fake.Stop(e.name); err != nil {
+				t.Fatal(err)
+			}
+			releaseHeldClaims(&closeReleases{legs: sw.Legs(), cfg: e.cfg, stderr: e.out}, effectReads{sessionRows: beads.LiveFor(e.store)}, e.info(), e.now)
+			got := mustGetBead(t, work, claim.ID)
+			if got.Status != "in_progress" || got.Assignee != e.name || got.Metadata[beadmeta.ReleaseOnStopMetadataKey] != e.seat.ID || got.Metadata[beadmeta.ReleasedFromMetadataKey] != "" || got.Metadata[beadmeta.ReleasedAtMetadataKey] != "" {
+				t.Fatalf("v2 released a held claim without a pending stop: %+v", got)
+			}
+		})
+	}
+}
+
 // stoppedSessionReadFailure leaves the other live read methods available.
 type stoppedSessionReadFailure struct{ beads.LiveReader }
 
