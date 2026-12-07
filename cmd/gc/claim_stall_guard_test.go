@@ -1248,3 +1248,195 @@ func TestClaimStallLegacyPassKeepsTheProbeDesired(t *testing.T) {
 		t.Fatalf("desired %v with the probe awake, want the probe %s", desiredNames(ds), name)
 	}
 }
+
+// TestClaimStallLegacyPassHoldsACustomScaleCheck runs a held template whose
+// pool counts its demand with a custom scale_check through the legacy
+// desired-state build. The check counts the routed work the guard holds back,
+// so the hold must cut that count too: no seat starts while the hold stands,
+// and when it runs out the probe starts alone, named for the work the guard
+// kept. A cold pool merges the check with the default probe (max); a warm
+// one takes the check's count alone and only names its seats from the probe
+// (nameOnlyTemplates). Both are held.
+func TestClaimStallLegacyPassHoldsACustomScaleCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		minActive int
+	}{
+		{"cold pool", 0},
+		{"warm pool", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cityPath := t.TempDir()
+			cfg := &config.City{
+				Workspace: config.Workspace{Name: "gc"},
+				Agents: []config.Agent{{
+					Name: "dog", StartCommand: "true", ScaleCheck: "printf 1",
+					MinActiveSessions: intPtr(tc.minActive), MaxActiveSessions: intPtr(5),
+				}},
+			}
+			city := beads.NewMemStore()
+			work, err := city.Create(beads.Bead{Title: "routed", Type: "task", Status: "open", Metadata: map[string]string{"gc.routed_to": "dog"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			base := time.Now()
+			clock := base
+			h := heldClaimStall(t, cityPath, cfg, "dog", []string{work.ID}, func() time.Time { return clock })
+			build := func() DesiredStateResult {
+				t.Helper()
+				snap, err := loadSessionBeadSnapshot(city)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return buildDesiredStateWithSessionBeads("gc", cityPath, time.Now().UTC(), cfg, runtime.NewFake(), city, nil, snap, nil, io.Discard)
+			}
+
+			// heldClaimStall's hold runs out a few minutes before base: a
+			// clock set back before that is inside the hold.
+			clock = base.Add(-claimStallHoldBase)
+			ds := build()
+			if got := ds.ScaleCheckCounts["dog"]; got != 0 {
+				t.Fatalf("dog's scale count %d inside the hold, want 0: the custom scale_check still counts the held work", got)
+			}
+			if tc.minActive == 0 {
+				if rows := openSessionBeads(t, city, "dog"); len(rows) != 0 {
+					t.Fatalf("dog rows %v inside the hold, want none", rows)
+				}
+			}
+			if len(h.stalls()) != 1 {
+				t.Fatalf("stalls = %d, want the one held", len(h.stalls()))
+			}
+
+			clock = base
+			ds = build()
+			if got := ds.ScaleCheckCounts["dog"]; got != 1 {
+				t.Fatalf("dog's scale count %d when the hold ran out, want 1: the probe", got)
+			}
+			if tc.minActive == 0 {
+				rows := openSessionBeads(t, city, "dog")
+				if len(rows) != 1 || rows[0].Metadata[beadmeta.TriggerBeadIDMetadataKey] != work.ID {
+					t.Fatalf("dog rows %v when the hold ran out, want the probe alone, named for %s", rows, work.ID)
+				}
+			}
+		})
+	}
+}
+
+// The demand merge cuts a held template's custom scale_check count by the
+// routed rows the claims-stall guard held back, never below the rows it kept
+// for the probe as far as the count reaches, and leaves a partial count, and
+// a template with no custom check, as they are.
+func TestMergeCollectedDemandCutsAHeldCustomCount(t *testing.T) {
+	const pool = "pool"
+	cfg := &config.City{Agents: []config.Agent{{Name: pool, ScaleCheck: "printf 1"}}}
+	rows := func(ids ...string) map[string]scaleCheckDemand {
+		return map[string]scaleCheckDemand{pool: {Count: len(ids), WorkBeadIDs: ids}}
+	}
+	for _, tc := range []struct {
+		name      string
+		custom    map[string]int
+		partial   bool
+		nameOnly  bool
+		kept      map[string]scaleCheckDemand
+		held      int
+		wantCount int
+		wantWork  []string
+	}{
+		{name: "hold, cold pool", custom: map[string]int{pool: 1}, kept: rows(), held: 1, wantCount: 0},
+		{name: "hold, warm pool", custom: map[string]int{pool: 1}, nameOnly: true, kept: rows(), held: 1, wantCount: 0},
+		{name: "probe, cold pool", custom: map[string]int{pool: 1}, kept: rows("gc-1"), wantCount: 1, wantWork: []string{"gc-1"}},
+		{name: "probe, warm pool", custom: map[string]int{pool: 3}, nameOnly: true, kept: rows("gc-1"), held: 2, wantCount: 1, wantWork: []string{"gc-1"}},
+		{name: "a count beyond the held rows stays", custom: map[string]int{pool: 3}, kept: rows(), held: 1, wantCount: 2},
+		{name: "a check that counts less still lets the probe start", custom: map[string]int{pool: 1}, nameOnly: true, kept: rows("gc-1"), held: 2, wantCount: 1, wantWork: []string{"gc-1"}},
+		{name: "a check that counts nothing starts no probe", custom: map[string]int{pool: 0}, nameOnly: true, kept: rows("gc-1"), held: 2, wantCount: 0},
+		{name: "a partial count is left as it is", custom: map[string]int{pool: 1}, partial: true, kept: rows(), held: 1, wantCount: 1},
+		{name: "no custom check", kept: rows(), held: 1, wantCount: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := collectedDemand{
+				CustomCounts:  maps.Clone(tc.custom),
+				DefaultProbed: true,
+				DefaultCounts: map[string]int{pool: len(tc.kept[pool].WorkBeadIDs)},
+				DefaultDemand: tc.kept,
+			}
+			if tc.partial {
+				in.CustomPartials = map[string]bool{pool: true}
+			}
+			if tc.nameOnly {
+				in.NameOnlyTemplates = map[string]bool{pool: true}
+			}
+			if tc.held > 0 {
+				in.StallWithheld = map[string]int{pool: tc.held}
+			}
+			merged := mergeCollectedDemand(cfg, in)
+			if got := merged.ScaleCheckCounts[pool]; got != tc.wantCount {
+				t.Errorf("scale count %d, want %d", got, tc.wantCount)
+			}
+			if got := merged.ScaleCheckDemand[pool].WorkBeadIDs; !slices.Equal(got, tc.wantWork) {
+				t.Errorf("named work %v, want %v", got, tc.wantWork)
+			}
+			if !maps.Equal(in.CustomCounts, tc.custom) {
+				t.Errorf("the merge edited its input: custom counts %v, want %v", in.CustomCounts, tc.custom)
+			}
+		})
+	}
+}
+
+// Both demand passes report the rows the guard held back: withholdDemand
+// gives the number per held template, and none for a template it left alone
+// or a pass it held nothing of.
+func TestClaimStallWithholdDemandReportsTheHeldRows(t *testing.T) {
+	h := newClaimStallHarness(t)
+	h.demand[stallTemplate] = []string{"step-1", "step-2", "step-3"}
+	h.demand[otherTemplate] = []string{"other-1"}
+	counts := func() (map[string]int, map[string]scaleCheckDemand) {
+		c, d := map[string]int{}, map[string]scaleCheckDemand{}
+		for name, ids := range h.demand {
+			c[name] = len(ids)
+			d[name] = scaleCheckDemand{Count: len(ids), WorkBeadIDs: slices.Clone(ids)}
+		}
+		return c, d
+	}
+	if _, _, held := h.guard.withholdDemand(counts()); held != nil {
+		t.Fatalf("held %v with no stall, want nil", held)
+	}
+	for _, trigger := range []string{"step-1", "step-2", "step-3"} {
+		h.overdueSeat(trigger)
+	}
+	if len(h.stalls()) != 1 {
+		t.Fatalf("stalls = %d, want %s held", len(h.stalls()), stallTemplate)
+	}
+	if _, _, held := h.guard.withholdDemand(counts()); !maps.Equal(held, map[string]int{stallTemplate: 3}) {
+		t.Fatalf("held %v inside the hold, want all three rows of %s", held, stallTemplate)
+	}
+	h.advance(claimStallHoldBase)
+	_, demand, held := h.guard.withholdDemand(counts())
+	if !maps.Equal(held, map[string]int{stallTemplate: 2}) || !slices.Equal(demand[stallTemplate].WorkBeadIDs, []string{"step-1"}) {
+		t.Fatalf("held %v, kept %v when the hold ran out, want two held and the probe's row kept", held, demand[stallTemplate].WorkBeadIDs)
+	}
+	var nilGuard *claimStallGuard
+	if _, _, held := nilGuard.withholdDemand(counts()); held != nil {
+		t.Fatalf("a city with no guard held %v, want nil", held)
+	}
+}
+
+// The v2 demand gather carries the rows the guard held back to the merge, as
+// the legacy pass does: a held cold pool with a custom scale_check gets no
+// seat while the hold stands.
+func TestGatherDemandCarriesTheStallHold(t *testing.T) {
+	env := gatherMatchFixture(t)
+	clock := time.Now()
+	heldClaimStall(t, env.CityPath, env.Cfg, "checker", []string{"gc-r2"}, func() time.Time { return clock })
+	clock = clock.Add(-claimStallHoldBase)
+	v, err := gatherDemand(env, legacyDemandReads{})
+	if err != nil {
+		t.Fatalf("gatherDemand: %v", err)
+	}
+	if got := v.Collected.StallWithheld; !maps.Equal(got, map[string]int{"checker": 1}) {
+		t.Fatalf("StallWithheld %v inside the hold, want checker's one row", got)
+	}
+	v.Collected.CustomCounts = map[string]int{"checker": 1}
+	if got := mergeCollectedDemand(env.Cfg, v.Collected).ScaleCheckCounts["checker"]; got != 0 {
+		t.Fatalf("checker's scale count %d inside the hold, want 0", got)
+	}
+}

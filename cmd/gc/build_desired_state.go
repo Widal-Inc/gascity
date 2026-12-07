@@ -763,8 +763,9 @@ func buildDesiredStateWithSessionBeadsAtOpts(
 			// (claim_loop_guard.go).
 			collected.DefaultCounts, collected.DefaultDemand = claimLoopGuardFor(cityPath).withhold(collected.DefaultCounts, collected.DefaultDemand)
 			// Nor is the work of a template whose seats stopped claiming
-			// (claim_stall_guard.go).
-			collected.DefaultCounts, collected.DefaultDemand = claimStallGuardFor(cityPath).withhold(collected.DefaultCounts, collected.DefaultDemand)
+			// (claim_stall_guard.go); the merge cuts its custom count by the
+			// rows held.
+			collected.DefaultCounts, collected.DefaultDemand, collected.StallWithheld = claimStallGuardFor(cityPath).withholdDemand(collected.DefaultCounts, collected.DefaultDemand)
 			recordDemandSubPhase(trace, "demand_snapshot.default_scale_demand", subPhaseStart, map[string]any{
 				"targets": len(targets.defaultScaleTargets),
 			})
@@ -2566,6 +2567,11 @@ type collectedDemand struct {
 	DefaultCounts   map[string]int
 	DefaultDemand   map[string]scaleCheckDemand
 	DefaultPartials map[string]bool
+	// StallWithheld is, for each template the claims-stall guard holds, the
+	// number of routed rows it held back of DefaultDemand on this pass
+	// (claimStallGuard.withholdDemand). The merge cuts a custom scale_check
+	// count by it.
+	StallWithheld map[string]int
 	// ColdWakeTemplates and NamedOnDemandTemplates clamp default demand to 1
 	// (demandTargets).
 	ColdWakeTemplates      map[string]bool
@@ -2660,6 +2666,22 @@ func mergeCollectedDemand(cfg *config.City, in collectedDemand) mergedDemand {
 		if agent := findAgentByTemplate(cfg, template); agent != nil && agent.ScaleCheckAuthoritative {
 			authoritativeScaleCheck[template] = true
 		}
+	}
+	// A template the claims-stall guard holds gets no seat for the routed
+	// work it held back (claim_stall_guard.go). Its custom scale_check
+	// counted that work too, and the count would still start seats, with no
+	// work named for them. So the count drops by the rows held, as a stale
+	// claim cuts it (decidePass.demand). It never drops below the rows the
+	// guard kept, as far as the count reaches: that is the probe's row, and a
+	// check that counts less than the probe reads must still let the probe
+	// start. A partial count is left as it is: it is no count of rows.
+	for template, held := range in.StallWithheld {
+		count, ok := scaleCheckCounts[template]
+		if !ok || in.CustomPartials[template] {
+			continue
+		}
+		kept := len(in.DefaultDemand[template].WorkBeadIDs)
+		scaleCheckCounts[template] = max(count-held, min(count, kept))
 	}
 	if in.DefaultProbed {
 		defaultPartials := in.DefaultPartials

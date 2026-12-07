@@ -107,8 +107,9 @@ func gatherDemand(env demandGatherEnv, reads demandReads) (v demandView, err err
 		// (claim_loop_guard.go).
 		c.DefaultCounts, c.DefaultDemand = claimLoopGuardFor(env.CityPath).withhold(c.DefaultCounts, c.DefaultDemand)
 		// Nor is the work of a template whose seats stopped claiming
-		// (claim_stall_guard.go).
-		c.DefaultCounts, c.DefaultDemand = claimStallGuardFor(env.CityPath).withhold(c.DefaultCounts, c.DefaultDemand)
+		// (claim_stall_guard.go); the merge cuts its custom count by the
+		// rows held.
+		c.DefaultCounts, c.DefaultDemand, c.StallWithheld = claimStallGuardFor(env.CityPath).withholdDemand(c.DefaultCounts, c.DefaultDemand)
 		for _, probeErr := range errs {
 			fmt.Fprintf(stderr, "gatherDemand: %v (counts above may be a partial of one demand source)\n", probeErr) //nolint:errcheck
 		}
