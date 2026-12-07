@@ -463,6 +463,31 @@ func (s releaseSeat) gaveUp(b beads.Bead) bool {
 	return b.Status == "in_progress" && heldForStopBy(s.id)(b) && !s.keepsStarted(b)
 }
 
+// stoppedClaimReleaseInfo reads release evidence after runtime confirmation.
+// Both reconcilers must use the authoritative session reader: a hook can write
+// started work after their census or stop plan, outside its mutation lock.
+// Missing evidence, another incarnation, or a changed lifecycle state authorizes
+// no release. Legacy callers can observe an acknowledged runtime already gone
+// before its row was parked stop-pending; v2 also checks its pending stop at
+// its release boundary.
+func stoppedClaimReleaseInfo(rows beads.LiveReader, planned sessionpkg.Info) (sessionpkg.Info, bool, error) {
+	if rows == nil || strings.TrimSpace(planned.ID) == "" {
+		return sessionpkg.Info{}, false, nil
+	}
+	b, err := rows.Get(planned.ID)
+	if err != nil {
+		return sessionpkg.Info{}, false, err
+	}
+	fresh := sessionInfoFromBead(b)
+	if !sessionpkg.IsSessionBeadOrRepairable(b) || fresh.Closed || fresh.ID != planned.ID ||
+		fresh.Generation != planned.Generation || fresh.InstanceToken != planned.InstanceToken || fresh.SessionName != planned.SessionName ||
+		strings.TrimSpace(fresh.MetadataState) != strings.TrimSpace(planned.MetadataState) ||
+		strings.TrimSpace(fresh.StateReason) != strings.TrimSpace(planned.StateReason) {
+		return sessionpkg.Info{}, false, nil
+	}
+	return fresh, true, nil
+}
+
 // releaseHeldForStop gives back the claims info's seat holds for its stop:
 // the in_progress claims its own drain-ack gave up while its runtime still
 // ran (holdDrainAckClaimsForStop), which gc.release_on_stop names it on. The
