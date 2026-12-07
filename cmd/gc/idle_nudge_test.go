@@ -1187,6 +1187,129 @@ func TestNudgeStalledPoolClaims_BusyHoldIsBounded(t *testing.T) {
 	}
 }
 
+// claudeWeeklyLimitScreen is the bottom of a coder's screen on 5 Dec 2026
+// (HER-671): its Claude account at its weekly limit, the answer to a claim
+// nudge.
+const claudeWeeklyLimitScreen = `> Run gc hook --claim --drain-ack --json now; if it returns work, execute it immediately.
+  ⎿  You've hit your weekly limit · resets 10pm (UTC)
+
+╭──────────────────────────────────────╮
+│ >                                    │
+╰──────────────────────────────────────╯
+  ⏵⏵ bypass permissions on (shift+tab to cycle)
+
+
+`
+
+// limitScreenFake is a running slot whose screen reads for the provider's
+// limit (providerLimitPeekLines) are counted, and fail with err when it is
+// set.
+type limitScreenFake struct {
+	*runtime.Fake
+	limitReads int
+	err        error
+}
+
+func (f *limitScreenFake) Peek(name string, lines int) (string, error) {
+	if lines == providerLimitPeekLines {
+		f.limitReads++
+		if f.err != nil {
+			return "", f.err
+		}
+	}
+	return f.Fake.Peek(name, lines)
+}
+
+// Kills nudging a slot whose provider refuses every turn (HER-671): on 5 Dec
+// 2026 a coder at its Claude weekly limit answered each claim nudge with the
+// limit. A slot whose newest screen shows its provider's limit is not nudged
+// and spends no attempt; the hold is on its row, with the limit's line in the
+// log. The screen is read for the run's first hold only, not on every tick of
+// the run. The hold is bounded as a busy hold is: past
+// idleClaimNudgeBusyHoldLimit the nudge goes, to see whether the limit has
+// reset.
+func TestNudgeStalledPoolClaims_ProviderLimitHoldsTheNudge(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	now := base.Add(idleClaimNudgeGrace + time.Second)
+	s := staleSnapshotClaimSession(base)
+	store := beads.NewMemStoreFrom(0, []beads.Bead{s, {ID: "work-a", Status: "open"}}, nil)
+	sp := &limitScreenFake{Fake: quietClaimFake(t, now)}
+	sp.SetPeekOutput("session-a", claudeWeeklyLimitScreen)
+	snapshot := []beads.Bead{{ID: "work-a", Status: "open"}}
+	var out bytes.Buffer
+	tick := func(at time.Time) beads.Bead {
+		sp.SetActivity("session-a", at.Add(-time.Hour))
+		nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{mustGetTestBead(t, store, s.ID)}, snapshot, nil, at, liveClaimDrain(store, nil), &out)
+		return mustGetTestBead(t, store, s.ID)
+	}
+
+	got := tick(now)
+	if want := claimHoldProviderLimit + " " + now.Format(time.RFC3339); sp.CountCalls("Nudge", "session-a") != 0 || got.Metadata[idleClaimNudgeCountKey] != "0" || got.Metadata[idleClaimNudgeHoldKey] != want {
+		t.Fatalf("nudges %d count %q hold %q, want no nudge, no attempt spent and the hold %q (log %q)",
+			sp.CountCalls("Nudge", "session-a"), got.Metadata[idleClaimNudgeCountKey], got.Metadata[idleClaimNudgeHoldKey], want, out.String())
+	}
+	if !strings.Contains(out.String(), "You've hit your weekly limit · resets 10pm (UTC)") || strings.Contains(out.String(), "bypass permissions") {
+		t.Fatalf("log %q, want the limit's line quoted and nothing more of the screen", out.String())
+	}
+	if sp.limitReads != 1 {
+		t.Fatalf("screen reads for the limit = %d, want 1", sp.limitReads)
+	}
+	logged := out.Len()
+
+	for _, at := range []time.Time{now.Add(time.Minute), now.Add(idleClaimNudgeBusyHoldLimit - time.Second)} {
+		got = tick(at)
+		if sp.CountCalls("Nudge", "session-a") != 0 || out.Len() != logged || got.Metadata[idleClaimNudgeHoldKey] == "" {
+			t.Fatalf("at %s: nudges %d hold %q log %q, want the slot still held, logged once", at, sp.CountCalls("Nudge", "session-a"), got.Metadata[idleClaimNudgeHoldKey], out.String())
+		}
+	}
+	if sp.limitReads != 1 {
+		t.Fatalf("screen reads for the limit = %d, want 1: a standing hold reads nothing new", sp.limitReads)
+	}
+
+	got = tick(now.Add(idleClaimNudgeBusyHoldLimit))
+	if sp.CountCalls("Nudge", "session-a") != 1 || got.Metadata[idleClaimNudgeCountKey] != "1" || got.Metadata[idleClaimNudgeHoldKey] != "" {
+		t.Fatalf("nudges %d count %q hold %q, want one nudge past the bound and the hold cleared (log %q)",
+			sp.CountCalls("Nudge", "session-a"), got.Metadata[idleClaimNudgeCountKey], got.Metadata[idleClaimNudgeHoldKey], out.String())
+	}
+	if !strings.Contains(out.String(), "nudging anyway") {
+		t.Fatalf("log %q, want the nudge past the hold logged", out.String())
+	}
+}
+
+// A slot whose screen cannot be read is not held for a limit: a failed peek
+// shows nothing, and the nudge goes as it would without the read.
+func TestNudgeStalledPoolClaims_FailedLimitReadHoldsNothing(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	now := base.Add(idleClaimNudgeGrace + time.Second)
+	s := staleSnapshotClaimSession(base)
+	store := beads.NewMemStoreFrom(0, []beads.Bead{s, {ID: "work-a", Status: "open"}}, nil)
+	sp := &limitScreenFake{Fake: quietClaimFake(t, now), err: errors.New("peek failed")}
+	sp.SetPeekOutput("session-a", claudeWeeklyLimitScreen)
+	var out bytes.Buffer
+	nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{s}, []beads.Bead{{ID: "work-a", Status: "open"}}, nil, now, liveClaimDrain(store, nil), &out)
+	got := mustGetTestBead(t, store, s.ID)
+	if sp.limitReads != 1 || sp.CountCalls("Nudge", "session-a") != 1 || got.Metadata[idleClaimNudgeHoldKey] != "" {
+		t.Fatalf("reads %d nudges %d hold %q, want one failed read and the slot nudged (log %q)",
+			sp.limitReads, sp.CountCalls("Nudge", "session-a"), got.Metadata[idleClaimNudgeHoldKey], out.String())
+	}
+}
+
+// A limit the slot showed long ago, far up its screen, holds nothing: only
+// the newest lines say what the provider answers now.
+func TestNudgeStalledPoolClaims_OldProviderLimitHoldsNothing(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	now := base.Add(idleClaimNudgeGrace + time.Second)
+	s := staleSnapshotClaimSession(base)
+	store := beads.NewMemStoreFrom(0, []beads.Bead{s, {ID: "work-a", Status: "open"}}, nil)
+	sp := quietClaimFake(t, now)
+	sp.SetPeekOutput("session-a", claudeWeeklyLimitScreen+strings.Repeat("● Edited src/a.ts\n", 30))
+	var out bytes.Buffer
+	nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{s}, []beads.Bead{{ID: "work-a", Status: "open"}}, nil, now, liveClaimDrain(store, nil), &out)
+	if got := mustGetTestBead(t, store, s.ID); sp.CountCalls("Nudge", "session-a") != 1 || got.Metadata[idleClaimNudgeHoldKey] != "" {
+		t.Fatalf("nudges %d hold %q, want the slot nudged (log %q)", sp.CountCalls("Nudge", "session-a"), got.Metadata[idleClaimNudgeHoldKey], out.String())
+	}
+}
+
 // Kills a stale busy row keeping a wedged slot's drain off for good (PR #7944
 // review): the terminal drain's quiet gate reads the screen the way the
 // nudges do, so a Codex slot at the cap, idle at its composer under an

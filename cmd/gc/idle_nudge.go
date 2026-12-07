@@ -571,6 +571,11 @@ func (p poolClaimBackstop) content(s beads.Bead) string {
 //     turn can abort it, and a slot that is busy without having claimed is
 //     most often running the claim. A busy slot holds, and the hold names its
 //     gate; a run of holds is bounded (boundedBusyHold).
+//   - Its newest screen must not show its provider refusing every turn for a
+//     usage limit (providerLimitHolds): a slot that answers each turn with
+//     the limit cannot answer a nudge (HER-671). The screen is read once for
+//     the first hold of a run, and the hold is bounded as a busy hold is.
+//     This holds only the nudge: the slot's idle drain is not held.
 //   - Its trigger, re-read live through the store that owns it by residency
 //     (drain.readTrigger, the read the terminal drain uses), must still be
 //     open and unclaimed. Claimed since the snapshot, by this slot or any
@@ -588,6 +593,9 @@ func (p poolClaimBackstop) revalidate(s beads.Bead, sessName string, target back
 	if hold != "" {
 		return backstopResolutionHold, hold
 	}
+	if p.providerLimitHolds(s, sessName, target) {
+		return backstopResolutionHold, claimHoldProviderLimit
+	}
 	if p.drain.readTrigger == nil {
 		return backstopResolutionHold, ""
 	}
@@ -601,6 +609,76 @@ func (p poolClaimBackstop) revalidate(s beads.Bead, sessName string, target back
 		logOverdueBusyHold(p.stdout, idleClaimNudgeLabel, s, sessName, idleClaimNudgeHoldKey, overdue)
 		return backstopResolutionOutstanding, ""
 	}
+}
+
+// providerLimitHolds reports whether slot s, the runtime session sessName,
+// shows its provider refusing every turn for a usage limit
+// (providerLimitShown), so its claim nudge for target holds. The hold is
+// recorded on the slot's row as its hold breadcrumb (claimHoldProviderLimit),
+// which the claims-stall guard counts as the slot's failure; the first hold of
+// a run logs the limit's line, never more of the screen.
+//
+// The screen is read only for a slot whose row does not hold for the limit
+// already. The screen cannot tell when the limit resets: the slot sits at its
+// prompt with the answer above it until something is typed, so a second read
+// during the run would say the same. A slot that works again in the meantime
+// reads busy first (boundedBusyHold), which changes the breadcrumb's reason,
+// so its next quiet look reads the screen again. As boundedBusyHold does, a
+// run of holds that has stood for idleClaimNudgeBusyHoldLimit holds no
+// longer: the nudge goes, and a provider that still refuses answers with its
+// limit again.
+func (p poolClaimBackstop) providerLimitHolds(s beads.Bead, sessName string, target backstopTarget) bool {
+	held, since := parseClaimHold(s.Metadata[idleClaimNudgeHoldKey])
+	overdue := !since.IsZero() && p.now.Sub(since) >= idleClaimNudgeBusyHoldLimit
+	if held == claimHoldProviderLimit && !since.IsZero() {
+		if overdue {
+			logProviderLimitOverdue(p.stdout, sessName, since)
+		}
+		return !overdue
+	}
+	line := providerLimitShown(p.sp, sessName)
+	if line == "" {
+		return false
+	}
+	if overdue {
+		logProviderLimitOverdue(p.stdout, sessName, since)
+		return false
+	}
+	if p.stdout != nil {
+		fmt.Fprintf(p.stdout, "%s: %s shows its provider's limit (%q); holding its claim nudge for %s for up to %s\n", //nolint:errcheck // best-effort
+			idleClaimNudgeLabel, sessName, line, target.ID, idleClaimNudgeBusyHoldLimit)
+	}
+	return true
+}
+
+// logProviderLimitOverdue logs the claim backstop nudging sessName past a run
+// of holds that began at since and has stood its bound (providerLimitHolds).
+func logProviderLimitOverdue(stdout io.Writer, sessName string, since time.Time) {
+	if stdout == nil {
+		return
+	}
+	fmt.Fprintf(stdout, "%s: %s has been held since %s and showed its provider's limit; nudging anyway to see whether the limit has reset\n", //nolint:errcheck // best-effort
+		idleClaimNudgeLabel, sessName, since.UTC().Format(time.RFC3339))
+}
+
+// providerLimitPeekLines is how many lines of a slot's screen
+// providerLimitShown reads. The limit's line sits just above the agent's
+// input box, and runtime.ProviderRateLimitNow reads only the newest 20
+// non-blank lines, so this read is a third of the rateLimitPeekLines (120)
+// that a dead session's scrollback gets. On tmux the read also holds the
+// whole visible screen.
+const providerLimitPeekLines = 40
+
+// providerLimitShown is the line in sp's session sessName's newest lines that
+// shows its provider refusing every turn for a usage limit
+// (runtime.ProviderRateLimitNow), or "" when none does. A peek that fails
+// shows nothing.
+func providerLimitShown(sp runtime.Provider, sessName string) string {
+	content, err := sp.Peek(sessName, providerLimitPeekLines)
+	if err != nil {
+		return ""
+	}
+	return runtime.ProviderRateLimitNow(content)
 }
 
 // observeHold implements backstopHoldObserver with the claim backstop's
@@ -655,6 +733,11 @@ func claimNudgeScreenHold(sp runtime.Provider, s beads.Bead, sessName string, no
 // claimHoldTurnRunning names the live turn reading (turnHoldFor) holding a
 // nudge: the screen shows a turn running now.
 const claimHoldTurnRunning = "turn_running"
+
+// claimHoldProviderLimit names a claim nudge held because the slot's newest
+// screen shows its provider refusing every turn for a usage limit
+// (providerLimitHolds).
+const claimHoldProviderLimit = "provider_limit"
 
 // turnHoldFor asks the backend serving sp's session sessName whether its agent
 // is running a turn now, the reading its own nudge takes before it types
