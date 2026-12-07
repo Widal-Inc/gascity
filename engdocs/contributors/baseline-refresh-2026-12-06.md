@@ -189,6 +189,13 @@ and no carried patch was dropped on that basis.
 - `cmd_nudge_test.go`: retain upstream's unopened-store status regressions
   and the carried observation-read regressions. Both sides appended tests
   at the end of the file; no production logic was changed to resolve it.
+- `TestBdStoreCityOptionsDetectUnifiedListFromPinnedBinary`: request explicit
+  open status when exercising the pinned binary's combined-list capability.
+  The default query deliberately uses separate reads after the status repair.
+  The original fixture failed in final validation; `292b741dd` changes only
+  that fixture, retaining its capability, flag, row and one-call assertions.
+  The same fixture correction for the previous baseline is tracked by
+  `wgc-lu9`; production behavior is unchanged.
 - Bazel source declarations were regenerated with `make bazel-sync` after
   all replays; it produced no additional diff.
 - The new CLI instruction-routing row took root `AGENTS.md` from 19,999 to
