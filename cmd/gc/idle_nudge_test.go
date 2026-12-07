@@ -1201,19 +1201,39 @@ const claudeWeeklyLimitScreen = `> Run gc hook --claim --drain-ack --json now; i
 
 `
 
+// limitScreenFake is a running slot whose screen reads for the provider's
+// limit (providerLimitPeekLines) are counted, and fail with err when it is
+// set.
+type limitScreenFake struct {
+	*runtime.Fake
+	limitReads int
+	err        error
+}
+
+func (f *limitScreenFake) Peek(name string, lines int) (string, error) {
+	if lines == providerLimitPeekLines {
+		f.limitReads++
+		if f.err != nil {
+			return "", f.err
+		}
+	}
+	return f.Fake.Peek(name, lines)
+}
+
 // Kills nudging a slot whose provider refuses every turn (HER-671): on 5 Dec
 // 2026 a coder at its Claude weekly limit answered each claim nudge with the
-// limit, and the spent nudges drained it for a fresh seat that hit the same
 // limit. A slot whose newest screen shows its provider's limit is not nudged
 // and spends no attempt; the hold is on its row, with the limit's line in the
-// log. The hold is bounded as a busy hold is: past idleClaimNudgeBusyHoldLimit
-// the nudge goes, to see whether the limit has reset.
+// log. The screen is read for the run's first hold only, not on every tick of
+// the run. The hold is bounded as a busy hold is: past
+// idleClaimNudgeBusyHoldLimit the nudge goes, to see whether the limit has
+// reset.
 func TestNudgeStalledPoolClaims_ProviderLimitHoldsTheNudge(t *testing.T) {
 	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	now := base.Add(idleClaimNudgeGrace + time.Second)
 	s := staleSnapshotClaimSession(base)
 	store := beads.NewMemStoreFrom(0, []beads.Bead{s, {ID: "work-a", Status: "open"}}, nil)
-	sp := quietClaimFake(t, now)
+	sp := &limitScreenFake{Fake: quietClaimFake(t, now)}
 	sp.SetPeekOutput("session-a", claudeWeeklyLimitScreen)
 	snapshot := []beads.Bead{{ID: "work-a", Status: "open"}}
 	var out bytes.Buffer
@@ -1231,11 +1251,19 @@ func TestNudgeStalledPoolClaims_ProviderLimitHoldsTheNudge(t *testing.T) {
 	if !strings.Contains(out.String(), "You've hit your weekly limit · resets 10pm (UTC)") || strings.Contains(out.String(), "bypass permissions") {
 		t.Fatalf("log %q, want the limit's line quoted and nothing more of the screen", out.String())
 	}
+	if sp.limitReads != 1 {
+		t.Fatalf("screen reads for the limit = %d, want 1", sp.limitReads)
+	}
 	logged := out.Len()
 
-	got = tick(now.Add(idleClaimNudgeBusyHoldLimit - time.Second))
-	if sp.CountCalls("Nudge", "session-a") != 0 || out.Len() != logged {
-		t.Fatalf("nudges %d log %q, want the slot still held, logged once", sp.CountCalls("Nudge", "session-a"), out.String())
+	for _, at := range []time.Time{now.Add(time.Minute), now.Add(idleClaimNudgeBusyHoldLimit - time.Second)} {
+		got = tick(at)
+		if sp.CountCalls("Nudge", "session-a") != 0 || out.Len() != logged || got.Metadata[idleClaimNudgeHoldKey] == "" {
+			t.Fatalf("at %s: nudges %d hold %q log %q, want the slot still held, logged once", at, sp.CountCalls("Nudge", "session-a"), got.Metadata[idleClaimNudgeHoldKey], out.String())
+		}
+	}
+	if sp.limitReads != 1 {
+		t.Fatalf("screen reads for the limit = %d, want 1: a standing hold reads nothing new", sp.limitReads)
 	}
 
 	got = tick(now.Add(idleClaimNudgeBusyHoldLimit))
@@ -1245,6 +1273,24 @@ func TestNudgeStalledPoolClaims_ProviderLimitHoldsTheNudge(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "nudging anyway") {
 		t.Fatalf("log %q, want the nudge past the hold logged", out.String())
+	}
+}
+
+// A slot whose screen cannot be read is not held for a limit: a failed peek
+// shows nothing, and the nudge goes as it would without the read.
+func TestNudgeStalledPoolClaims_FailedLimitReadHoldsNothing(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	now := base.Add(idleClaimNudgeGrace + time.Second)
+	s := staleSnapshotClaimSession(base)
+	store := beads.NewMemStoreFrom(0, []beads.Bead{s, {ID: "work-a", Status: "open"}}, nil)
+	sp := &limitScreenFake{Fake: quietClaimFake(t, now), err: errors.New("peek failed")}
+	sp.SetPeekOutput("session-a", claudeWeeklyLimitScreen)
+	var out bytes.Buffer
+	nudgeStalledPoolClaims(sp, idleClaimTestCfg(), store, []beads.Bead{s}, []beads.Bead{{ID: "work-a", Status: "open"}}, nil, now, liveClaimDrain(store, nil), &out)
+	got := mustGetTestBead(t, store, s.ID)
+	if sp.limitReads != 1 || sp.CountCalls("Nudge", "session-a") != 1 || got.Metadata[idleClaimNudgeHoldKey] != "" {
+		t.Fatalf("reads %d nudges %d hold %q, want one failed read and the slot nudged (log %q)",
+			sp.limitReads, sp.CountCalls("Nudge", "session-a"), got.Metadata[idleClaimNudgeHoldKey], out.String())
 	}
 }
 

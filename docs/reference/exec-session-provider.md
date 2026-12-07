@@ -1285,14 +1285,18 @@ box gc runs `peek` itself. The script must:
 
 Its exit 2 is a failure, not the unknown-op no-op.
 
-gc also reads a running box's screen before it nudges a pool session that
-has not claimed the work it was started for. When the newest lines show the
-provider refusing turns with a usage or rate limit (Claude Code's "You've hit
-your weekly limit", for example), gc does not nudge: it records the hold on
-the session (`idle_claim_nudge_hold`, reason `provider_limit`), counts the
-session as failed for the claims-stall alert, and nudges once the hold has
-stood for ten minutes, to see whether the limit has reset. A failed `peek`
-there holds nothing.
+gc also runs `peek <name> 40` on a running box before it nudges a pool
+session that has not claimed the work it was started for. When the newest
+lines show the provider refusing every turn for a usage limit (the line
+Claude Code and Codex print, such as "You've hit your weekly limit · resets
+10pm (UTC)"), gc does not nudge: it records the hold on the session
+(`idle_claim_nudge_hold`, reason `provider_limit`) and counts the session as
+failed for the claims-stall alert. It does not run `peek` again while the
+hold stands. Once the hold has stood for ten minutes, gc nudges, to see
+whether the limit has reset. So this costs one `peek` per nudge gc would
+send, and one per run of holds. A failed `peek` there holds nothing. The
+hold stops only the nudge: the session is still stopped when it has been
+idle too long.
 
 ### `observe <name>`
 
