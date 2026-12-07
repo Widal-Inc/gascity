@@ -5,7 +5,8 @@ The new baseline starts from upstream main
 It carries 22 of the 23 non-merge commits on `baseline/her-551-a8aa15f`:
 the original 17, four from fork PR 14, the PR 15 backport, and the
 baseline adaptation of PR 16 (published through fork PR 20).
-It also carries the two review repairs described below.
+It also carries six follow-up source commits from fork PRs 22, 23, 24 and 26:
+three review repairs and the foreground-provider/setup correction.
 
 The review branch is `polecat/wgc-h7s.1`, targeting the new
 `baseline/her-710-113c778`. The target was created at the exact upstream
@@ -15,7 +16,7 @@ change after review. The repairs to the previous baseline are separate PRs.
 
 ## Patch inventory
 
-Upstream PR states below were read on 6 December 2026. “Ours only” means
+Upstream PR states below were rechecked on 7 December 2026. “Ours only” means
 the carried change has no matching merged upstream patch or identified
 published upstream PR. It does not imply a decision to keep it private.
 Fork-only follow-ups remain necessary for correctness or regression coverage
@@ -49,6 +50,10 @@ upstream review process; this refresh publishes nothing upstream.
 | `6c853d97c` | `924f098c1` | perf(reconciler): carry census reuse onto baseline | Upstream PR open: [#9625](https://github.com/gastownhall/gascity/pull/9625). Adapted census-reuse subset; upstream read-attribution machinery is not carried. |
 | `f6e1c49f3` | `6c8eb1c4f` | fix(drain-ack): retain work started during a stop | Ours only. Review repair for the inherited race in `fcdb49451` / `5908e38c1`, published first as fork [PR 23](https://github.com/Widal-Inc/gascity/pull/23) into the previous baseline. No upstream post made. |
 | `64131f191` | `2afb5c839` | fix(beads): preserve per-tier default status visibility | Ours only. Review repair for the mixed-tier default-status broadening in `bc8422d15` / `829c419bd`, merged first through fork [PR 24](https://github.com/Widal-Inc/gascity/pull/24) into the previous baseline. No upstream post made. |
+| `8869530f8` | `354825186` | fix(drain-ack): retain legacy claims started after census | Ours only. Factory-first legacy release repair in fork [PR 26](https://github.com/Widal-Inc/gascity/pull/26); no merged upstream equivalent or published upstream PR identified. |
+| `5aa6a18fe` | `f71a3a2ce` | fix(drain-ack): preserve legacy early-exit releases | Ours only. Required PR 26 follow-up for an acknowledged runtime that exits before stop-pending is persisted. |
+| `9f21080f1` | `d9ae29b60` | fix(codex): keep tool execution within the worker session | Ours only. Existing factory fix from fork [PR 22](https://github.com/Widal-Inc/gascity/pull/22); current upstream has no matching foreground builtin-provider change. |
+| `800ede9dd` | `6cb39d473` | fix(codex): align setup with foreground execution arguments | Ours only. PR 22 compatibility follow-up: tested CLI pin and auth-free launch/resume/exec parser checks; no upstream equivalent identified. |
 
 ## Review repairs
 
@@ -107,20 +112,59 @@ status-and-limit cases passed there. Explicit configured custom-status
 selectors remain outside that parity claim: the pinned `bd query` rejects
 them before comparison. No new live performance measurement is claimed.
 
-### Outstanding legacy stop-release defect
+### Started work during a legacy stop
 
-The second review also identified a possible stale-census release in the
-legacy finalizer. A subsequent production-path diagnostic confirmed it:
-a real work-start CAS after the session census is missed when the stopped
-session's held claims are released. The fresh-census control keeps the claim;
-the stale-census case reopens and unassigns it and closes the session.
+The second review's stale-census candidate was reproduced through the
+production legacy finalizer: a real work-start CAS after the census caused
+the stopped session's started claim to reopen and lose its assignee. The
+fresh-census control retained that claim.
 
-This inherited legacy defect is tracked by `wgc-cew`. It also exists on the
-previous factory baseline and needs a repair there followed by the same patch
-carry here. The v2 repair above does not cover this legacy call. This baseline
-is not ready for merge until that defect is resolved. The diagnostic assertions
-completed, but the invocation was interrupted during remaining nogo work;
-it is failure evidence, not a lint or validation pass.
+The complete factory-first repair merged through fork
+[PR 26](https://github.com/Widal-Inc/gascity/pull/26), merge
+`bfa10b3d9ca2eca14c0136c9ef59748611d076e8`. Both source commits are carried
+in order, unchanged:
+`8869530f85151d67f9d76a88a500f17e8a020cc2` → `3548251864c76b8437b69f3d96ff0a3c6d2b3d43`, then
+`5aa6a18fe05f27124c5ca7169ef2511611696ad9` → `f71a3a2ce56cb0998a8663748d6754dba39544c5`.
+The combined stable patch-id on both baselines is
+`f3af9dbd731541e413c8a38682aa23168e400e5f`.
+
+After runtime-stop confirmation, both reconcilers read authoritative session
+evidence, bypassing stale census caches. Release requires the same session,
+generation, runtime token and name, lifecycle state and reason. Missing,
+unreadable or changed evidence retains the claim, and started work is judged
+from the live row. The legacy path also handles an acknowledged agent that
+exits before its row is marked stop-pending; v2 retains its own pending-stop
+prerequisite at the release boundary. The second source commit preserves that
+early-exit behavior and its production-path regressions.
+
+The original diagnostic's passing control and failing stale-census assertion
+are retained with the work bead. Its interrupted remaining nogo work is
+failure evidence, not a lint pass. Final baseline validation covers the
+carried production-path race, stale-cache, moved-evidence and early-exit cases.
+
+### Foreground provider and compatible setup
+
+Fork [PR 22](https://github.com/Widal-Inc/gascity/pull/22) merged into the
+previous baseline after the original replay inventory was made. Its existing
+fixes are carried here too:
+`9f21080f18008837f8a022dd81145b8d5ef8b9d5` → `d9ae29b6030ba4f70688f14372500c0b1515f291`, then
+`800ede9ddba114d4949a142c0db96865b9482f69` → `6cb39d473ecb8fe3001c31e3e0e872fc061e1d0c`.
+Each source/replay pair has the same stable patch-id.
+
+The builtin Codex provider passes `--no-daemon` so its tool executor shares
+the worker session's lifetime. Explicit launch and resume overrides continue
+to own their arguments. Setup pins the tested 0.174.0 CLI and checks the
+launch, resume and exec parser forms without model calls, for new installs,
+existing binaries and version overrides. An incompatible binary reports an
+upgrade command. The configuration, worker-boundary and setup regressions
+travel with the production changes. This replay does not reconfigure running
+sessions or retroactively revoke existing detached executors.
+
+The four newly carried source commits were checked against upstream main
+`0d8474215a9e36b4f28113f3374f5b1a1ee75b8b` on 7 December 2026:
+`git cherry` found no patch-equivalent commit, and the upstream histories of
+the builtin profile and setup script contain no `--no-daemon` change. The
+review target remains frozen at `113c77838`.
 
 ## Dropped patch and overlap checks
 
@@ -166,7 +210,7 @@ The production replay at
 `924f098c1a248bbd70cb3cb19b075a76b3ca127f` passed the checks below.
 Its original audit commit,
 `e8737d11824c44da4a1a13201d5de20dd1772d94`, changed contributor
-documentation only. These results predate the review repair above.
+documentation only. These results predate the follow-up carries above.
 
 | Check | Result |
 |---|---|
@@ -201,3 +245,18 @@ Full `make check` / `bazel test //...`, acceptance, full integration tiers
 and split-strict were not run for this refresh. No hosted-CI or independent
 review pass is claimed; those remain with the refinery. No upstream-main
 failure needed an out-of-scope product fix in the completed scoped checks.
+
+## Final carry validation evidence
+
+The final baseline build, named regressions for the original 22 retained
+patches, legacy/v2 stop-release controls, provider packages, setup checks,
+policy gates and real-bd parity are recorded with work bead `wgc-h7s.1` and
+fork PR 21. That record names the exact validated full head, commands,
+results, skipped cases and checks not run. The original replay results above
+are historical evidence and do not substitute for that final-head run.
+
+The carry evidence directory is
+`/data/widal-city-home/codex-sessions/wc-wisp-j39bp/scratchpad/h7s-r4-evidence`.
+It contains source/replay stable patch identities, expanded commands, raw
+logs, XML and the required-regression coverage report. Independent review and
+merge disposition remain the refinery's responsibility.
