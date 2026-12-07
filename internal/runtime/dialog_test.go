@@ -1754,6 +1754,12 @@ func TestContainsProviderRateLimitScreen(t *testing.T) {
 	}{
 		{name: "gemini usage limit", content: "Usage limit reached for gemini-3-flash-preview.", want: true},
 		{name: "claude hit limit", content: "You've hit your limit, Pro plan", want: true},
+		// HER-671: a coder's screen on 5 Dec 2026, its account at its weekly
+		// limit. Only the limit's own line was on the screen.
+		{name: "claude weekly limit", content: claudeWeeklyLimitPane, want: true},
+		{name: "claude session limit", content: "You've hit your session limit · resets 8:40am", want: true},
+		{name: "claude hit limit with a curly apostrophe", content: "You’ve hit your limit · resets 2pm (America/Los_Angeles)", want: true},
+		{name: "hit your words with no limit after them", content: "Limit reached? No. You've hit your stride", want: false},
 		{name: "claude rate limit options", content: "/rate-limit-options", want: true},
 		{name: "provider menu shape", content: "Rate limit reached\n1. Keep trying\n2. Stop", want: true},
 		{name: "claude spend limit modal", content: claudeSpendLimitModal, want: true},
@@ -1767,6 +1773,57 @@ func TestContainsProviderRateLimitScreen(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := ContainsProviderRateLimitScreen(tt.content); got != tt.want {
 				t.Errorf("ContainsProviderRateLimitScreen(%q) = %v, want %v", tt.content, got, tt.want)
+			}
+		})
+	}
+}
+
+// claudeWeeklyLimitPane is the bottom of a Claude Code screen whose account
+// is at its weekly limit: the answer to a claim nudge (HER-671, 5 Dec 2026).
+const claudeWeeklyLimitPane = `> Run gc hook --claim --drain-ack --json now; if it returns work, execute it immediately.
+  ⎿  You've hit your weekly limit · resets 10pm (UTC)
+
+╭──────────────────────────────────────────────────────────────────╮
+│ >                                                                │
+╰──────────────────────────────────────────────────────────────────╯
+  ⏵⏵ bypass permissions on (shift+tab to cycle)`
+
+func TestProviderRateLimitNow(t *testing.T) {
+	t.Parallel()
+	padded := claudeWeeklyLimitPane + strings.Repeat("\n", 40)
+	for _, tt := range []struct {
+		name, content, wantLine string
+		wantShown               bool
+	}{
+		{name: "the answer above the prompt, the screen padded below", content: padded, wantLine: "⎿  You've hit your weekly limit · resets 10pm (UTC)", wantShown: true},
+		{name: "a modal shows a limit with no one line", content: claudeSpendLimitModal, wantShown: true},
+		{name: "an old answer far up the scrollback", content: claudeWeeklyLimitPane + strings.Repeat("\n● Edited src/a.ts", providerRateLimitTailLines)},
+		{name: "normal output", content: "Reading the ticket.\nEditing src/a.ts"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if line, shown := ProviderRateLimitNow(tt.content); line != tt.wantLine || shown != tt.wantShown {
+				t.Errorf("ProviderRateLimitNow() = %q, %v, want %q, %v", line, shown, tt.wantLine, tt.wantShown)
+			}
+		})
+	}
+}
+
+func TestProviderRateLimitLine(t *testing.T) {
+	t.Parallel()
+	long := "You've hit your weekly limit · resets 10pm (UTC) " + strings.Repeat("x", 300)
+	for _, tt := range []struct {
+		name, content, want string
+	}{
+		{name: "claude weekly limit", content: claudeWeeklyLimitPane, want: "⎿  You've hit your weekly limit · resets 10pm (UTC)"},
+		{name: "the newest of two", content: "Usage limit reached for gemini-3-flash-preview.\nworking\n  You've hit your session limit · resets 8:40am  \n", want: "You've hit your session limit · resets 8:40am"},
+		{name: "curly apostrophe kept as written", content: "You’ve hit your limit · resets 2pm", want: "You’ve hit your limit · resets 2pm"},
+		{name: "a modal has no one line", content: claudeSpendLimitModal, want: ""},
+		{name: "normal output", content: "Reading the ticket.\nEditing src/a.ts", want: ""},
+		{name: "a long line is cut", content: long, want: long[:providerRateLimitLineMax]},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ProviderRateLimitLine(tt.content); got != tt.want {
+				t.Errorf("ProviderRateLimitLine(%q) = %q, want %q", tt.content, got, tt.want)
 			}
 		})
 	}

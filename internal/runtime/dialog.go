@@ -1942,11 +1942,11 @@ func ContainsFeedbackSurveyModal(content string) bool {
 }
 
 // ContainsProviderRateLimitScreen reports whether pane content has
-// high-confidence provider rate-limit screen evidence.
+// high-confidence provider rate-limit screen evidence: a line that shows one
+// on its own (ProviderRateLimitLine), Claude's spend-limit modal, or a
+// rate-limit menu offering Keep trying and Stop.
 func ContainsProviderRateLimitScreen(content string) bool {
-	if strings.Contains(content, "Usage limit reached") ||
-		strings.Contains(content, "You've hit your limit") ||
-		strings.Contains(content, "/rate-limit-options") {
+	if ProviderRateLimitLine(content) != "" {
 		return true
 	}
 	if containsClaudeSpendLimitModal(content) {
@@ -1955,6 +1955,75 @@ func ContainsProviderRateLimitScreen(content string) bool {
 	return strings.Contains(strings.ToLower(content), "rate limit") &&
 		strings.Contains(content, "Keep trying") &&
 		strings.Contains(content, "Stop")
+}
+
+// providerRateLimitLineMax bounds the line ProviderRateLimitLine returns, in
+// bytes: a log line or an event quotes it, never more of the pane.
+const providerRateLimitLineMax = 200
+
+// ProviderRateLimitLine is the newest line of pane content that shows, on its
+// own, a provider refusing turns with a usage or rate limit: "Usage limit
+// reached", the /rate-limit-options command, or Claude Code's "You've hit
+// your … limit" in any of its forms ("You've hit your weekly limit · resets
+// 10pm (UTC)", "You've hit your session limit · resets 8:40am"). The line is
+// trimmed of surrounding space and cut at providerRateLimitLineMax bytes. It
+// is "" when no line shows one, including for a limit screen spread over
+// several lines (Claude's spend-limit modal, a Keep trying / Stop menu),
+// which ContainsProviderRateLimitScreen also reads.
+func ProviderRateLimitLine(content string) string {
+	lines := strings.Split(content, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if lineShowsProviderRateLimit(line) {
+			return cutAtRune(line, providerRateLimitLineMax)
+		}
+	}
+	return ""
+}
+
+// providerRateLimitTailLines is how many of a live screen's newest non-blank
+// lines ProviderRateLimitNow reads. A limit answer sits just above the agent's
+// input box and status lines; an older one, further up the scrollback, is not
+// what the provider answers now.
+const providerRateLimitTailLines = 20
+
+// ProviderRateLimitNow reports whether a live session's screen shows, in its
+// newest lines (providerRateLimitTailLines), its provider refusing turns with
+// a usage or rate limit (ContainsProviderRateLimitScreen), and the line that
+// says so (ProviderRateLimitLine; "" for a limit screen spread over several
+// lines). The screen cannot tell when the limit resets: an agent at its
+// prompt keeps the answer above it until something is typed.
+func ProviderRateLimitNow(content string) (line string, shown bool) {
+	tail := lastNonBlankLines(content, providerRateLimitTailLines)
+	if !ContainsProviderRateLimitScreen(tail) {
+		return "", false
+	}
+	return ProviderRateLimitLine(tail), true
+}
+
+// lineShowsProviderRateLimit reports whether one line shows a provider's
+// usage or rate limit (ProviderRateLimitLine). Claude Code's wording names the
+// limit between "You've hit your" and "limit" (weekly, session, or none), and
+// may print a curly apostrophe; "limit" must follow the phrase on the same
+// line, so prose that merely shares a line with the two words does not match.
+func lineShowsProviderRateLimit(line string) bool {
+	if strings.Contains(line, "Usage limit reached") || strings.Contains(line, "/rate-limit-options") {
+		return true
+	}
+	plain := strings.ReplaceAll(line, "\u2019", "'")
+	at := strings.Index(plain, "You've hit your ")
+	return at >= 0 && strings.Contains(plain[at:], "limit")
+}
+
+// cutAtRune cuts s to at most n bytes without splitting a rune.
+func cutAtRune(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // spendLimitModalWindowLines bounds how many consecutive lines the Claude
