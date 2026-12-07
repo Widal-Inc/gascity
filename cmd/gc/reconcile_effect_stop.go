@@ -243,7 +243,7 @@ func stopCall(ctx context.Context, c txCaps, p stopPlan) (stopped, error) {
 	sp, now := c.stop.sp, c.stop.clock.Now
 	switch {
 	case p.foreign:
-		releaseHeldClaims(c.release, p.held, now())
+		releaseHeldClaims(c.release, c.reads, p.held, now())
 		return stopped{Confirmed: true}, nil
 	case p.verdict.Proceed:
 		v, ok := stopFenced(ctx, sp, p.verdict, p.names, now)
@@ -252,7 +252,7 @@ func stopCall(ctx context.Context, c txCaps, p stopPlan) (stopped, error) {
 		}
 		if ok {
 			clearRestartMarker(sp, p)
-			releaseHeldClaims(c.release, p.held, now())
+			releaseHeldClaims(c.release, c.reads, p.held, now())
 			releaseStalledClaim(c.release, p.stalled)
 		}
 		return stopped{Confirmed: ok, Performed: v.Proceed, Reason: v.Reason}, nil
@@ -264,7 +264,7 @@ func stopCall(ctx context.Context, c txCaps, p stopPlan) (stopped, error) {
 		removeCorpse(ctx, *k, now())
 	}
 	clearRestartMarker(sp, p)
-	releaseHeldClaims(c.release, p.held, now())
+	releaseHeldClaims(c.release, c.reads, p.held, now())
 	releaseStalledClaim(c.release, p.stalled)
 	return stopped{Confirmed: true}, nil
 }
@@ -292,11 +292,25 @@ func signaledStop(it intent) bool {
 // ack gave up, with the move written on it. Best effort: a claim it cannot
 // release stays assigned, and the finalize reads it as the seat's work. A
 // stop with no release capability (a drift restart's) gives nothing back.
-func releaseHeldClaims(r *closeReleases, row session.Info, now time.Time) {
-	if r == nil || strings.TrimSpace(row.ID) == "" {
+// The session is read again after confirmation: a hook may have recorded
+// started work while the provider call ran, outside the row mutation lock.
+// A failed read or a changed stop incarnation authorizes no release.
+func releaseHeldClaims(r *closeReleases, reads effectReads, row session.Info, now time.Time) {
+	if r == nil || reads.sessionRows == nil || strings.TrimSpace(row.ID) == "" {
 		return
 	}
-	releaseHeldForStop(seatWorkFor(r.legs, releaseScope(row, r.cfg)), row, now, r.stderr)
+	b, err := reads.sessionRows.Get(row.ID)
+	if err != nil {
+		fmt.Fprintf(r.stderr, "stopped session %s: reading held-claim release evidence: %v\n", row.ID, err) //nolint:errcheck // best-effort release; the claims stay assigned
+		return
+	}
+	fresh := sessionInfoFromBead(b)
+	if !session.IsSessionBeadOrRepairable(b) || fresh.Closed || fresh.ID != row.ID ||
+		fresh.Generation != row.Generation || fresh.InstanceToken != row.InstanceToken || fresh.SessionName != row.SessionName ||
+		!isDrainAckStopPendingInfo(fresh) {
+		return
+	}
+	releaseHeldForStop(seatWorkFor(r.legs, releaseScope(fresh, r.cfg)), fresh, now, r.stderr)
 }
 
 // workLadderOn reports whether w's city runs the work ladder ([daemon]
@@ -347,6 +361,12 @@ func releaseStalledClaim(r *closeReleases, c stalledClaim) {
 	}
 	for _, hit := range hits {
 		if hit.bead.ID != c.beadID {
+			continue
+		}
+		if heldForStopBy(c.row.ID)(hit.bead) {
+			// Only the held-claim release judges these, from the session
+			// read after confirmation. Its kept or failed claim stays held;
+			// the stalled plan's earlier started bit cannot give it back.
 			continue
 		}
 		if c.started && !beadmeta.HasDispatchHold(hit.bead.Labels) {
