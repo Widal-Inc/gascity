@@ -304,7 +304,7 @@ func releaseHeldClaims(r *closeReleases, reads effectReads, row session.Info, no
 		fmt.Fprintf(r.stderr, "stopped session %s: reading held-claim release evidence: %v\n", row.ID, err) //nolint:errcheck // best-effort release; the claims stay assigned
 		return
 	}
-	if !ok {
+	if !ok || !isDrainAckStopPendingInfo(fresh) {
 		return
 	}
 	releaseHeldForStop(seatWorkFor(r.legs, releaseScope(fresh, r.cfg)), fresh, now, r.stderr)
