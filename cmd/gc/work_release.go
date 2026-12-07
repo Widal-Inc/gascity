@@ -496,7 +496,10 @@ func (s releaseSeat) gaveUp(b beads.Bead) bool {
 // stoppedClaimReleaseInfo reads release evidence after runtime confirmation.
 // Both reconcilers must use the authoritative session reader: a hook can write
 // started work after their census or stop plan, outside its mutation lock.
-// Missing evidence or another stop incarnation authorizes no claim release.
+// Missing evidence, another incarnation, or a changed lifecycle state authorizes
+// no release. Legacy callers can observe an acknowledged runtime already gone
+// before its row was parked stop-pending; v2 also checks its pending stop at
+// its release boundary.
 func stoppedClaimReleaseInfo(rows beads.LiveReader, planned sessionpkg.Info) (sessionpkg.Info, bool, error) {
 	if rows == nil || strings.TrimSpace(planned.ID) == "" {
 		return sessionpkg.Info{}, false, nil
@@ -508,7 +511,8 @@ func stoppedClaimReleaseInfo(rows beads.LiveReader, planned sessionpkg.Info) (se
 	fresh := sessionInfoFromBead(b)
 	if !sessionpkg.IsSessionBeadOrRepairable(b) || fresh.Closed || fresh.ID != planned.ID ||
 		fresh.Generation != planned.Generation || fresh.InstanceToken != planned.InstanceToken || fresh.SessionName != planned.SessionName ||
-		!isDrainAckStopPendingInfo(fresh) {
+		strings.TrimSpace(fresh.MetadataState) != strings.TrimSpace(planned.MetadataState) ||
+		strings.TrimSpace(fresh.StateReason) != strings.TrimSpace(planned.StateReason) {
 		return sessionpkg.Info{}, false, nil
 	}
 	return fresh, true, nil
