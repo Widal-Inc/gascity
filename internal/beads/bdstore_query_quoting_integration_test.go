@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -24,18 +25,29 @@ func TestBdStoreUnifiedListStatusVisibilityAgainstRealBd(t *testing.T) {
 	if !strings.Contains(string(help), "--include-ephemeral") {
 		t.Skip("installed bd has no mixed-tier list support")
 	}
-	for _, status := range []string{"open", "pinned", "closed"} {
-		// BdStore.Create starts new work open regardless of Bead.Status.
-		// Seed raw bd statuses so this probes the installed CLI's suppression.
-		if out, err := realBd(dir, "bd", "create", "mixed-tier status "+status,
-			"--type", "task", "--status", status, "--ephemeral", "--json"); err != nil {
-			t.Fatalf("bd create %s: %v\n%s", status, err, out)
+	if out, err := realBd(dir, "bd", "config", "set", "status.custom", "archived:done,frozen:frozen,review:active"); err != nil {
+		t.Fatalf("configure custom statuses: %v\n%s", err, out)
+	}
+	for _, kind := range []string{"durable", "no-history", "ephemeral"} {
+		for _, status := range []string{"open", "pinned", "archived", "frozen", "review", "closed"} {
+			// BdStore.Create starts new work open regardless of Bead.Status.
+			// Seed raw statuses in each tier to exercise bd's own defaults.
+			args := []string{
+				"create", kind + " status " + status, "--type", "task", "--status", status,
+				"--metadata", `{"visibility":"fixture"}`, "--json",
+			}
+			if kind != "durable" {
+				args = append(args, "--"+kind)
+			}
+			if out, err := realBd(dir, "bd", args...); err != nil {
+				t.Fatalf("bd create %s %s: %v\n%s", kind, status, err, out)
+			}
 		}
 	}
 
-	calls := 0
+	var calls atomic.Int32
 	combined := beads.NewBdStore(dir, func(d, name string, args ...string) ([]byte, error) {
-		calls++
+		calls.Add(1)
 		return realBd(d, name, args...)
 	}, beads.WithBdStoreEphemeralListProbe(func() (bool, error) { return true, nil }))
 	for _, tier := range []beads.TierMode{beads.TierBoth, beads.TierWisps} {
@@ -47,21 +59,29 @@ func TestBdStoreUnifiedListStatusVisibilityAgainstRealBd(t *testing.T) {
 			name          string
 			status        string
 			includeClosed bool
+			limit         int
+			sort          beads.SortOrder
 			want          int
+			wantWisps     int
 		}{
-			{name: "default", want: 2},
-			{name: "all", includeClosed: true, want: 3},
-			{name: "open", status: "open", want: 1},
-			{name: "pinned", status: "pinned", want: 0}, // toBead folds pinned to open before Matches
-			{name: "closed", status: "closed", want: 1},
+			{name: "default", want: 9, wantWisps: 7},
+			{name: "all", includeClosed: true, want: 18, wantWisps: 12},
+			{name: "open", status: "open", want: 3, wantWisps: 2},
+			{name: "pinned", status: "pinned"}, // toBead folds pinned to open before Matches
+			{name: "closed", status: "closed", want: 3, wantWisps: 2},
+			{name: "client limit asc", limit: 3, sort: beads.SortCreatedAsc, want: 3, wantWisps: 3},
+			{name: "client limit desc", limit: 3, sort: beads.SortCreatedDesc, want: 3, wantWisps: 3},
 		} {
 			t.Run(tierName+"/"+tc.name, func(t *testing.T) {
-				q := beads.ListQuery{Type: "task", TierMode: tier, Status: tc.status, IncludeClosed: tc.includeClosed}
+				q := beads.ListQuery{
+					Type: "task", TierMode: tier, Status: tc.status, IncludeClosed: tc.includeClosed,
+					Limit: tc.limit, Sort: tc.sort, Metadata: map[string]string{"visibility": "fixture"},
+				}
 				legacyRows, err := seed.List(q)
 				if err != nil {
 					t.Fatalf("legacy List: %v", err)
 				}
-				calls = 0
+				calls.Store(0)
 				rows, err := combined.List(q)
 				if err != nil {
 					t.Fatalf("combined List: %v", err)
@@ -69,8 +89,15 @@ func TestBdStoreUnifiedListStatusVisibilityAgainstRealBd(t *testing.T) {
 				got, want := fanoutIDs(rows), fanoutIDs(legacyRows)
 				slices.Sort(got)
 				slices.Sort(want)
-				if len(want) != tc.want || calls != 1 || !slices.Equal(got, want) {
-					t.Fatalf("combined ids = %v (%d calls), legacy = %v; want %d matching rows in one call", got, calls, want, tc.want)
+				wantCount := tc.want
+				if tier == beads.TierWisps {
+					wantCount = tc.wantWisps
+				}
+				if len(want) != wantCount || !slices.Equal(got, want) {
+					t.Fatalf("capable ids = %v (%d calls), legacy = %v; want %d matching rows", got, calls.Load(), want, wantCount)
+				}
+				if tc.sort != beads.SortDefault && !slices.Equal(fanoutIDs(rows), fanoutIDs(legacyRows)) {
+					t.Fatalf("capable order = %v, legacy = %v", fanoutIDs(rows), fanoutIDs(legacyRows))
 				}
 			})
 		}

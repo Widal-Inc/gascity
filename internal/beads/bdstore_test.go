@@ -6157,7 +6157,7 @@ func TestBdStoreUnifiedListUsesOneProcess(t *testing.T) {
 				]`), nil
 			}
 			store := beads.NewBdStore("/city", runner, beads.WithBdStoreEphemeralListProbe(func() (bool, error) { return true, nil }))
-			rows, err := store.List(beads.ListQuery{AllowScan: true, TierMode: tier, Sort: beads.SortCreatedDesc})
+			rows, err := store.List(beads.ListQuery{AllowScan: true, TierMode: tier, IncludeClosed: true, Sort: beads.SortCreatedDesc})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -6181,7 +6181,7 @@ func TestBdStoreUnifiedListProbeFailureIsReported(t *testing.T) {
 		t.Error("read started after capability lookup failed")
 		return []byte(`[]`), nil
 	}, beads.WithBdStoreEphemeralListProbe(func() (bool, error) { return false, want }))
-	if _, err := store.List(beads.ListQuery{AllowScan: true, TierMode: beads.TierBoth}); !errors.Is(err, want) {
+	if _, err := store.List(beads.ListQuery{Status: "open", TierMode: beads.TierBoth}); !errors.Is(err, want) {
 		t.Fatalf("error = %v, want %v", err, want)
 	}
 }
@@ -6209,15 +6209,15 @@ func TestBdStoreUnifiedListPreservesStatusVisibility(t *testing.T) {
 			{name: "client limit", limit: 1, want: []string{"bd-archived"}},
 		} {
 			t.Run(fmt.Sprintf("%v/%s", tier, tc.name), func(t *testing.T) {
-				calls := 0
+				var calls atomic.Int32
 				store := beads.NewBdStore("/city", func(_, _ string, args ...string) ([]byte, error) {
-					calls++
+					calls.Add(1)
 					var rows []map[string]any
 					for _, status := range []string{"open", "pinned", "archived", "frozen", "closed"} {
 						if tc.status != "" && tc.status != status {
 							continue
 						}
-						if tc.status == "" && !slices.Contains(args, "--all") && status != "open" {
+						if args[0] == "list" && tc.status == "" && !slices.Contains(args, "--all") && status != "open" {
 							continue
 						}
 						rows = append(rows, map[string]any{"id": "bd-" + status, "status": status, "issue_type": "task", "ephemeral": true})
@@ -6233,8 +6233,12 @@ func TestBdStoreUnifiedListPreservesStatusVisibility(t *testing.T) {
 				}
 				ids := fanoutIDs(got)
 				slices.Sort(ids)
-				if calls != 1 || !slices.Equal(ids, tc.want) {
-					t.Fatalf("List ids = %v, calls = %d; want %v in one read", ids, calls, tc.want)
+				wantCalls := int32(1)
+				if tc.status == "" && !tc.includeClosed {
+					wantCalls = 2
+				}
+				if calls.Load() != wantCalls || !slices.Equal(ids, tc.want) {
+					t.Fatalf("List ids = %v, calls = %d; want %v in %d reads", ids, calls.Load(), tc.want, wantCalls)
 				}
 			})
 		}
@@ -6256,7 +6260,7 @@ func TestBdStoreUnifiedListKeepsBoundedLegacyReads(t *testing.T) {
 		t.Error("bounded read should not probe a path it cannot use")
 		return true, nil
 	}))
-	if _, err := store.List(beads.ListQuery{Label: "scope", TierMode: beads.TierBoth, Limit: 20}); err != nil {
+	if _, err := store.List(beads.ListQuery{Label: "scope", Status: "open", TierMode: beads.TierBoth, Limit: 20}); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 2 {
@@ -6276,7 +6280,7 @@ func TestBdStoreUnifiedListFallsBackForLegacyBinary(t *testing.T) {
 		}
 		return []byte(`[]`), nil
 	}, beads.WithBdStoreEphemeralListProbe(func() (bool, error) { return false, nil }))
-	if _, err := store.List(beads.ListQuery{Label: "scope", TierMode: beads.TierBoth}); err != nil {
+	if _, err := store.List(beads.ListQuery{Label: "scope", Status: "open", TierMode: beads.TierBoth}); err != nil {
 		t.Fatal(err)
 	}
 	if calls != 2 {
@@ -6299,5 +6303,56 @@ func TestBdStoreUnifiedListKeepsClientFilteredBoundedReadsInOneProcess(t *testin
 	rows, err := store.List(beads.ListQuery{Type: "session", TierMode: beads.TierBoth, IncludeClosed: true, Metadata: map[string]string{"pending": "true"}, Limit: 1, Sort: beads.SortCreatedAsc})
 	if err != nil || calls != 1 || len(rows) != 1 || rows[0].ID != "bd-one" {
 		t.Fatalf("rows = %+v, calls = %d, error = %v", rows, calls, err)
+	}
+}
+
+// A statusless list has different defaults for durable/no-history rows and
+// ephemeral rows. Raw statuses must keep their tier's visibility before
+// toBead folds pinned/custom statuses to open and client sorting cuts a page.
+func TestBdStoreUnifiedListKeepsTierSpecificDefaultVisibility(t *testing.T) {
+	for _, tier := range []beads.TierMode{beads.TierBoth, beads.TierWisps} {
+		for _, limit := range []int{0, 1} {
+			t.Run(fmt.Sprintf("%v/limit=%d", tier, limit), func(t *testing.T) {
+				store := beads.NewBdStore("/city", func(_, _ string, args ...string) ([]byte, error) {
+					var rows []map[string]any
+					for _, kind := range []string{"durable", "no-history", "ephemeral"} {
+						if args[0] == "query" && kind != "ephemeral" {
+							continue
+						}
+						if args[0] == "list" && !slices.Contains(args, "--include-ephemeral") && kind == "ephemeral" {
+							continue
+						}
+						for _, status := range []string{"archived", "closed", "frozen", "open", "pinned"} {
+							if args[0] == "list" && !slices.Contains(args, "--all") && status != "open" {
+								continue
+							}
+							rows = append(rows, map[string]any{
+								"id": "bd-" + kind + "-" + status, "status": status, "issue_type": "task",
+								"ephemeral": kind == "ephemeral", "no_history": kind == "no-history",
+								"metadata": map[string]string{"visibility": "fixture"},
+							})
+						}
+					}
+					return json.Marshal(rows)
+				}, beads.WithBdStoreEphemeralListProbe(func() (bool, error) { return true, nil }))
+				got, err := store.List(beads.ListQuery{
+					Type: "task", TierMode: tier, Sort: beads.SortCreatedAsc,
+					Limit: limit, Metadata: map[string]string{"visibility": "fixture"},
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				want := []string{"bd-durable-open", "bd-ephemeral-archived", "bd-ephemeral-frozen", "bd-ephemeral-open", "bd-ephemeral-pinned", "bd-no-history-open"}
+				if tier == beads.TierWisps {
+					want = want[1:]
+				}
+				if limit > 0 {
+					want = want[:limit]
+				}
+				if ids := fanoutIDs(got); !slices.Equal(ids, want) {
+					t.Fatalf("List ids = %v, want %v", ids, want)
+				}
+			})
+		}
 	}
 }
