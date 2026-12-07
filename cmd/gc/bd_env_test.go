@@ -6491,7 +6491,9 @@ func TestBdStoreCityOptionsDetectUnifiedListFromPinnedBinary(t *testing.T) {
 		}
 		return []byte(`[{"id":"gc-wisp","title":"work","status":"open","issue_type":"task","ephemeral":true}]`), nil
 	}, bdStoreOptionsForCityConfig(city, &config.City{})...)
-	rows, err := store.List(beads.ListQuery{AllowScan: true, TierMode: beads.TierBoth})
+	// Explicit status queries can combine tiers; default queries preserve each
+	// tier's status visibility through separate reads.
+	rows, err := store.List(beads.ListQuery{AllowScan: true, TierMode: beads.TierBoth, Status: "open"})
 	if err != nil || len(rows) != 1 || !rows[0].Ephemeral || calls != 1 {
 		t.Fatalf("rows = %+v, calls = %d, error = %v", rows, calls, err)
 	}
