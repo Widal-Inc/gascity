@@ -2613,7 +2613,13 @@ make test-worker-inference PROFILE=claude/tmux-cli
 Supported profiles are `claude/tmux-cli`, `codex/tmux-cli`,
 `cursor/tmux-cli`, `gemini/tmux-cli`, `kimi/tmux-cli`,
 `opencode/tmux-cli`, `mimocode/tmux-cli`, `pi/tmux-cli`, and
-`antigravity/tmux-cli`. Cursor requires a preinstalled `cursor-agent` binary;
+`antigravity/tmux-cli`. Codex setup pins and tests CLI **0.174.0** and runs
+auth-free parser smoke checks for launch, resume and exec with `--no-daemon`.
+These checks also run for existing binaries and `CODEX_CLI_VERSION` overrides;
+0.125.0 rejects the flag. To upgrade an existing incompatible binary, unset
+`CODEX_CLI_VERSION` and run
+`python3 scripts/worker_inference_setup.py install --profile codex/tmux-cli --force`.
+Cursor requires a preinstalled `cursor-agent` binary;
 stage auth with `GC_WORKER_INFERENCE_CURSOR_API_KEY`,
 `GC_WORKER_INFERENCE_CURSOR_API_KEY_FILE`, or `CURSOR_API_KEY`. OpenCode live
 tests use Gemini via `--model google/gemini-2.5-flash` by default; set
