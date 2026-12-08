@@ -345,7 +345,9 @@ const (
 	// trigger or permission.
 	// Fork CI opt-in changes runner routing/maintenance guards only; test commands,
 	// gate dependencies, native checks, permissions, and upstream behavior remain.
-	expectedCIExecutionHash     = "c0487b0d228f3d615856adaccb0fe05b88d333e1609734cf5d69682e38234866"
+	// Fork runner outputs come from inline workflow code without a PR checkout;
+	// the checkout/script policy remains active for upstream and non-opted forks.
+	expectedCIExecutionHash     = "2554ec126b55f4119351850110baafba24e0c3e06efe5bbbee6e25e01780e543"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (round3 review,
 	// completeness) one new job, beads-proxied-perf: ubuntu-latest,

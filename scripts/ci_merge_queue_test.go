@@ -245,6 +245,14 @@ var mergeQueueEventExprs = map[string]string{
 	"ci.yml jobs.runner-policy.steps[policy].env.TRUSTED_SOURCE":     "true",
 	"codeql.yml jobs.runner-policy.runs-on":                          "blacksmith-2vcpu-ubuntu-2404",
 	"codeql.yml jobs.runner-policy.steps[policy].env.TRUSTED_SOURCE": "true",
+	// These fork-only steps are skipped upstream; their empty native runner
+	// variables still resolve to valid hosted labels on a merge-group event.
+	"ci.yml jobs.runner-policy.steps[fork-policy].env.LINUX_RUNNER":       "ubuntu-latest",
+	"ci.yml jobs.runner-policy.steps[fork-policy].env.WINDOWS_RUNNER":     "windows-latest",
+	"ci.yml jobs.runner-policy.steps[fork-policy].env.MACOS_RUNNER":       "macos-15",
+	"codeql.yml jobs.runner-policy.steps[fork-policy].env.LINUX_RUNNER":   "ubuntu-latest",
+	"codeql.yml jobs.runner-policy.steps[fork-policy].env.WINDOWS_RUNNER": "windows-latest",
+	"codeql.yml jobs.runner-policy.steps[fork-policy].env.MACOS_RUNNER":   "macos-15",
 
 	// bazel.yml
 	"bazel.yml concurrency.group":                                                          "bazel-yml-" + mergeQueueRef, // the queue ref: unique per entry and base

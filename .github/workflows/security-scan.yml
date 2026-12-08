@@ -69,13 +69,15 @@ jobs:
     name: Runner policy
     runs-on: ${{ (github.repository_owner_id == '255961667' || vars.CI_RUNNER == '') && 'blacksmith-2vcpu-ubuntu-2404' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_RUNNER || 'ubuntu-latest' }}
     outputs:
-      runner_2vcpu: ${{ steps.policy.outputs.runner_2vcpu }}
-      runner_8vcpu: ${{ steps.policy.outputs.runner_8vcpu }}
+      runner_2vcpu: ${{ steps.fork-policy.outputs.runner_2vcpu || steps.policy.outputs.runner_2vcpu }}
+      runner_8vcpu: ${{ steps.fork-policy.outputs.runner_8vcpu || steps.policy.outputs.runner_8vcpu }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - if: ${{ github.repository_owner_id == '255961667' || vars.CI_RUNNER == '' }}
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
           persist-credentials: false
       - name: Select runner backend
+        if: ${{ github.repository_owner_id == '255961667' || vars.CI_RUNNER == '' }}
         id: policy
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -86,6 +88,20 @@ jobs:
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           python3 .github/workflows/scripts/runner_policy.py
+      # Fork routing executes no file from the PR checkout. Workflow YAML is
+      # still mutable: shared runners also require an infrastructure trust boundary.
+      - name: Select fork build runners
+        id: fork-policy
+        if: ${{ github.repository_owner_id != '255961667' && vars.CI_RUNNER != '' }}
+        env:
+          LINUX_RUNNER: ${{ ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_RUNNER || 'ubuntu-latest' }}
+          WINDOWS_RUNNER: ${{ ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_WINDOWS_RUNNER || 'windows-latest' }}
+          MACOS_RUNNER: ${{ ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_MACOS_RUNNER || 'macos-15' }}
+        run: |
+          printf '%s\n' 'use_blacksmith=false' 'reason=Fork build routing (workflow policy)' \
+            "runner_2vcpu=$LINUX_RUNNER" "runner_8vcpu=$LINUX_RUNNER" \
+            "runner_16vcpu=$LINUX_RUNNER" "runner_32vcpu=$LINUX_RUNNER" \
+            "runner_windows=$WINDOWS_RUNNER" "runner_macos=$MACOS_RUNNER" >> "$GITHUB_OUTPUT"
 
   osv-scanner:
     name: Lockfile vulnerabilities (osv-scanner)

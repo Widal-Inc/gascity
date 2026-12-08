@@ -97,9 +97,17 @@ restates it and runs each shard through the real script).
 `CI_RUNNER` opts a fork into its own Linux build runners. The canonical owner
 ID keeps upstream routing unchanged; an unset variable keeps other forks'
 behavior unchanged. External pull request and explicit dispatch source stays on
-standard hosted runners. Never route build jobs through a release runner variable
+standard hosted runners under the configured workflow. Opted-in fork policy runs
+inline without checking out or executing PR-controlled files. Workflow YAML itself
+is mutable, so this routing is not a security boundary: shared build runners need
+verified infrastructure isolation or trusted-workflow restrictions before use by
+public forks. Never route build jobs through a release runner variable
 or grant a release runner group to a fork. Native Windows and macOS checks keep
 separate optional runner variables and standard hosted fallbacks. Preserve every
 required gate and its failure behavior when changing routing or concurrency.
 The event-based workflow tests in `scripts/` and `ci_runner_policy_test` cover
 these boundaries. Inherited upstream maintenance is gated out of opted-in forks.
+Fork feature-branch push and manual verification stays enabled with `CI_RUNNER`.
+Non-PR Bazel builds retain unique run groups so a third arrival cannot cancel a
+pending build; only superseded PR runs cancel. Fork lane concurrency is bounded
+separately from workflow concurrency.

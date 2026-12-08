@@ -1,9 +1,9 @@
 name: fork-verify
 
 # Minimal fork-only CI for gascity forks. Verifies WIP feature branches
-# WITHOUT upstream's Blacksmith
-# self-hosted runners, runner-policy gating, or secrets — none of which a fork
-# has. ubuntu-latest compiles the Dolt go-icu-regex CGO dependency cleanly; the
+# using the fork's configured build runner, or standard hosted Linux when
+# CI_RUNNER is unset. No upstream Blacksmith runner or secrets are needed.
+# ubuntu-latest compiles the Dolt go-icu-regex CGO dependency cleanly; the
 # `unicode/regex.h` build failure is macOS-only (icu4c@78 header layout), so a
 # Linux runner is exactly what's needed to get a real green/red signal.
 #
@@ -21,10 +21,9 @@ permissions:
 jobs:
   verify:
     # Canonical PR branches already run the complete Blacksmith CI graph.
-    # This lightweight fallback exists only for forks that cannot use those
-    # runners or repository secrets.
-    if: ${{ github.repository != 'gastownhall/gascity' && vars.CI_RUNNER == '' }}
-    runs-on: ubuntu-latest
+    # Fork WIP branches retain this check with or without CI_RUNNER.
+    if: ${{ github.repository != 'gastownhall/gascity' }}
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     env:
       DOLT_VERSION: "2.6.0"
       BD_VERSION: "v1.3.4"

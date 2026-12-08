@@ -98,6 +98,166 @@ func TestForkBuildRunnersKeepExternalSourceHosted(t *testing.T) {
 	}
 }
 
+func TestForkBuildPolicyDoesNotExecuteCheckout(t *testing.T) {
+	for _, file := range []string{"ci.yml", "codeql.yml", "container-scan.yml", "govulncheck.yml", "mac-regression.yml", "review-formulas.yml", "security-scan.yml", "storeclass-baseline.yml"} {
+		t.Run(file, func(t *testing.T) {
+			job := parseWorkflow(t, ".github/workflows/"+file).Jobs["runner-policy"]
+			for _, source := range []struct {
+				event    string
+				external bool
+				native   bool
+			}{
+				{"pull_request", false, true},
+				{"pull_request", true, true},
+				{"push", false, false},
+				{"workflow_dispatch", false, false},
+				{"workflow_dispatch", true, true},
+			} {
+				if source.event == "workflow_dispatch" && source.external && file != "review-formulas.yml" && file != "mac-regression.yml" {
+					continue // only these workflows accept an explicit source repository
+				}
+				external := source.external
+				ctx := map[string]any{
+					"github.repository_owner_id": "31337", "github.repository": "example/gascity",
+					"github.event_name": source.event, "github.event.pull_request.head.repo.full_name": "example/gascity",
+					"vars.CI_RUNNER": "example-build", "vars.CI_WINDOWS_RUNNER": "example-windows", "vars.CI_MACOS_RUNNER": "example-macos",
+				}
+				if !source.native {
+					ctx["vars.CI_WINDOWS_RUNNER"], ctx["vars.CI_MACOS_RUNNER"] = "", ""
+				}
+				if external {
+					if source.event == "pull_request" {
+						ctx["github.event.pull_request.head.repo.full_name"] = "external/gascity"
+					} else {
+						ctx["inputs.head_repo"] = "external/gascity"
+					}
+				}
+				dir := t.TempDir()
+				env := map[string]string{"GITHUB_OUTPUT": filepath.Join(dir, "outputs")}
+				ran := false
+				for _, step := range job.Steps {
+					if step.If != "" {
+						v, err := evalGHExprTyped(step.If, ctx)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if !ghTruthy(v) {
+							continue
+						}
+					}
+					// A PR can replace any checked-out file, including the policy
+					// script. Fork routing must execute only inline workflow code.
+					if step.Uses != "" || step.ID != "fork-policy" {
+						t.Fatalf("fork executes checkout-controlled policy step %q (%s)", step.Name, step.Uses)
+					}
+					for k, v := range step.Env {
+						env[k] = interpolateGHTyped(t, v, ctx)
+					}
+					if out, err := runWorkflowStepScript(t, dir, step.Run, env); err != nil {
+						t.Fatalf("inline policy: %v\n%s", err, out)
+					}
+					ran = true
+				}
+				if !ran {
+					t.Fatal("fork has no inline runner policy")
+				}
+				want := map[string]string{"use_blacksmith": "false", "runner_2vcpu": "example-build", "runner_8vcpu": "example-build", "runner_16vcpu": "example-build", "runner_32vcpu": "example-build", "runner_windows": "example-windows", "runner_macos": "example-macos"}
+				if !source.native {
+					want["runner_windows"], want["runner_macos"] = "windows-latest", "macos-15"
+				}
+				if external {
+					for k := range want {
+						if strings.HasPrefix(k, "runner_") {
+							want[k] = "ubuntu-latest"
+						}
+					}
+					want["runner_windows"], want["runner_macos"] = "windows-latest", "macos-15"
+				}
+				for k, v := range want {
+					got, ok := readStepOutput(t, env["GITHUB_OUTPUT"], k)
+					if !ok || got != v {
+						t.Errorf("external=%v: %s=%q, want %q", external, k, got, v)
+					}
+					ctx["steps.fork-policy.outputs."+k] = got
+					ctx["steps.policy.outputs."+k] = "attacker-selected-runner"
+				}
+				for k, expr := range job.Outputs {
+					if k == "reason" {
+						continue
+					}
+					if got := interpolateGHTyped(t, expr, ctx); got != want[k] {
+						t.Errorf("job output %s=%q, want %q", k, got, want[k])
+					}
+				}
+			}
+			for _, upstream := range []bool{false, true} {
+				ctx := map[string]any{"github.repository_owner_id": "31337", "vars.CI_RUNNER": ""}
+				if upstream {
+					ctx["github.repository_owner_id"], ctx["vars.CI_RUNNER"] = gastownhallOwnerID, "example-build"
+				}
+				for _, step := range job.Steps {
+					v, err := evalGHExprTyped(step.If, ctx)
+					if err != nil || ghTruthy(v) == (step.ID == "fork-policy") {
+						t.Errorf("upstream=%v: changed existing policy step %q: %v (%v)", upstream, step.ID, v, err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestForkBuildThreeArrivalsPreservePendingRuns(t *testing.T) {
+	wf := readMultiLaneWorkflow(t)
+	for _, event := range []string{"push", "workflow_dispatch", "workflow_call"} {
+		groups := map[string]bool{}
+		for _, run := range []string{"101", "102", "103"} {
+			ctx := map[string]any{"github.event_name": event, "github.repository_owner_id": "31337", "vars.CI_RUNNER": "example-build", "github.ref": "refs/heads/main", "github.run_id": run}
+			group := interpolateGHTyped(t, wf.Concurrency["group"], ctx)
+			if groups[group] {
+				t.Errorf("%s: third arrival can replace a pending run in group %q", event, group)
+			}
+			groups[group] = true
+			if got := interpolateGHTyped(t, wf.Concurrency["cancel-in-progress"], ctx); got != "false" {
+				t.Errorf("%s: cancels running build", event)
+			}
+		}
+	}
+	ctx := map[string]any{"github.event_name": "pull_request", "github.event.pull_request.number": "42", "github.run_id": "101"}
+	group := interpolateGHTyped(t, wf.Concurrency["group"], ctx)
+	ctx["github.run_id"] = "102"
+	if interpolateGHTyped(t, wf.Concurrency["group"], ctx) != group || interpolateGHTyped(t, wf.Concurrency["cancel-in-progress"], ctx) != "true" {
+		t.Error("superseded PR builds must still cancel")
+	}
+}
+
+func TestForkBuildVerifyKeepsBranchPushAndDispatchCoverage(t *testing.T) {
+	wf := parseWorkflow(t, ".github/workflows/fork-verify.yml")
+	job := wf.Jobs["verify"]
+	for _, event := range []string{"push", "workflow_dispatch"} {
+		for _, runner := range []string{"", "example-build"} {
+			ctx := map[string]any{"github.repository": "example/gascity", "github.repository_owner_id": "31337", "github.event_name": event, "vars.CI_RUNNER": runner}
+			if got, err := evalGHExprTyped(job.If, ctx); err != nil || !ghTruthy(got) {
+				t.Errorf("%s with CI_RUNNER=%q skips WIP verification: %v", event, runner, err)
+			}
+			want := runner
+			if want == "" {
+				want = "ubuntu-latest"
+			}
+			if got := interpolateGHTyped(t, job.RunsOn, ctx); got != want {
+				t.Errorf("%s runner %q, want %q", event, got, want)
+			}
+		}
+	}
+	if _, ok := wf.On["workflow_dispatch"]; !ok {
+		t.Error("fork verification lost manual dispatch")
+	}
+	push, _ := wf.On["push"].(map[string]any)
+	branches, _ := push["branches"].([]any)
+	if !reflect.DeepEqual(branches, []any{"feat/**", "fix/**"}) {
+		t.Errorf("fork verification branch triggers = %v", branches)
+	}
+}
+
 func TestForkBuildOptInSkipsInheritedMaintenance(t *testing.T) {
 	roots := map[string][]string{
 		"advisory-probes.yml": {"route"}, "bazel-nightly.yml": {"decide", "bazel"},
@@ -402,7 +562,7 @@ func TestBazelMultiLaneWorkflowTriggersAndPermissions(t *testing.T) {
 	// replaced while pending by the next push. The prefix is a literal
 	// (under workflow_call github.workflow is the caller's name).
 	wantConcurrency := map[string]string{
-		"group":              multiLaneConcurrencyPrefix + "${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'merge_group' && github.ref || github.repository_owner_id != '255961667' && vars.CI_RUNNER && github.ref || github.run_id }}",
+		"group":              multiLaneConcurrencyPrefix + "${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'merge_group' && github.ref || github.run_id }}",
 		"cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
 	}
 	if !reflect.DeepEqual(wf.Concurrency, wantConcurrency) {
