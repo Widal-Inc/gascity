@@ -21,5 +21,9 @@ allowBuilds:
 # 4.2.0 in 0.99.0), below the fixes for GHSA-h67p-54hq-rp68,
 # GHSA-52cp-r559-cp3m, GHSA-5p4m-2wfm-xmqj and GHSA-2883-xcg3-v3hh (4.3.2).
 # Drop both once the ref-parser pins js-yaml >= 4.3.2.
+# @hey-api/openapi-ts pins cross-spawn 7.0.6; 7.1.1 fixes the Windows
+# injection advisories GHSA-ghv9-86vm-4v8m, GHSA-m6qr-m48x-3xhh and
+# GHSA-w3gc-668g-rf8f. Keep this override mirrored in package.json.
 overrides:
   js-yaml: ^4.3.2
+  cross-spawn: 7.1.1
