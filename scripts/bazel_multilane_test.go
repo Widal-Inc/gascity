@@ -69,7 +69,7 @@ func TestForkBuildRunnersKeepExternalSourceHosted(t *testing.T) {
 					}
 					want := "blacksmith-2vcpu-ubuntu-2404"
 					if !upstream && (configured || file == "bazel.yml") {
-						want = "ubuntu-latest"
+						want = "ubuntu-24.04"
 						if configured && !external {
 							want = "example-build"
 						}
@@ -90,9 +90,92 @@ func TestForkBuildRunnersKeepExternalSourceHosted(t *testing.T) {
 			}
 		}
 		if file == "mac-regression.yml" || file == "review-formulas.yml" {
-			ctx := map[string]any{"github.repository_owner_id": "31337", "github.repository": "example/gascity", "github.event_name": "workflow_dispatch", "vars.CI_RUNNER": "example-build", "inputs.head_repo": "external/gascity"}
-			if got := interpolateGHTyped(t, job.RunsOn, ctx); got != "ubuntu-latest" {
-				t.Errorf("%s: external dispatch runner %q", file, got)
+			for _, event := range []string{"workflow_dispatch", "workflow_call"} {
+				if event == "workflow_call" && file != "mac-regression.yml" {
+					continue
+				}
+				for _, head := range []string{"", "example/gascity", "external/gascity"} {
+					ctx := map[string]any{"github.repository_owner_id": "31337", "github.repository": "example/gascity", "github.event_name": event, "vars.CI_RUNNER": "example-build", "inputs.head_repo": head}
+					want := "example-build"
+					if head == "external/gascity" {
+						want = "ubuntu-24.04"
+					}
+					if got := interpolateGHTyped(t, job.RunsOn, ctx); got != want {
+						t.Errorf("%s: %s head=%q runner %q, want %q", file, event, head, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestForkBuildHostedFallbacksEvaluateEverySelector(t *testing.T) {
+	// Evaluate all Bazel jobs that can run in a fork, including the sync and
+	// worker-host probes that need the pinned LLVM/ICU runtime.
+	wf := readMultiLaneWorkflow(t)
+	for _, event := range []string{"pull_request", "push", "workflow_dispatch"} {
+		for _, external := range []bool{false, true} {
+			for _, runner := range []string{"", "example-build", "ubuntu-24.04"} {
+				ctx := map[string]any{
+					"github.repository_owner_id": "31337", "github.repository": "example/gascity",
+					"github.event_name": event, "github.event.pull_request.head.repo.full_name": "example/gascity",
+					"vars.CI_RUNNER": runner, "needs.rbe.outputs.mode": "local",
+					"needs.rbe.outputs.rrc": "off", "needs.rbe.result": "success",
+				}
+				if external {
+					ctx["github.event.pull_request.head.repo.full_name"] = "external/gascity"
+				}
+				want := runner
+				if want == "" || event == "pull_request" && external {
+					want = "ubuntu-24.04"
+				}
+				for id, job := range wf.Jobs {
+					if job.If != "" {
+						v, err := evalGHExprTyped(job.If, ctx)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if !ghTruthy(v) {
+							continue
+						}
+					}
+					for _, lane := range []string{"unit", "acceptance", "integration-smoke"} {
+						ctx["matrix.lane"] = lane
+						if got := interpolateGHTyped(t, job.RunsOn, ctx); got != want {
+							t.Errorf("bazel/%s/%s event=%s external=%v configured=%q: runner %q, want %q", id, lane, event, external, runner, got, want)
+						}
+					}
+				}
+			}
+		}
+	}
+	// These jobs keep their canonical standard-hosted route, while forks
+	// use the compatible hosted image whenever the configured runner is unsafe.
+	for _, file := range []string{"complexity.yml", "docs-render.yml"} {
+		for id, job := range parseWorkflow(t, ".github/workflows/"+file).Jobs {
+			for _, upstream := range []bool{false, true} {
+				for _, event := range []string{"push", "pull_request", "workflow_dispatch"} {
+					for _, external := range []bool{false, true} {
+						for _, runner := range []string{"", "example-build", "ubuntu-24.04"} {
+							ctx := map[string]any{"github.repository_owner_id": "31337", "github.repository": "example/gascity", "github.event_name": event, "github.event.pull_request.head.repo.full_name": "example/gascity", "vars.CI_RUNNER": runner}
+							if upstream {
+								ctx["github.repository_owner_id"] = gastownhallOwnerID
+							}
+							if external {
+								ctx["github.event.pull_request.head.repo.full_name"] = "external/gascity"
+							}
+							want := "ubuntu-24.04"
+							if upstream {
+								want = "ubuntu-latest"
+							} else if runner != "" && (event != "pull_request" || !external) {
+								want = runner
+							}
+							if got := interpolateGHTyped(t, job.RunsOn, ctx); got != want {
+								t.Errorf("%s/%s upstream=%v event=%s external=%v configured=%q: runner %q, want %q", file, id, upstream, event, external, runner, got, want)
+							}
+						}
+					}
+				}
 			}
 		}
 	}
@@ -108,13 +191,18 @@ func TestForkBuildPolicyDoesNotExecuteCheckout(t *testing.T) {
 				native   bool
 			}{
 				{"pull_request", false, true},
+				{"pull_request", false, false},
 				{"pull_request", true, true},
 				{"push", false, false},
 				{"workflow_dispatch", false, false},
 				{"workflow_dispatch", true, true},
+				{"workflow_call", true, true},
 			} {
-				if source.event == "workflow_dispatch" && source.external && file != "review-formulas.yml" && file != "mac-regression.yml" {
+				if source.event != "pull_request" && source.external && file != "review-formulas.yml" && file != "mac-regression.yml" {
 					continue // only these workflows accept an explicit source repository
+				}
+				if source.event == "workflow_call" && file != "mac-regression.yml" {
+					continue // review-formulas accepts explicit sources through dispatch only
 				}
 				external := source.external
 				ctx := map[string]any{
@@ -168,7 +256,7 @@ func TestForkBuildPolicyDoesNotExecuteCheckout(t *testing.T) {
 				if external {
 					for k := range want {
 						if strings.HasPrefix(k, "runner_") {
-							want[k] = "ubuntu-latest"
+							want[k] = "ubuntu-24.04"
 						}
 					}
 					want["runner_windows"], want["runner_macos"] = "windows-latest", "macos-15"
@@ -234,14 +322,14 @@ func TestForkBuildVerifyKeepsBranchPushAndDispatchCoverage(t *testing.T) {
 	wf := parseWorkflow(t, ".github/workflows/fork-verify.yml")
 	job := wf.Jobs["verify"]
 	for _, event := range []string{"push", "workflow_dispatch"} {
-		for _, runner := range []string{"", "example-build"} {
+		for _, runner := range []string{"", "example-build", "ubuntu-24.04"} {
 			ctx := map[string]any{"github.repository": "example/gascity", "github.repository_owner_id": "31337", "github.event_name": event, "vars.CI_RUNNER": runner}
 			if got, err := evalGHExprTyped(job.If, ctx); err != nil || !ghTruthy(got) {
 				t.Errorf("%s with CI_RUNNER=%q skips WIP verification: %v", event, runner, err)
 			}
 			want := runner
 			if want == "" {
-				want = "ubuntu-latest"
+				want = "ubuntu-24.04"
 			}
 			if got := interpolateGHTyped(t, job.RunsOn, ctx); got != want {
 				t.Errorf("%s runner %q, want %q", event, got, want)
@@ -850,9 +938,9 @@ func TestBazelMultiLaneWorkflowShape(t *testing.T) {
 	// lane's client-side loading and analysis is CPU-bound (ga-vnycm2.8:
 	// 23-34 s on 4 vCPU, 15-19 s on 8), and every other mode executes here,
 	// or may (a fork lane's fallback to the read-only cache). A fork
-	// repository's own CI has no Blacksmith: ubuntu-latest
+	// repository's own CI has no Blacksmith: ubuntu-24.04
 	// (TestBazelForkRepositoryFromEventContext).
-	if want := "${{ github.repository_owner_id != '" + gastownhallOwnerID + "' && ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-latest') || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}"; lane.RunsOn != want {
+	if want := "${{ github.repository_owner_id != '" + gastownhallOwnerID + "' && ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04') || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}"; lane.RunsOn != want {
 		t.Errorf("lane runs-on = %q, want %q", lane.RunsOn, want)
 	}
 
@@ -1429,7 +1517,7 @@ var forkRepoEventCases = []struct {
 // whatever its owner's name, and gastownhall's own runs stay upstream after
 // an org rename (the owner's id decides). Upstream, every job runs on
 // Blacksmith; in a fork (no Blacksmith), every job that can run in mode
-// local runs on ubuntu-latest, or it would queue for a day and never start.
+// local runs on ubuntu-24.04, or it would queue for a day and never start.
 func TestBazelForkRepositoryFromEventContext(t *testing.T) {
 	wf := readMultiLaneWorkflow(t)
 	decide := multiLaneRBEStep(t, wf, "decide")
@@ -1444,7 +1532,7 @@ func TestBazelForkRepositoryFromEventContext(t *testing.T) {
 		t.Fatal("review-formulas.yml gate job has no mode step")
 	}
 	for _, c := range forkRepoEventCases {
-		for _, forkRunner := range []string{"", "example-build"} {
+		for _, forkRunner := range []string{"", "example-build", "ubuntu-24.04"} {
 			ctx := ghEventContext(t, c.github, c.event, c.extra)
 			// Also set this upstream: a fork opt-in must never change canonical runners.
 			ctx["vars.CI_RUNNER"] = forkRunner
@@ -1491,7 +1579,7 @@ func TestBazelForkRepositoryFromEventContext(t *testing.T) {
 					}
 					wantForkRunner := forkRunner
 					if wantForkRunner == "" {
-						wantForkRunner = "ubuntu-latest"
+						wantForkRunner = "ubuntu-24.04"
 					}
 					if !c.upstream && got != wantForkRunner {
 						t.Errorf("%s: job %s (lane %s) runs-on %q in mode %s, want configured fork build runner", c.name, id, lane, got, mode)

@@ -95,10 +95,11 @@ restates it and runs each shard through the real script).
 ## Fork CI runner routing
 
 `CI_RUNNER` opts a fork into its own Linux build runners. The canonical owner
-ID keeps upstream routing unchanged; an unset variable keeps other forks'
-behavior unchanged. External pull request and explicit dispatch source stays on
-standard hosted runners under the configured workflow. Opted-in fork policy runs
-inline without checking out or executing PR-controlled files. Workflow YAML itself
+ID keeps upstream routing unchanged. External pull requests and explicit dispatch
+sources stay on standard hosted runners under the configured workflow. Linux
+hosted fallbacks use `ubuntu-24.04` to match the pinned LLVM/libxml2/ICU runtime;
+never use the moving `ubuntu-latest` image for those fork paths. Opted-in fork
+policy runs inline without checking out or executing PR-controlled files. Workflow YAML itself
 is mutable, so this routing is not a security boundary: shared build runners need
 verified infrastructure isolation or trusted-workflow restrictions before use by
 public forks. Never route build jobs through a release runner variable

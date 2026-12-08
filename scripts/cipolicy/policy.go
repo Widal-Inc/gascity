@@ -347,7 +347,9 @@ const (
 	// gate dependencies, native checks, permissions, and upstream behavior remain.
 	// Fork runner outputs come from inline workflow code without a PR checkout;
 	// the checkout/script policy remains active for upstream and non-opted forks.
-	expectedCIExecutionHash     = "2554ec126b55f4119351850110baafba24e0c3e06efe5bbbee6e25e01780e543"
+	// Fork external-source Linux fallback is pinned to Ubuntu 24.04 in the
+	// bootstrap and inline policy; no commands, gates or permissions change.
+	expectedCIExecutionHash     = "c517a02c1fc29a00150bc8521f84f7e38905861b5cc030ba5bf098ed79f80eba"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (round3 review,
 	// completeness) one new job, beads-proxied-perf: ubuntu-latest,

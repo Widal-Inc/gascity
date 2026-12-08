@@ -36,6 +36,10 @@ class RunnerPolicyTests(unittest.TestCase):
             macos_runner="example-macos", trusted_source=False,
         )
         self.assertEqual(runners, runner_policy.GITHUB_RUNNERS)
+        for size in (2, 8, 16, 32):
+            self.assertEqual(runners[f"runner_{size}vcpu"], "ubuntu-24.04")
+        self.assertEqual(runners["runner_windows"], "windows-latest")
+        self.assertEqual(runners["runner_macos"], "macos-15")
 
     def test_native_checks_use_standard_hosted_fallback(self) -> None:
         _, _, runners = runner_policy.select_runners(

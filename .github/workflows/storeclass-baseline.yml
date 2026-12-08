@@ -69,7 +69,7 @@ concurrency:
 jobs:
   runner-policy:
     name: Runner policy
-    runs-on: ${{ (github.repository_owner_id == '255961667' || vars.CI_RUNNER == '') && 'blacksmith-2vcpu-ubuntu-2404' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ (github.repository_owner_id == '255961667' || vars.CI_RUNNER == '') && 'blacksmith-2vcpu-ubuntu-2404' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     outputs:
       use_blacksmith: ${{ steps.fork-policy.outputs.use_blacksmith || steps.policy.outputs.use_blacksmith }}
       reason: ${{ steps.fork-policy.outputs.reason || steps.policy.outputs.reason }}
@@ -99,7 +99,7 @@ jobs:
         id: fork-policy
         if: ${{ github.repository_owner_id != '255961667' && vars.CI_RUNNER != '' }}
         env:
-          LINUX_RUNNER: ${{ ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_RUNNER || 'ubuntu-latest' }}
+          LINUX_RUNNER: ${{ ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_RUNNER || 'ubuntu-24.04' }}
           WINDOWS_RUNNER: ${{ ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_WINDOWS_RUNNER || 'windows-latest' }}
           MACOS_RUNNER: ${{ ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_MACOS_RUNNER || 'macos-15' }}
         run: |
