@@ -272,8 +272,8 @@ func TestAdvisoryProbesRouteOnCIPathFilters(t *testing.T) {
 	if !ok {
 		t.Fatalf("%s has no route job", advisoryProbesWorkflowFile)
 	}
-	if len(route.Needs) != 0 || route.If != "" {
-		t.Errorf("route needs %v, if %q; want an unconditional first job", route.Needs, route.If)
+	if len(route.Needs) != 0 || route.If != "${{ github.repository_owner_id == '255961667' || vars.CI_RUNNER == '' }}" {
+		t.Errorf("route needs %v, if %q; want the first job with fork maintenance opt-out", route.Needs, route.If)
 	}
 	if got, want := route.RunsOn, ci.Jobs["runner-policy"].RunsOn; got != want {
 		t.Errorf("route runs-on %q, want ci.yml runner-policy's %q", got, want)

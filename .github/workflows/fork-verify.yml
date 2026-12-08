@@ -23,7 +23,7 @@ jobs:
     # Canonical PR branches already run the complete Blacksmith CI graph.
     # This lightweight fallback exists only for forks that cannot use those
     # runners or repository secrets.
-    if: ${{ github.repository != 'gastownhall/gascity' }}
+    if: ${{ github.repository != 'gastownhall/gascity' && vars.CI_RUNNER == '' }}
     runs-on: ubuntu-latest
     env:
       DOLT_VERSION: "2.6.0"

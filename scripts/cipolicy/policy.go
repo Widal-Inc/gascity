@@ -343,7 +343,9 @@ const (
 	// both join the needs of Check and CI / required, whose allow_skipped is
 	// unchanged. Reviewed delta: two jobs and four needs entries; no new
 	// trigger or permission.
-	expectedCIExecutionHash     = "2c0db5f4a5ba7390f63fccfcee565f6936801bee8f51f2f2ebae8c75688ed5f4"
+	// Fork CI opt-in changes runner routing/maintenance guards only; test commands,
+	// gate dependencies, native checks, permissions, and upstream behavior remain.
+	expectedCIExecutionHash     = "c0487b0d228f3d615856adaccb0fe05b88d333e1609734cf5d69682e38234866"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (round3 review,
 	// completeness) one new job, beads-proxied-perf: ubuntu-latest,
@@ -387,7 +389,9 @@ const (
 	// needs every other Nightly job, one python3 step fed by a dedicated
 	// needs.<job>.result env var per dependency that fails closed on anything
 	// but "success"; no new trigger, permission or secret.
-	expectedNightlyExecutionHash = "adfd68dfb5d2c4285bb6cf2ecf5a81ea1446fa54e2bf2a39aa5dd4e4581153cf"
+	// Fork CI opt-in changes runner routing/maintenance guards only; test commands,
+	// gate dependencies, native checks, permissions, and upstream behavior remain.
+	expectedNightlyExecutionHash = "fa9f01910ebd57fab34f87a3d06762ba0f74a9c22ce8d5df90d487e3eee943d7"
 	// Setup action: reviewed delta (Go module fetch resilience) is setup-go
 	// `cache: false` and one step right after it,
 	// `uses: ./.github/actions/go-mod-download`. Then the claude-version

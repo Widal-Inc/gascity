@@ -36,6 +36,7 @@ jobs:
   # Decides fresh-test-results. Fails safe: anything it cannot read (no canary
   # run yet, an expired artifact, an API error) means fresh.
   decide:
+    if: ${{ github.repository_owner_id == '255961667' || vars.CI_RUNNER == '' }}
     name: fresh on host drift
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -88,7 +89,7 @@ jobs:
     needs: decide
     # A failed or cancelled decide job never skips the nightly: its empty
     # output is "not false", so the run is fresh (fail open, the safe side).
-    if: ${{ !cancelled() }}
+    if: ${{ (github.repository_owner_id == '255961667' || vars.CI_RUNNER == '') && (!cancelled()) }}
     # A called workflow's jobs get at most the caller job's token
     # permissions: bazel.yml's rbe job dispatches the worker pool (actions:
     # write), its lanes read worker-env drift issues (issues: read), and its

@@ -54,7 +54,7 @@ env:
 jobs:
   runner-policy:
     name: Runner policy
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ (github.repository_owner_id == '255961667' || vars.CI_RUNNER == '') && 'blacksmith-2vcpu-ubuntu-2404' || ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && vars.CI_RUNNER || 'ubuntu-latest' }}
     outputs:
       use_blacksmith: ${{ steps.policy.outputs.use_blacksmith }}
       reason: ${{ steps.policy.outputs.reason }}
@@ -69,6 +69,10 @@ jobs:
         id: policy
         env:
           EVENT_NAME: ${{ github.event_name }}
+          CI_RUNNER: ${{ vars.CI_RUNNER }}
+          CI_WINDOWS_RUNNER: ${{ vars.CI_WINDOWS_RUNNER }}
+          CI_MACOS_RUNNER: ${{ vars.CI_MACOS_RUNNER }}
+          TRUSTED_SOURCE: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: |
           python3 .github/workflows/scripts/runner_policy.py

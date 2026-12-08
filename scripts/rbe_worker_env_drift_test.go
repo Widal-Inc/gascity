@@ -675,7 +675,7 @@ func TestRBEWorkerEnvCanaryWorkflow(t *testing.T) {
 	}
 	checkDriftUpload(t, rbeWorkerEnvCanary, measure, i, "failure()")
 	report := wf.Jobs["report"]
-	if report.If != "!cancelled() && needs.measure.result != 'skipped'" { //nolint:misspell // GitHub Actions spells it cancelled()
+	if report.If != "${{ (github.repository_owner_id == '255961667' || vars.CI_RUNNER == '') && (!cancelled() && needs.measure.result != 'skipped') }}" { //nolint:misspell // GitHub Actions spells it cancelled()
 		t.Errorf("report if %q", report.If)
 	}
 	checkDriftReportJob(t, rbeWorkerEnvCanary, report, "measure")

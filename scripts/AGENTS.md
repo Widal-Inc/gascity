@@ -91,3 +91,15 @@ lines only; a new integration-only test file costs one sorted record line.
 The shard rule is `i % shard_total == shard_index - 1` in
 `scripts/test-go-test-shard` (`TestRuntimeTmuxIntegrationShardUsesCheckedManifestOnLinux`
 restates it and runs each shard through the real script).
+
+## Fork CI runner routing
+
+`CI_RUNNER` opts a fork into its own Linux build runners. The canonical owner
+ID keeps upstream routing unchanged; an unset variable keeps other forks'
+behavior unchanged. External pull request and explicit dispatch source stays on
+standard hosted runners. Never route build jobs through a release runner variable
+or grant a release runner group to a fork. Native Windows and macOS checks keep
+separate optional runner variables and standard hosted fallbacks. Preserve every
+required gate and its failure behavior when changing routing or concurrency.
+The event-based workflow tests in `scripts/` and `ci_runner_policy_test` cover
+these boundaries. Inherited upstream maintenance is gated out of opted-in forks.

@@ -43,6 +43,91 @@ var setupBazelBeadsDigests = map[string]string{
 	"write-bazelrc.sh":   "ffd2f3ebca5a449e12db342c143b9d082cd1d3d5ab7abc8fac84475d5ed56550",
 }
 
+func TestForkBuildRunnersKeepExternalSourceHosted(t *testing.T) {
+	for _, file := range []string{"ci.yml", "codeql.yml", "container-scan.yml", "govulncheck.yml", "mac-regression.yml", "review-formulas.yml", "security-scan.yml", "storeclass-baseline.yml", "bazel.yml"} {
+		wf := parseWorkflow(t, ".github/workflows/"+file)
+		id := "runner-policy"
+		if file == "bazel.yml" {
+			id = "rbe"
+		}
+		job := wf.Jobs[id]
+		for _, upstream := range []bool{false, true} {
+			for _, configured := range []bool{false, true} {
+				for _, external := range []bool{false, true} {
+					ctx := map[string]any{
+						"github.repository_owner_id": "31337", "github.repository": "example/gascity",
+						"github.event_name": "pull_request", "github.event.pull_request.head.repo.full_name": "example/gascity", "vars.CI_RUNNER": "",
+					}
+					if upstream {
+						ctx["github.repository_owner_id"] = gastownhallOwnerID
+					}
+					if configured {
+						ctx["vars.CI_RUNNER"] = "example-build"
+					}
+					if external {
+						ctx["github.event.pull_request.head.repo.full_name"] = "external/gascity"
+					}
+					want := "blacksmith-2vcpu-ubuntu-2404"
+					if !upstream && (configured || file == "bazel.yml") {
+						want = "ubuntu-latest"
+						if configured && !external {
+							want = "example-build"
+						}
+					}
+					if got := interpolateGHTyped(t, job.RunsOn, ctx); got != want {
+						t.Errorf("%s upstream=%v configured=%v external=%v: bootstrap %q, want %q", file, upstream, configured, external, got, want)
+					}
+					for _, step := range job.Steps {
+						if step.ID != "policy" {
+							continue
+						}
+						got := interpolateGHTyped(t, step.Env["TRUSTED_SOURCE"], ctx)
+						if got != strconv.FormatBool(!external) {
+							t.Errorf("%s: TRUSTED_SOURCE=%q for external=%v", file, got, external)
+						}
+					}
+				}
+			}
+		}
+		if file == "mac-regression.yml" || file == "review-formulas.yml" {
+			ctx := map[string]any{"github.repository_owner_id": "31337", "github.repository": "example/gascity", "github.event_name": "workflow_dispatch", "vars.CI_RUNNER": "example-build", "inputs.head_repo": "external/gascity"}
+			if got := interpolateGHTyped(t, job.RunsOn, ctx); got != "ubuntu-latest" {
+				t.Errorf("%s: external dispatch runner %q", file, got)
+			}
+		}
+	}
+}
+
+func TestForkBuildOptInSkipsInheritedMaintenance(t *testing.T) {
+	roots := map[string][]string{
+		"advisory-probes.yml": {"route"}, "bazel-nightly.yml": {"decide", "bazel"},
+		"close-stale-needs.yml": {"close-needs-info"}, "homebrew-tap-smoke.yml": {"tap-smoke"},
+		"nightly.yml":               {"tier-b", "tier-c", "beads-proxied-perf", "bundled-pack-pins", "waiver-clock", "nightly-summary"},
+		"rbe-worker-env-canary.yml": {"measure", "report"}, "scorecard.yml": {"analysis"},
+	}
+	for file, ids := range roots {
+		var wf struct {
+			Jobs map[string]struct {
+				If string `yaml:"if"`
+			} `yaml:"jobs"`
+		}
+		if err := yaml.Unmarshal([]byte(readFile(t, repoRoot(t), ".github/workflows/"+file)), &wf); err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range ids {
+			job, ok := wf.Jobs[id]
+			if !ok {
+				t.Fatalf("%s: missing job %s", file, id)
+			}
+			ctx := map[string]any{"github.repository_owner_id": "31337", "vars.CI_RUNNER": "example-build", "github.event_name": "schedule"}
+			got, err := evalGHExprTyped(strings.ReplaceAll(job.If, "format('refs/heads/{0}', github.event.repository.default_branch)", "'refs/heads/main'"), ctx)
+			if err != nil || ghTruthy(got) {
+				t.Errorf("%s/%s: inherited job starts on opted-in fork: %v (%v)", file, id, got, err)
+			}
+		}
+	}
+}
+
 func TestSetupBazelIsBeadsByteCopy(t *testing.T) {
 	root := repoRoot(t)
 	for name, want := range setupBazelBeadsDigests {
@@ -317,7 +402,7 @@ func TestBazelMultiLaneWorkflowTriggersAndPermissions(t *testing.T) {
 	// replaced while pending by the next push. The prefix is a literal
 	// (under workflow_call github.workflow is the caller's name).
 	wantConcurrency := map[string]string{
-		"group":              multiLaneConcurrencyPrefix + "${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'merge_group' && github.ref || github.run_id }}",
+		"group":              multiLaneConcurrencyPrefix + "${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.event_name == 'merge_group' && github.ref || github.repository_owner_id != '255961667' && vars.CI_RUNNER && github.ref || github.run_id }}",
 		"cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
 	}
 	if !reflect.DeepEqual(wf.Concurrency, wantConcurrency) {
@@ -607,7 +692,7 @@ func TestBazelMultiLaneWorkflowShape(t *testing.T) {
 	// or may (a fork lane's fallback to the read-only cache). A fork
 	// repository's own CI has no Blacksmith: ubuntu-latest
 	// (TestBazelForkRepositoryFromEventContext).
-	if want := "${{ github.repository_owner_id != '" + gastownhallOwnerID + "' && 'ubuntu-latest' || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}"; lane.RunsOn != want {
+	if want := "${{ github.repository_owner_id != '" + gastownhallOwnerID + "' && ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-latest') || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}"; lane.RunsOn != want {
 		t.Errorf("lane runs-on = %q, want %q", lane.RunsOn, want)
 	}
 
@@ -1199,67 +1284,75 @@ func TestBazelForkRepositoryFromEventContext(t *testing.T) {
 		t.Fatal("review-formulas.yml gate job has no mode step")
 	}
 	for _, c := range forkRepoEventCases {
-		ctx := ghEventContext(t, c.github, c.event, c.extra)
-		repo := c.github["repository"].(string)
+		for _, forkRunner := range []string{"", "example-build"} {
+			ctx := ghEventContext(t, c.github, c.event, c.extra)
+			// Also set this upstream: a fork opt-in must never change canonical runners.
+			ctx["vars.CI_RUNNER"] = forkRunner
+			repo := c.github["repository"].(string)
 
-		env := map[string]string{"BAZEL_TEST_MINT": "ro", "GITHUB_REPOSITORY": repo}
-		for k, v := range decide.Env {
-			env[k] = interpolateGHTyped(t, v, ctx)
-		}
-		mode, _, summary, curlLog, err := multiLaneDecideFull(t, decide.Run, env)
-		if err != nil {
-			t.Errorf("%s: decide failed: %v", c.name, err)
-			continue
-		}
-		if mode != c.mode {
-			t.Errorf("%s: mode %q, want %q (decide env %v)", c.name, mode, c.mode, env)
-		}
-		if said := strings.Contains(summary, "Fork repository's own CI ("+repo+")"); said == c.upstream {
-			t.Errorf("%s: summary %q; want the fork-repository line exactly outside gastownhall", c.name, summary)
-		}
-		if !c.upstream && curlLog != "" {
-			t.Errorf("%s: a fork repository's own CI asked the mint: %q", c.name, curlLog)
-		}
-
-		// Runners, with the jobs' ifs evaluated in the decided mode.
-		jobCtx := maps.Clone(ctx)
-		maps.Copy(jobCtx, map[string]any{
-			"needs.rbe.outputs.mode": mode, "needs.rbe.outputs.lanes": `["unit"]`,
-			"needs.rbe.outputs.rrc": "off", "needs.rbe.result": "success",
-		})
-		for _, id := range slices.Sorted(maps.Keys(wf.Jobs)) {
-			job := wf.Jobs[id]
-			if v, err := evalGHExprTyped(job.If, jobCtx); job.If != "" && (err != nil || !ghTruthy(v)) {
-				if err != nil {
-					t.Errorf("%s: job %s if %q: %v", c.name, id, job.If, err)
-				}
-				continue // never starts in this run: needs no runner
+			env := map[string]string{"BAZEL_TEST_MINT": "ro", "GITHUB_REPOSITORY": repo}
+			for k, v := range decide.Env {
+				env[k] = interpolateGHTyped(t, v, ctx)
 			}
-			for _, lane := range []string{"unit", "acceptance", "integration-smoke"} {
-				jobCtx["matrix.lane"] = lane
-				got := interpolateGHTyped(t, job.RunsOn, jobCtx)
-				if c.upstream && !strings.HasPrefix(got, "blacksmith-") {
-					t.Errorf("%s: job %s (lane %s) runs-on %q, want a Blacksmith label upstream", c.name, id, lane, got)
+			mode, _, summary, curlLog, err := multiLaneDecideFull(t, decide.Run, env)
+			if err != nil {
+				t.Errorf("%s: decide failed: %v", c.name, err)
+				continue
+			}
+			if mode != c.mode {
+				t.Errorf("%s: mode %q, want %q (decide env %v)", c.name, mode, c.mode, env)
+			}
+			if said := strings.Contains(summary, "Fork repository's own CI ("+repo+")"); said == c.upstream {
+				t.Errorf("%s: summary %q; want the fork-repository line exactly outside gastownhall", c.name, summary)
+			}
+			if !c.upstream && curlLog != "" {
+				t.Errorf("%s: a fork repository's own CI asked the mint: %q", c.name, curlLog)
+			}
+
+			// Runners, with the jobs' ifs evaluated in the decided mode.
+			jobCtx := maps.Clone(ctx)
+			maps.Copy(jobCtx, map[string]any{
+				"needs.rbe.outputs.mode": mode, "needs.rbe.outputs.lanes": `["unit"]`,
+				"needs.rbe.outputs.rrc": "off", "needs.rbe.result": "success",
+			})
+			for _, id := range slices.Sorted(maps.Keys(wf.Jobs)) {
+				job := wf.Jobs[id]
+				if v, err := evalGHExprTyped(job.If, jobCtx); job.If != "" && (err != nil || !ghTruthy(v)) {
+					if err != nil {
+						t.Errorf("%s: job %s if %q: %v", c.name, id, job.If, err)
+					}
+					continue // never starts in this run: needs no runner
 				}
-				if !c.upstream && got != "ubuntu-latest" {
-					t.Errorf("%s: job %s (lane %s) runs-on %q in mode %s, want ubuntu-latest (no Blacksmith in a fork)", c.name, id, lane, got, mode)
+				for _, lane := range []string{"unit", "acceptance", "integration-smoke"} {
+					jobCtx["matrix.lane"] = lane
+					got := interpolateGHTyped(t, job.RunsOn, jobCtx)
+					if c.upstream && !strings.HasPrefix(got, "blacksmith-") {
+						t.Errorf("%s: job %s (lane %s) runs-on %q, want a Blacksmith label upstream", c.name, id, lane, got)
+					}
+					wantForkRunner := forkRunner
+					if wantForkRunner == "" {
+						wantForkRunner = "ubuntu-latest"
+					}
+					if !c.upstream && got != wantForkRunner {
+						t.Errorf("%s: job %s (lane %s) runs-on %q in mode %s, want configured fork build runner", c.name, id, lane, got, mode)
+					}
 				}
 			}
-		}
 
-		// review-formulas.yml decides alike.
-		dir := t.TempDir()
-		output := filepath.Join(dir, "output")
-		rfEnv := map[string]string{"GITHUB_OUTPUT": output, "GITHUB_STEP_SUMMARY": filepath.Join(dir, "summary")}
-		for k, v := range rfMode.Env {
-			rfEnv[k] = interpolateGHTyped(t, v, ctx)
-		}
-		if out, err := runWorkflowStepScript(t, dir, rfMode.Run, rfEnv); err != nil {
-			t.Errorf("%s: review-formulas mode step: %v\n%s", c.name, err, out)
-			continue
-		}
-		if got, _ := readStepOutput(t, output, "mode"); got != c.rfMode {
-			t.Errorf("%s: review-formulas mode %q, want %q (env %v)", c.name, got, c.rfMode, rfEnv)
+			// review-formulas.yml decides alike.
+			dir := t.TempDir()
+			output := filepath.Join(dir, "output")
+			rfEnv := map[string]string{"GITHUB_OUTPUT": output, "GITHUB_STEP_SUMMARY": filepath.Join(dir, "summary")}
+			for k, v := range rfMode.Env {
+				rfEnv[k] = interpolateGHTyped(t, v, ctx)
+			}
+			if out, err := runWorkflowStepScript(t, dir, rfMode.Run, rfEnv); err != nil {
+				t.Errorf("%s: review-formulas mode step: %v\n%s", c.name, err, out)
+				continue
+			}
+			if got, _ := readStepOutput(t, output, "mode"); got != c.rfMode {
+				t.Errorf("%s: review-formulas mode %q, want %q (env %v)", c.name, got, c.rfMode, rfEnv)
+			}
 		}
 	}
 }

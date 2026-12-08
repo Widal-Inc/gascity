@@ -49,16 +49,26 @@ def select_runners(
     allowlist: set[str],
     *,
     force_blacksmith: bool = False,
+    repository_owner_id: str = "255961667",
+    ci_runner: str = "",
+    windows_runner: str = "",
+    macos_runner: str = "",
+    trusted_source: bool = False,
 ) -> tuple[bool, str, dict[str, str]]:
     """Return whether to use Blacksmith, the reason, and runner labels.
 
-    Blacksmith for every event and author: Blacksmith donates compute to this
-    OSS repository, and GitHub-hosted jobs queue behind the organisation's
-    concurrent-job cap (fork and push jobs waited p90 4-9 minutes on
-    2026-10-02/03, Blacksmith jobs 7-9 seconds). The arguments stay for the
-    callers and tests; the allowlist no longer selects runners.
+    A fork opts in with CI_RUNNER. Its Linux label is independent of native
+    Windows/macOS labels, which fall back to standard GitHub-hosted runners.
+    Canonical upstream and forks without that opt-in keep the existing policy.
     """
     del event_name, author, allowlist, force_blacksmith
+    if repository_owner_id != "255961667" and ci_runner:
+        if not trusted_source:
+            return False, "Fork external source on standard GitHub-hosted runners", GITHUB_RUNNERS
+        runners = {name: ci_runner for name in BLACKSMITH_RUNNERS}
+        runners["runner_windows"] = windows_runner or GITHUB_RUNNERS["runner_windows"]
+        runners["runner_macos"] = macos_runner or GITHUB_RUNNERS["runner_macos"]
+        return False, "Fork self-hosted build runners (CI_RUNNER)", runners
     return True, "Blacksmith for every event (OSS repository)", BLACKSMITH_RUNNERS
 
 
@@ -77,7 +87,7 @@ def append_summary(use_blacksmith: bool, reason: str, event_name: str, author: s
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary_path:
         return
-    backend = "Blacksmith" if use_blacksmith else "GitHub-hosted"
+    backend = "Blacksmith" if use_blacksmith else reason
     with open(summary_path, "a", encoding="utf-8") as summary:
         summary.write("## Runner policy\n\n")
         summary.write(f"- backend: `{backend}`\n")
@@ -96,6 +106,11 @@ def main() -> None:
         author,
         load_allowlist(),
         force_blacksmith=force_blacksmith,
+        repository_owner_id=os.environ.get("GITHUB_REPOSITORY_OWNER_ID", ""),
+        ci_runner=os.environ.get("CI_RUNNER", "").strip(),
+        windows_runner=os.environ.get("CI_WINDOWS_RUNNER", "").strip(),
+        macos_runner=os.environ.get("CI_MACOS_RUNNER", "").strip(),
+        trusted_source=os.environ.get("TRUSTED_SOURCE", "") == "true",
     )
     append_outputs(use_blacksmith, reason, runners)
     append_summary(use_blacksmith, reason, event_name, author)

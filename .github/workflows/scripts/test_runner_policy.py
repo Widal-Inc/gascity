@@ -6,6 +6,53 @@ import runner_policy
 
 
 class RunnerPolicyTests(unittest.TestCase):
+    def test_fork_linux_jobs_use_configured_build_runner(self) -> None:
+        for event in ("push", "pull_request", "workflow_call", "workflow_dispatch"):
+            with self.subTest(event=event):
+                blacksmith, reason, runners = runner_policy.select_runners(
+                    event, "contributor", set(), repository_owner_id="12345",
+                    ci_runner="example-build", windows_runner="example-windows",
+                    macos_runner="example-macos", trusted_source=True, force_blacksmith=True,
+                )
+                self.assertFalse(blacksmith)
+                self.assertIn("self-hosted", reason)
+                for size in (2, 8, 16, 32):
+                    self.assertEqual(runners[f"runner_{size}vcpu"], "example-build")
+                # Linux build runners cannot execute native platform checks.
+                self.assertEqual(runners["runner_windows"], "example-windows")
+                self.assertEqual(runners["runner_macos"], "example-macos")
+
+    def test_fork_without_opt_in_keeps_existing_policy(self) -> None:
+        blacksmith, _, runners = runner_policy.select_runners(
+            "pull_request", "contributor", set(), repository_owner_id="12345",
+        )
+        self.assertTrue(blacksmith)
+        self.assertEqual(runners, runner_policy.BLACKSMITH_RUNNERS)
+
+    def test_external_source_uses_hosted_runners(self) -> None:
+        _, _, runners = runner_policy.select_runners(
+            "pull_request", "contributor", set(), repository_owner_id="12345",
+            ci_runner="example-build", windows_runner="example-windows",
+            macos_runner="example-macos", trusted_source=False,
+        )
+        self.assertEqual(runners, runner_policy.GITHUB_RUNNERS)
+
+    def test_native_checks_use_standard_hosted_fallback(self) -> None:
+        _, _, runners = runner_policy.select_runners(
+            "push", "contributor", set(), repository_owner_id="12345",
+            ci_runner="example-build", trusted_source=True,
+        )
+        self.assertEqual(runners["runner_windows"], "windows-latest")
+        self.assertEqual(runners["runner_macos"], "macos-15")
+
+    def test_canonical_repository_ignores_fork_runner_variable(self) -> None:
+        blacksmith, _, runners = runner_policy.select_runners(
+            "pull_request", "contributor", set(), repository_owner_id="255961667",
+            ci_runner="example-build",
+        )
+        self.assertTrue(blacksmith)
+        self.assertEqual(runners, runner_policy.BLACKSMITH_RUNNERS)
+
     def test_load_allowlist_ignores_comments_and_case_normalizes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "allowlist.txt"
