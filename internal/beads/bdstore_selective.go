@@ -103,14 +103,24 @@ func (s *BdStore) readyOutput(q ReadyQuery, includeEphemeral bool) ([]byte, erro
 	}
 }
 
+// Leave room for the other flags and environment on platforms with small
+// command-line limits. Larger unions retain the legacy client-side ID filter.
+const bdListIDArgumentLimit = 8 * 1024
+
 // bd list --id is a comma-separated string, trimmed and deduplicated by bd.
-// If an input cannot survive that grammar, keep the entire union residual.
+// If an input cannot survive that grammar or fit one argument, keep the entire
+// union residual rather than truncating the requested IDs.
 func bdListIDsPushable(ids []string) bool {
 	if len(ids) == 0 {
 		return false
 	}
+	size := len(ids) - 1
 	for _, id := range ids {
 		if id == "" || strings.TrimSpace(id) != id || strings.ContainsAny(id, ",\x00") {
+			return false
+		}
+		size += len(id)
+		if size > bdListIDArgumentLimit {
 			return false
 		}
 	}

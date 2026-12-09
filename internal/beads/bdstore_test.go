@@ -3609,6 +3609,23 @@ func TestBdStoreListSelectiveIDsOlderBackend(t *testing.T) {
 	}
 }
 
+func TestBdStoreListSelectiveIDsPreservesUnsupportedSpellings(t *testing.T) {
+	for _, id := range []string{"bd,comma", " bd-space ", "bd-" + strings.Repeat("x", 16*1024), "bd-\x00-null"} {
+		t.Run(fmt.Sprint(len(id)), func(t *testing.T) {
+			store := beads.NewBdStore(t.TempDir(), func(_, _ string, args ...string) ([]byte, error) {
+				if slices.Contains(args, "--id") {
+					t.Fatal("ID that cannot travel verbatim was pushed")
+				}
+				return json.Marshal([]map[string]string{{"id": id, "status": "open"}})
+			})
+			got, err := store.List(beads.ListQuery{IDs: []string{id}, Limit: 1})
+			if err != nil || len(got) != 1 || got[0].ID != id {
+				t.Fatalf("residual ID read failed: %v, %v", got, err)
+			}
+		})
+	}
+}
+
 func TestBdStoreScopedReadStateKeepsWitnessAndContradictions(t *testing.T) {
 	dir := t.TempDir()
 	row := `[{"id":"bd-work","status":"open","issue_type":"task","dependencies":[{"issue_id":"bd-work","depends_on_id":"bd-blocker","type":"blocks"}]}]`
