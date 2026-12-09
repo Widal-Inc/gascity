@@ -250,6 +250,12 @@ func newConditionalIntegrationRunnerAs(t *testing.T, scopeDir, actor string) bea
 	}
 	env["BEADS_DIR"] = filepath.Join(scopeDir, ".beads")
 	env["BEADS_DOLT_AUTO_START"] = "0"
+	if pinned := os.Getenv("GC_ACCEPTANCE_BD_BIN"); pinned != "" {
+		if !filepath.IsAbs(pinned) {
+			t.Fatal("GC_ACCEPTANCE_BD_BIN must name an absolute bd binary path")
+		}
+		env["BD_BIN"] = pinned
+	}
 	if actor != "" {
 		env["BEADS_ACTOR"] = actor
 	}
