@@ -385,13 +385,11 @@ func WithBdStoreNoticeSink(w io.Writer) BdStoreOption {
 // readyReadIsWholeFrontier reports whether a Ready query asks bd for the whole
 // frontier rather than one agent's slice of it.
 //
-// bdReadyArgs sends exactly one selector — --assignee — so an empty answer to
-// any other Ready query is an answer about this store's whole ready set. An
-// assignee-scoped one is not: "nothing is ready for THIS agent" is the steady
-// state of a healthy city and the single largest source of empty Ready results
-// in the fleet.
+// Assignee, unassigned and metadata equality queries select a slice of the
+// frontier. An empty answer to one of those reads says nothing about whether
+// the store can see its ledger.
 func readyReadIsWholeFrontier(q ReadyQuery) bool {
-	return strings.TrimSpace(q.Assignee) == ""
+	return strings.TrimSpace(q.Assignee) == "" && !q.Unassigned && len(q.MetadataEquals) == 0
 }
 
 // listReadIsWholeLedger reports whether a List query is an unfiltered scan of

@@ -21,7 +21,7 @@ import (
 // recovery would multiply exactly the load a read-storm mitigation exists
 // to bound. Skips the managed-retry wrapper for the same reason (gascity
 // ga-cdmx6x).
-func scopedBdStoreForCity(ctx context.Context, cityPath string) (*beads.BdStore, error) {
+func scopedBdStoreForCity(ctx context.Context, cityPath string, opts ...beads.BdStoreOption) (*beads.BdStore, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -33,11 +33,11 @@ func scopedBdStoreForCity(ctx context.Context, cityPath string) (*beads.BdStore,
 	if err != nil {
 		return nil, err
 	}
-	return beads.NewBdStore(cityPath, runner), nil
+	return beads.NewBdStore(cityPath, runner, opts...), nil
 }
 
 // scopedBdStoreForRig is scopedBdStoreForCity for a rig-scoped store.
-func scopedBdStoreForRig(ctx context.Context, cityPath string, cfg *config.City, rigDir string) (*beads.BdStore, error) {
+func scopedBdStoreForRig(ctx context.Context, cityPath string, cfg *config.City, rigDir string, opts ...beads.BdStoreOption) (*beads.BdStore, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -49,7 +49,7 @@ func scopedBdStoreForRig(ctx context.Context, cityPath string, cfg *config.City,
 	if err != nil {
 		return nil, err
 	}
-	return beads.NewBdStore(rigDir, runner), nil
+	return beads.NewBdStore(rigDir, runner, opts...), nil
 }
 
 func beadsCommandRunnerWithContextForHostedCity(ctx context.Context, cityPath string, env map[string]string) (beads.CommandRunner, error) {
@@ -184,9 +184,9 @@ func scopedStoreLike(ctx context.Context, cityPath string, cfg *config.City, exi
 	var scoped beads.Store
 	var err error
 	if samePath(dir, cityPath) {
-		scoped, err = scopedBdStoreForCity(ctx, cityPath)
+		scoped, err = scopedBdStoreForCity(ctx, cityPath, beads.WithBdStoreReadStateFrom(bs))
 	} else {
-		scoped, err = scopedBdStoreForRig(ctx, cityPath, cfg, dir)
+		scoped, err = scopedBdStoreForRig(ctx, cityPath, cfg, dir, beads.WithBdStoreReadStateFrom(bs))
 	}
 	if err != nil {
 		return nil, err
