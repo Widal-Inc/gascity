@@ -3632,7 +3632,13 @@ func TestBdStoreScopedReadStateKeepsWitnessAndContradictions(t *testing.T) {
 	witness := strings.Replace(row, `"dependencies":`, `"dependency_count":1,"dependencies":`, 1)
 	source := beads.NewBdStore(dir, func(_, _ string, args ...string) ([]byte, error) {
 		if args[0] == "list" {
+			if slices.Contains(args, "--status=closed") {
+				return []byte(`[{"id":"bd-blocker","status":"closed","metadata":{"gc.work_outcome":"blocked"}}]`), nil
+			}
 			return []byte(witness), nil
+		}
+		if args[0] == "query" {
+			return []byte(`[]`), nil
 		}
 		return []byte(row), nil
 	})
