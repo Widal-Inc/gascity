@@ -1995,16 +1995,22 @@ func workerHandleForNudgeTarget(target nudgeTarget, store beads.Store, sp runtim
 
 func workerObserveNudgeTarget(target nudgeTarget, store beads.Store, sp runtime.Provider) (worker.LiveObservation, error) {
 	programShadowDecideForTarget(target)
+	// The persisted record and the worker's live reload must use the same
+	// session-class store, including the runtime-name fallback.
+	sessStore := store
+	if store != nil {
+		sessStore = cliSessionStore(store, target.cfg, target.cityPath)
+	}
 	if target.sessionName != "" {
 		// The poller already knows its id. Reuse its current record when
 		// it still owns this runtime name instead of listing both session
 		// tiers to resolve that name again. Closed or renamed records keep
 		// the name lookup, and the worker observation still reloads the row.
 		var handle worker.Handle
-		if store != nil && target.sessionID != "" {
-			info, pr, err := sessionFrontDoor(store).GetPersistedResponse(target.sessionID)
+		if sessStore != nil && target.sessionID != "" {
+			info, pr, err := sessionFrontDoor(sessStore).GetPersistedResponse(target.sessionID)
 			if err == nil && !info.Closed && info.SessionName == target.sessionName {
-				factory, err := workerFactoryWithConfig(target.cityPath, store, sp, target.cfg)
+				factory, err := workerFactoryWithConfig(target.cityPath, sessStore, sp, target.cfg)
 				if err != nil {
 					return worker.LiveObservation{}, err
 				}
@@ -2019,7 +2025,7 @@ func workerObserveNudgeTarget(target nudgeTarget, store beads.Store, sp runtime.
 		if handle != nil {
 			obs, err = worker.ObserveHandle(context.Background(), handle)
 		} else {
-			obs, err = workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionName)
+			obs, err = workerObserveSessionTargetWithConfig(target.cityPath, sessStore, sp, target.cfg, target.sessionName)
 		}
 		if err != nil {
 			return worker.LiveObservation{}, err
@@ -2038,9 +2044,9 @@ func workerObserveNudgeTarget(target nudgeTarget, store beads.Store, sp runtime.
 		return obs, nil
 	}
 	if target.sessionID != "" {
-		return workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionID)
+		return workerObserveSessionTargetWithConfig(target.cityPath, sessStore, sp, target.cfg, target.sessionID)
 	}
-	return workerObserveSessionTargetWithConfig(target.cityPath, store, sp, target.cfg, target.sessionName)
+	return workerObserveSessionTargetWithConfig(target.cityPath, sessStore, sp, target.cfg, target.sessionName)
 }
 
 func nudgeTargetLiveGenerationMatches(target nudgeTarget, obs worker.LiveObservation, sp runtime.Provider) (bool, error) {
