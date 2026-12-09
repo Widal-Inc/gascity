@@ -51,3 +51,8 @@ Provider-owned direct BdStore subprocesses, including context-bound reads,
 must preserve inherited credential-helper inputs while removing inherited
 scope selectors. Agent and order subprocess environments retain their
 existing inherited-secret filtering.
+
+Request-scoped bd stores retain their backing store's dependency witness and
+observed read capabilities through `beads.WithBdStoreReadStateFrom`. Keep the
+request-bound runner and bead-policy wrapper. A scoped clone inherits only an
+observed mixed-tier capability; it must not start a background-context probe.
