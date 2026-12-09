@@ -19,3 +19,8 @@ that fresh row, never the stop plan's snapshot. Both paths share the live eviden
 check; a fresh claim read cannot replace a fresh session row. The
 execution-stalled fallback leaves marked claims to this release path, including
 claims it keeps.
+
+Request-scoped bd stores retain their backing store's dependency witness and
+observed read capabilities through `beads.WithBdStoreReadStateFrom`. Keep the
+request-bound runner and bead-policy wrapper. A scoped clone inherits only an
+observed mixed-tier capability; it must not start a background-context probe.

@@ -308,6 +308,38 @@ func TestScopedStoreLikePreservesBeadPolicyWrapper(t *testing.T) {
 	}
 }
 
+// A request clone must retain the shared store's dependency witness even when
+// its selective ready page has no dependency_count column to witness again.
+func TestScopedStoreLikePreservesReadyDependencyWitness(t *testing.T) {
+	cityDir := t.TempDir()
+	writeMinimalCityToml(t, cityDir)
+	binDir := t.TempDir()
+	writeExecutable(t, filepath.Join(binDir, "bd"), `#!/bin/sh
+case "$1" in
+ready) printf '%s\n' '[{"id":"bd-work","status":"open","issue_type":"task","dependencies":[{"issue_id":"bd-work","depends_on_id":"bd-blocker","type":"blocks"}]}]' ;;
+list) printf '%s\n' '[{"id":"bd-blocker","status":"closed","metadata":{"gc.work_outcome":"blocked"}}]' ;;
+query) printf '[]\n' ;;
+*) exit 23 ;;
+esac
+`)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	backing := beads.NewBdStore(cityDir, func(_, _ string, _ ...string) ([]byte, error) {
+		return []byte(`[{"id":"bd-work","status":"open","issue_type":"task","dependency_count":1,"dependencies":[{"issue_id":"bd-work","depends_on_id":"bd-blocker","type":"blocks"}]}]`), nil
+	})
+	if _, err := backing.List(beads.ListQuery{Type: "task"}); err != nil {
+		t.Fatal(err)
+	}
+	existing := wrapStoreWithBeadPolicies(beads.NewCachingStoreForTest(backing, nil), &config.City{})
+	scoped, err := scopedStoreLike(context.Background(), cityDir, &config.City{}, existing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := scoped.Ready()
+	if err != nil || len(got) != 0 {
+		t.Fatalf("scoped Ready = %v, %v; blocked-outcome dependency must veto work", got, err)
+	}
+}
+
 func TestScopedStoreLikeHonorsCanceledResolutionContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
