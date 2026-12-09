@@ -105,7 +105,7 @@ func (s *BdStore) readyOutput(q ReadyQuery, includeEphemeral bool) ([]byte, erro
 
 // Leave room for the other flags and environment on platforms with small
 // command-line limits. Larger unions retain the legacy client-side ID filter.
-const bdListIDArgumentLimit = 8 * 1024
+const bdIDArgumentLimit = 8 * 1024
 
 // bd list --id is a comma-separated string, trimmed and deduplicated by bd.
 // If an input cannot survive that grammar or fit one argument, keep the entire
@@ -120,20 +120,27 @@ func bdListIDsPushable(ids []string) bool {
 			return false
 		}
 		size += len(id)
-		if size > bdListIDArgumentLimit {
+		if size > bdIDArgumentLimit {
 			return false
 		}
 	}
 	return true
 }
 
-func bdQueryIDsPushable(ids []string) bool {
+// Each ID travels in its own query, but shares the argument with every other
+// DSL clause. If any complete expression cannot fit, keep the union residual
+// instead of fanning out repeated broad reads for its oversized members.
+func bdQueryIDsPushable(ids []string, clauses []string) bool {
+	if len(ids) == 0 {
+		return false
+	}
+	baseSize := len(strings.Join(clauses, " AND ")) + len(" AND id=")
 	for _, id := range ids {
-		if !isExactIDQueryable(id) {
+		if !isExactIDQueryable(id) || baseSize+len(quoteBdQueryValue(id)) > bdIDArgumentLimit {
 			return false
 		}
 	}
-	return len(ids) > 0
+	return true
 }
 
 // bd's DSL implements OR over IDs as a client predicate over a broad search.

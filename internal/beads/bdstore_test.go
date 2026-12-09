@@ -3626,6 +3626,74 @@ func TestBdStoreListSelectiveIDsPreservesUnsupportedSpellings(t *testing.T) {
 	}
 }
 
+func TestBdStoreListSelectiveIDsBoundsLegacyWispQuery(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		tier     beads.TierMode
+		probe    bool
+		multiple bool
+		idSize   int
+		label    string
+		metadata map[string]string
+	}{
+		{name: "single_oversized_wisp", tier: beads.TierWisps, idSize: 131075},
+		{name: "union_oversized_both", tier: beads.TierBoth, probe: true, multiple: true, idSize: 131075},
+		{name: "single_dsl_overhead_both", tier: beads.TierBoth, idSize: 8190},
+		{name: "union_other_clauses_wisp", tier: beads.TierWisps, probe: true, multiple: true, idSize: 3000, label: strings.Repeat("a", 2500), metadata: map[string]string{"route": strings.Repeat("b", 3000)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := "bd-" + strings.Repeat("x", tc.idSize-3)
+			ids := []string{id}
+			want := id
+			rows := []map[string]any{
+				{"id": "bd-unrelated", "status": "closed", "created_at": "2026-01-03T00:00:00Z"},
+				{"id": id, "status": "closed", "created_at": "2026-01-01T00:00:00Z"},
+			}
+			if tc.multiple {
+				ids = append(ids, "bd-small", "bd-missing")
+				want = "bd-small"
+				rows = append(rows, map[string]any{"id": want, "status": "closed", "created_at": "2026-01-02T00:00:00Z"})
+			}
+			for _, row := range rows {
+				row["labels"] = []string{tc.label}
+				row["metadata"] = tc.metadata
+			}
+			var mu sync.Mutex
+			queries := 0
+			runner := func(_, _ string, args ...string) ([]byte, error) {
+				if args[0] == "list" {
+					return []byte(`[]`), nil
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				queries++
+				if len(args[2]) > 8*1024 {
+					return nil, fmt.Errorf("wisp query argument exceeds budget: %d bytes", len(args[2]))
+				}
+				if strings.Contains(args[2], `id="`) {
+					return nil, errors.New("oversized ID union should remain residual")
+				}
+				if i := slices.Index(args, "--limit"); i < 0 || args[i+1] != "0" {
+					return nil, errors.New("residual ID filtering requires an unlimited backing read")
+				}
+				return json.Marshal(rows)
+			}
+			var opts []beads.BdStoreOption
+			if tc.probe {
+				opts = append(opts, beads.WithBdStoreEphemeralListProbe(func() (bool, error) { return false, nil }))
+			}
+			store := beads.NewBdStore(t.TempDir(), runner, opts...)
+			got, err := store.List(beads.ListQuery{IDs: ids, TierMode: tc.tier, Status: "closed", Label: tc.label, Metadata: tc.metadata, Sort: beads.SortCreatedDesc, Limit: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 1 || got[0].ID != want || queries != 1 {
+				t.Fatalf("residual read: got %d rows from %d queries; want one exact newest match from one query", len(got), queries)
+			}
+		})
+	}
+}
+
 func TestBdStoreScopedReadStateKeepsWitnessAndContradictions(t *testing.T) {
 	dir := t.TempDir()
 	row := `[{"id":"bd-work","status":"open","issue_type":"task","dependencies":[{"issue_id":"bd-work","depends_on_id":"bd-blocker","type":"blocks"}]}]`
