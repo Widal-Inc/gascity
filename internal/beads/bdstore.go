@@ -3347,9 +3347,6 @@ func (s *BdStore) listTierPair(listQ, ephemeralQ ListQuery) tierPairResult {
 // <filters>"`. The installed bd list surface does not expose ephemeral rows, so
 // TierWisps and TierBoth must union this path with bd list results.
 func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
-	if len(query.IDs) > 1 && bdQueryIDsPushable(query.IDs) {
-		return s.listEphemeralByIDs(query)
-	}
 	serverQuery, clientFilteredAssignees := bdServerQueryForAssignees(query)
 	clauses := []string{"ephemeral=true"}
 	serverFilteredOnly := !clientFilteredAssignees
@@ -3358,13 +3355,16 @@ func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
 	clauses, serverFilteredOnly = appendBdQueryClause(clauses, serverFilteredOnly, "type", serverQuery.Type)
 	clauses, serverFilteredOnly = appendBdQueryClause(clauses, serverFilteredOnly, "assignee", serverQuery.Assignee)
 	clauses, serverFilteredOnly = appendBdQueryClause(clauses, serverFilteredOnly, "parent", serverQuery.ParentID)
-	if len(query.IDs) == 1 && bdQueryIDsPushable(query.IDs) {
-		clauses = append(clauses, "id="+quoteBdQueryValue(query.IDs[0]))
-	}
 	// Metadata narrows the read only; applyListQuery below still applies
 	// every metadata filter, and canApplyWispsServerLimit keeps the limit
 	// client-side whenever one is set.
 	clauses = appendBdQueryMetadataClauses(clauses, serverQuery.Metadata)
+	if bdQueryIDsPushable(query.IDs, clauses) {
+		if len(query.IDs) > 1 {
+			return s.listEphemeralByIDs(query)
+		}
+		clauses = append(clauses, "id="+quoteBdQueryValue(query.IDs[0]))
+	}
 
 	args := []string{"query", "--json", strings.Join(clauses, " AND ")}
 	if serverQuery.IncludeClosed || serverQuery.Status == "closed" {
