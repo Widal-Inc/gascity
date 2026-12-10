@@ -121,3 +121,14 @@
 - The connection keeps the last `turnHistoryLen` (8) finished turns for
   `TurnHistory`; only the owner has them, so another process's
   `TurnCapabilities` are not lossless.
+
+# ACP Orphan Inventory
+
+- An empty-session runtime scan recognizes init and the kernel-observed
+  adopter of the scanner's orphan probe. A live ancestor alone is never proof
+  of reparenting; Bazel wrappers and container subreapers need no special name.
+- Tests snapshot only their own fixture PIDs. Keep the live-session tracking,
+  escaped-tool identity and live-ancestor own-child checks when changing orphan
+  discovery. A failed adopter probe is an incomplete scan, never proof of absence.
+- Orphan discovery does not authorize a kill. The caller still applies its city,
+  session, incarnation, token and process-identity fences.
