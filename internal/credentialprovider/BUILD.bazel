@@ -74,6 +74,7 @@ go_test(
         "credentialprovider_process_windows_test.go",
         "credentialprovider_test.go",
         "hangbudget_test.go",
+        "pidfile_test.go",
         "testenv_import_test.go",
     ],
     embed = [":credentialprovider"],
