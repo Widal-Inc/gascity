@@ -427,26 +427,93 @@ func TestBlockedRepairSkipsSuspendedScopesAndRunsOnResume(t *testing.T) {
 // A suspended proxied scope's pair is stopped whenever it is found running,
 // not once: a late touch that restarted it is undone on the next tick.
 func TestRetireSuspendedProxiedScopeConvergesOnLiveState(t *testing.T) {
-	cr, _, rig, logPath := quiescenceRuntime(t, "suspended_on_start = true\n")
 	t.Setenv("GC_SUSPENDED", "")
-	live := true
-	old := suspendedScopePair
-	t.Cleanup(func() { suspendedScopePair = old })
-	suspendedScopePair = func(root string) (bool, bool) {
-		if samePath(root, rig) {
-			return true, live
+	for _, citySuspended := range []bool{false, true} {
+		name := "rig"
+		if citySuspended {
+			name = "city"
 		}
-		return false, false
-	}
-	p := &tickPass{ctx: context.Background(), sessionBeads: newSessionBeadSnapshotFromInfos(nil)}
-	cr.tickRetireSuspendedRigScopes(p) // drained once: settle
-	cr.tickRetireSuspendedRigScopes(p) // stop
-	live = false
-	cr.tickRetireSuspendedRigScopes(p) // already down: nothing
-	live = true                        // a straggler restarted it
-	cr.tickRetireSuspendedRigScopes(p) // stop again
-	if ops := providerOpsLogged(t, logPath); ops != "stop\nstop" {
-		t.Fatalf("provider ops = %q, want a stop each time the pair was found running", ops)
+		t.Run(name, func(t *testing.T) {
+			cr, _, rig, logPath := quiescenceRuntime(t, "suspended_on_start = true\n")
+			cr.cs = &controllerState{beadsQuiescent: new(atomic.Bool)}
+			if citySuspended {
+				on := true
+				if err := suspensionstate.SetCitySuspended(fsys.OSFS{}, cr.cityPath, &on); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var live atomic.Bool
+			live.Store(true)
+			old := suspendedScopePair
+			t.Cleanup(func() { suspendedScopePair = old })
+			suspendedScopePair = func(root string) (bool, bool) {
+				if samePath(root, rig) {
+					return true, live.Load()
+				}
+				return false, false
+			}
+			p := &tickPass{ctx: context.Background(), sessionBeads: newSessionBeadSnapshotFromInfos(nil)}
+			retire := func() {
+				if citySuspended {
+					cr.enterBeadsQuiescenceIfDue(context.Background())
+				} else {
+					cr.tickRetireSuspendedRigScopes(p)
+				}
+			}
+			retire() // drained once: settle
+			retire() // stop
+			live.Store(false)
+			retire()         // already down: nothing
+			live.Store(true) // a straggler restarted it
+			retire()         // stop again
+			if ops := providerOpsLogged(t, logPath); ops != "stop\nstop" {
+				t.Fatalf("provider ops = %q, want a stop each time the pair was found running", ops)
+			}
+
+			// The pair can idle out while the stop waits for the city's
+			// lifecycle slot. Once admitted, that stop must observe the
+			// exit rather than touch an already quiescent scope.
+			holdSlot, err := acquireProviderSemaphore(context.Background(), cr.cityPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var releaseOnce sync.Once
+			releaseSlot := func() { releaseOnce.Do(holdSlot) }
+			var running sync.WaitGroup
+			t.Cleanup(func() {
+				releaseSlot()
+				running.Wait()
+			})
+			queued := make(chan struct{})
+			oldStop := stopSuspendedScopeStore
+			t.Cleanup(func() { stopSuspendedScopeStore = oldStop })
+			var queuedOnce sync.Once
+			stopSuspendedScopeStore = func(ctx context.Context, cityPath, root string, stillSuspended func() error) error {
+				if samePath(root, rig) {
+					queuedOnce.Do(func() { close(queued) })
+				}
+				return oldStop(ctx, cityPath, root, stillSuspended)
+			}
+			ticked := make(chan struct{})
+			running.Go(func() {
+				defer close(ticked)
+				retire()
+			})
+			awaitClose(t, queued, "the suspended scope's stop queued behind the lifecycle slot")
+			live.Store(false)
+			releaseSlot()
+			awaitClose(t, ticked, "the stop after the pair exited while queued")
+			if ops := providerOpsLogged(t, logPath); ops != "stop\nstop" {
+				t.Fatalf("provider ops = %q, want no stop after the queued pair exited", ops)
+			}
+			// Skipping an obsolete stop must not retire the suspension
+			// episode permanently: a real restart still needs stopping.
+			live.Store(true)
+			retire()
+			if ops := providerOpsLogged(t, logPath); ops != "stop\nstop\nstop" {
+				t.Fatalf("provider ops after restart = %q, want the restarted pair stopped", ops)
+			}
+		})
 	}
 }
 

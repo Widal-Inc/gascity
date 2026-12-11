@@ -262,17 +262,21 @@ func (cr *CityRuntime) retireSuspendedScopes(ctx context.Context, suspended bead
 	}
 }
 
-// errScopeNotSuspended is what stopStillSuspendedScope's re-check returns for
-// a scope a resume has reached: the stop is skipped, not failed.
-var errScopeNotSuspended = errors.New("scope is no longer suspended")
+// A retirement precondition that no longer holds skips the stop without
+// reporting a provider failure.
+var (
+	errScopeNotSuspended            = errors.New("scope is no longer suspended")
+	errSuspendedScopeAlreadyStopped = errors.New("suspended scope is already stopped")
+)
 
 // stopStillSuspendedScope stops root's store if root is still suspended. The
 // tick read the suspension state before it checked drain and liveness, and a
 // resume may have landed since — followed at once by a read that started the
-// pair this tick then found live (ga-vnycm2.14). So once the stop holds the
-// city's lifecycle slot, it takes the suspension fence, re-reads the state,
-// and stops only a scope that is still suspended, holding the fence until the
-// stop is done: a resume written meanwhile, by the API or by the CLI writing
+// pair this tick then found live (ga-vnycm2.14). The pair may also idle out
+// while the stop queues. Once the stop holds the city's lifecycle slot, it
+// takes the suspension fence, re-reads the state, and re-checks pair liveness.
+// A stopped proxied pair is skipped. The fence stays held until the stop is
+// done: a resume written meanwhile, by the API or by the CLI writing
 // the state file, waits for the stop itself rather than handing its caller a
 // pair that is being torn down, and never for the stop's wait for the slot.
 // A stop that fails before the re-read is not recorded, so the next settled
@@ -292,10 +296,13 @@ func (cr *CityRuntime) stopStillSuspendedScope(ctx context.Context, root string,
 			return err
 		}
 		release, checked, epoch = fenced, true, now.epoch
+		if proxied, live := suspendedScopePair(root); proxied && !live {
+			return errSuspendedScopeAlreadyStopped
+		}
 		return nil
 	})
 	switch {
-	case errors.Is(err, errScopeNotSuspended):
+	case errors.Is(err, errScopeNotSuspended), errors.Is(err, errSuspendedScopeAlreadyStopped):
 		return
 	case !checked:
 		fmt.Fprintf(cr.stderr, "suspended scope %s: %v; not stopping its bd proxy\n", root, err) //nolint:errcheck // best-effort stderr

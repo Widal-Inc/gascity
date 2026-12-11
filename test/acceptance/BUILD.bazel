@@ -241,6 +241,7 @@ go_test(
         "//internal/packregistry",
         "//internal/remotesource",
         "//internal/session",
+        "//internal/suspensionstate",
         "//internal/testenv",
         "//internal/testutil",
         "//test/acceptance/helpers",

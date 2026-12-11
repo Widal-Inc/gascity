@@ -19,3 +19,10 @@ that fresh row, never the stop plan's snapshot. Both paths share the live eviden
 check; a fresh claim read cannot replace a fresh session row. The
 execution-stalled fallback leaves marked claims to this release path, including
 claims it keeps.
+
+Suspended-scope retirement rechecks both suspension and proxied-pair liveness
+with the lifecycle slot and suspension fence held. A pair that exits while
+its stop queues gets no provider call; a later restart is still retired.
+Quiescence measurements take that fence while observing process absence and
+resetting their recorder, so an in-flight retirement finishes before the
+measurement begins.
