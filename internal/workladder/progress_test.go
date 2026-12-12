@@ -138,10 +138,40 @@ func TestDecideSlowServiceIsProgress(t *testing.T) {
 // The ladder's invariants hold, and progress is judged as above, when the
 // caller reads the seat's turns on some passes and hands some nudges to an
 // asynchronous delivery.
-func TestPropertyProgressNeedsService(t *testing.T) {
-	forEachSequence(t, func(seed uint64) error {
-		s := newSim(seed)
-		s.turns, s.marks = true, seed%2 == 0
-		return s.run()
-	})
+func TestPropertyProgressNeedsServicePart0(t *testing.T) {
+	forEachPartition(t, sequences(), 0, runProgressSequence)
+}
+
+func TestPropertyProgressNeedsServicePart1(t *testing.T) {
+	forEachPartition(t, sequences(), 1, runProgressSequence)
+}
+
+func TestPropertyProgressNeedsServicePart2(t *testing.T) {
+	forEachPartition(t, sequences(), 2, runProgressSequence)
+}
+
+func TestPropertyProgressNeedsServicePart3(t *testing.T) {
+	forEachPartition(t, sequences(), 3, runProgressSequence)
+}
+
+func TestPropertyProgressNeedsServicePart4(t *testing.T) {
+	forEachPartition(t, sequences(), 4, runProgressSequence)
+}
+
+func TestPropertyProgressNeedsServicePart5(t *testing.T) {
+	forEachPartition(t, sequences(), 5, runProgressSequence)
+}
+
+func TestPropertyProgressNeedsServicePart6(t *testing.T) {
+	forEachPartition(t, sequences(), 6, runProgressSequence)
+}
+
+func TestPropertyProgressNeedsServicePart7(t *testing.T) {
+	forEachPartition(t, sequences(), 7, runProgressSequence)
+}
+
+func runProgressSequence(seed uint64) error {
+	s := newSim(seed)
+	s.turns, s.marks = true, seed%2 == 0
+	return s.run()
 }

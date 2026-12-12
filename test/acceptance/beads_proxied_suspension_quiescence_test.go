@@ -12,12 +12,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/clock"
+	"github.com/gastownhall/gascity/internal/pidutil"
+	"github.com/gastownhall/gascity/internal/suspensionstate"
 	helpers "github.com/gastownhall/gascity/test/acceptance/helpers"
 )
 
@@ -89,6 +92,7 @@ const suspendDrainWait = 3 * time.Minute
 type scopeRecordingBD struct {
 	path    string
 	logPath string
+	offset  int
 }
 
 func newScopeRecordingBD(t *testing.T, realBD string) *scopeRecordingBD {
@@ -108,7 +112,7 @@ for _ in 1 2 3; do
 	callers="$callers [$(ps -o args= -p "$pid" 2>/dev/null | cut -c1-200)]"
 	pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
 done
-record="ts=$(date +%%s) beads_dir=${BEADS_DIR:-} pwd=$(pwd) argv=$* callers=$callers"
+record="ts=$(date +%%s) pid=$$ beads_dir=${BEADS_DIR:-} pwd=$(pwd) argv=$* callers=$callers"
 printf '%%s\n' "$record" >>%s 2>/dev/null || true
 exec %s "$@"
 `, shellQuoteArg(r.logPath), shellQuoteArg(realBD))
@@ -120,16 +124,19 @@ exec %s "$@"
 
 func shellQuoteArg(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-// reset forgets every call recorded so far.
-func (r *scopeRecordingBD) reset(t *testing.T) {
+// reset advances past a snapshot only when its targeted clients have exited.
+// A recorded client can still be starting the proxy: the absence of a proxy
+// and Dolt alone does not establish that the scope is drained. The shim execs
+// bd, so its PID stays live until that invocation finishes.
+//
+// Keep the log: calls appended after this snapshot must remain measurable,
+// including a fork racing the process census. Unlinking it loses those calls.
+func (r *scopeRecordingBD) reset(t *testing.T, roots ...string) bool {
 	t.Helper()
-	if err := os.Remove(r.logPath); err != nil && !os.IsNotExist(err) {
-		t.Fatal(err)
-	}
+	return r.advanceIfIdle(t, r.read(t), pidutil.Alive, roots...)
 }
 
-// callsUnder returns the recorded calls that targeted a scope under root.
-func (r *scopeRecordingBD) callsUnder(t *testing.T, root string) []string {
+func (r *scopeRecordingBD) read(t *testing.T) []byte {
 	t.Helper()
 	data, err := os.ReadFile(r.logPath)
 	if os.IsNotExist(err) {
@@ -138,15 +145,98 @@ func (r *scopeRecordingBD) callsUnder(t *testing.T, root string) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return data
+}
+
+func (r *scopeRecordingBD) advanceIfIdle(t *testing.T, snapshot []byte, alive func(int) bool, roots ...string) bool {
+	t.Helper()
+	if len(snapshot) > 0 && snapshot[len(snapshot)-1] != '\n' {
+		return false // an invocation is still publishing its record
+	}
+	for _, line := range scopeCallsUnder(snapshot, roots...) {
+		header, _, _ := strings.Cut(line, " beads_dir=")
+		_, value, ok := strings.Cut(header, " pid=")
+		pid, err := strconv.Atoi(value)
+		if !ok || err != nil || pid <= 0 {
+			t.Fatalf("scope recorder has no invocation PID: %q", line)
+		}
+		if alive(pid) {
+			return false
+		}
+	}
+	r.offset = len(snapshot)
+	return true
+}
+
+// callsUnder returns calls after the measurement cursor that targeted root.
+func (r *scopeRecordingBD) callsUnder(t *testing.T, root string) []string {
+	t.Helper()
+	data := r.read(t)
+	if len(data) < r.offset {
+		t.Fatal("scope recorder log was truncated during measurement")
+	}
+	return scopeCallsUnder(data[r.offset:], root)
+}
+
+func scopeCallsUnder(data []byte, roots ...string) []string {
+	underRoot := func(path string) bool {
+		if path == "" {
+			return false
+		}
+		if len(roots) == 0 {
+			return true
+		}
+		for _, root := range roots {
+			rel, err := filepath.Rel(root, path)
+			if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return true
+			}
+		}
+		return false
+	}
 	var hits []string
 	for _, line := range strings.Split(string(data), "\n") {
-		// The callers only explain a call; the scope is what it targeted.
-		target, _, _ := strings.Cut(line, " callers=")
-		if line != "" && strings.Contains(target, root) {
+		// Only the target fields identify the scope. argv and callers can
+		// name other scopes in diagnostics, and argv may span lines.
+		header, target, ok := strings.Cut(line, " beads_dir=")
+		if !ok || !strings.HasPrefix(header, "ts=") {
+			continue
+		}
+		beadsDir, rest, ok := strings.Cut(target, " pwd=")
+		if !ok {
+			continue
+		}
+		cwd, _, ok := strings.Cut(rest, " argv=")
+		if ok && (underRoot(beadsDir) || underRoot(cwd)) {
 			hits = append(hits, line)
 		}
 	}
 	return hits
+}
+
+// An escalation about a suspended scope is written to the city store. Its
+// message, or a caller's command line, must not masquerade as a call to that
+// scope; a real call via either BEADS_DIR or cwd must still be counted.
+func scopeRecorderTargetsOnly(t *testing.T) {
+	city := t.TempDir()
+	rig := filepath.Join(city, "rig")
+	other := rig + "-other"
+	r := &scopeRecordingBD{logPath: filepath.Join(city, "calls.log")}
+	data := fmt.Sprintf(`ts=1 beads_dir=%s/.beads pwd=%s argv=dolt stop callers=[]
+ts=2 beads_dir= pwd=%s/work argv=list callers=[]
+ts=3 beads_dir=%s/.beads pwd=%s argv=create --description failure under %s callers=[]
+continued diagnostic about %s
+
+ts=4 beads_dir=%s/.beads pwd=%s argv=list callers=[gc bd --city %s]
+ts=5 beads_dir=%s/.beads pwd=%s argv=list callers=[]
+`, rig, city, rig, city, city, rig, rig, city, city, rig, other, other)
+	if err := os.WriteFile(r.logPath, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	calls := r.callsUnder(t, rig)
+	if len(calls) != 2 || !strings.HasPrefix(calls[0], "ts=1 ") || !strings.HasPrefix(calls[1], "ts=2 ") {
+		t.Fatalf("calls under rig = %q, want only its BEADS_DIR and cwd calls", calls)
+	}
 }
 
 // runEveryCityOrder runs each city-level order once with `gc order run`, all
@@ -243,17 +333,86 @@ func newQuiescenceCity(t *testing.T) *quiescenceCity {
 	return &quiescenceCity{city: city, rigDir: rigDir, rigName: rigName, shim: shim}
 }
 
+// awaitQuiescence starts the measurement only after recorded clients have
+// exited, every pair is gone, and any controller stop that held the suspension
+// fence has finished. A pair can idle out while that stop is still in flight;
+// process absence alone does not
+// mean its final bd fork has been recorded. A stop still queued for the fence
+// re-checks liveness once admitted and skips the now-stopped pair.
+func (q *quiescenceCity) awaitQuiescence(t *testing.T, roots ...string) {
+	t.Helper()
+	var remaining []string
+	waitedForClients := 0
+	if !q.city.WaitForCondition(func() bool {
+		release, err := suspensionstate.Fence(q.city.Dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		if !q.shim.reset(t, roots...) {
+			waitedForClients++
+			return false
+		}
+		remaining = nil
+		for _, root := range roots {
+			remaining = append(remaining, doltProcessesUnder(t, root)...)
+		}
+		if len(remaining) > 0 {
+			return false
+		}
+		return true
+	}, suspendDrainWait) {
+		sessions, _ := q.city.GC("session", "list")
+		t.Fatalf("suspended scopes did not drain (waited %d observations for recorded clients); remaining pairs:\n%s\nsessions:\n%s", waitedForClients, strings.Join(remaining, "\n"), sessions)
+	}
+	t.Logf("quiescence boundary: recorded scope clients exited and pairs absent (waited %d observations for clients)", waitedForClients)
+}
+
 func TestProxiedSuspensionIsQuiescenceSuspendedRig(t *testing.T) {
+	t.Run("recorder-targets", scopeRecorderTargetsOnly)
+	t.Run("recorder-in-flight", func(t *testing.T) {
+		root := t.TempDir()
+		r := &scopeRecordingBD{logPath: filepath.Join(root, "calls.log")}
+		// A client already recorded its read but has not started the proxy
+		// yet. Process absence is not enough to discard that invocation.
+		pending := fmt.Sprintf("ts=1 pid=%d beads_dir=%s/.beads pwd=%s argv=list callers=[]\n", os.Getpid(), root, root)
+		if err := os.WriteFile(r.logPath, []byte(pending), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if r.reset(t) {
+			t.Fatal("advanced through a recorded client that is still running")
+		}
+		if calls := r.callsUnder(t, root); len(calls) != 1 {
+			t.Fatalf("reset discarded an in-flight client: %q", calls)
+		}
+		// A live call to another scope must not delay this rig. Once
+		// the rig's client exits, advance only through the snapshot read
+		// before the census: a later stop must still fail the quiet gate.
+		other := root + "-other"
+		completed := fmt.Sprintf("ts=2 pid=42 beads_dir=%s/.beads pwd=%s argv=list callers=[]\n", root, root)
+		cityCall := fmt.Sprintf("ts=3 pid=43 beads_dir=%s/.beads pwd=%s argv=list callers=[]\n", other, other)
+		snapshot := []byte(completed + cityCall)
+		lateStop := fmt.Sprintf("ts=4 pid=44 beads_dir=%s/.beads pwd=%s argv=dolt stop callers=[]\n", root, root)
+		if err := os.WriteFile(r.logPath, append(append([]byte(nil), snapshot...), []byte(lateStop)...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if !r.advanceIfIdle(t, snapshot, func(pid int) bool { return pid == 43 }, root) {
+			t.Fatal("another scope's client delayed the drained rig")
+		}
+		if calls := r.callsUnder(t, root); len(calls) != 1 || calls[0] != strings.TrimSuffix(lateStop, "\n") {
+			t.Fatalf("late stop was lost at the measurement boundary: %q", calls)
+		}
+		if r.advanceIfIdle(t, []byte("ts=5 pid=45 beads_dir="), func(int) bool { return false }, root) {
+			t.Fatal("advanced through a record still being published")
+		}
+	})
 	q := newQuiescenceCity(t)
 	city, rigDir, rigName, shim := q.city, q.rigDir, q.rigName, q.shim
 
 	if out, err := city.GC("rig", "suspend", rigName); err != nil {
 		t.Fatalf("gc rig suspend: %v\n%s", err, out)
 	}
-	if leaked := waitForNoDoltProcesses(t, rigDir, suspendDrainWait); len(leaked) > 0 {
-		t.Fatalf("the suspended rig's pair is still running:\n%s", strings.Join(leaked, "\n"))
-	}
-	shim.reset(t)
+	q.awaitQuiescence(t, rigDir)
 	start := time.Now()
 	// Every city-level order once, so no order's cadence can hide a
 	// visit to the suspended rig behind the window.
@@ -296,14 +455,8 @@ func TestProxiedSuspensionIsQuiescenceSuspendedCity(t *testing.T) {
 		t.Fatalf("gc suspend: %v\n%s", err, out)
 	}
 	// The controller stops the city's sessions first and only then the
-	// pairs, so this waits for the whole drain.
-	for _, root := range []string{cityRoot, rigDir} {
-		if leaked := waitForNoDoltProcesses(t, root, suspendDrainWait); len(leaked) > 0 {
-			sessions, _ := city.GC("session", "list")
-			t.Fatalf("a suspended city's pair under %s is still running:\n%s\nsessions:\n%s", root, strings.Join(leaked, "\n"), sessions)
-		}
-	}
-	shim.reset(t)
+	// pairs, so this waits for the whole drain and its final lifecycle op.
+	q.awaitQuiescence(t, cityRoot, rigDir)
 	window := quiescenceWindow()
 	t.Logf("quiescence window %s (backstop speedup %d)", window, backstopSpeedup())
 	time.Sleep(window)

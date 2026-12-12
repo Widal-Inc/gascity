@@ -49,7 +49,7 @@ func TestBazelNightlyFreshOnDriftWiring(t *testing.T) {
 	}
 	bazel := raw.Jobs["bazel"]
 	//nolint:misspell // GitHub Actions spells it cancelled()
-	if bazel.Uses != "./.github/workflows/bazel.yml" || bazel.Needs != "decide" || bazel.If != "${{ !cancelled() }}" {
+	if bazel.Uses != "./.github/workflows/bazel.yml" || bazel.Needs != "decide" || bazel.If != "${{ (github.repository_owner_id == '255961667' || vars.CI_RUNNER == '') && (!cancelled()) }}" {
 		t.Errorf("bazel job uses %q needs %v if %q, want bazel.yml after decide, run unless the workflow is canceled", bazel.Uses, bazel.Needs, bazel.If)
 	}
 	// Fail open: a failed decide (empty output) is fresh, never a skipped nightly.

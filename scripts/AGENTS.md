@@ -1,5 +1,27 @@
 # scripts — change guide
 
+## Whole-tree Go formatting uses immutable inputs
+
+`check-go-format.sh` checks every declared Go source with gofumpt and
+goimports, retaining their import insertion and deletion behavior. It runs
+goimports with the local x/tools patch's `-readonly-siblings` option only
+because the Bazel source inputs do not change during the check. That option
+reuses sibling syntax trees within an invocation and rejects `-w`; do not
+use it in a formatter that writes source files. Keep goimports batches large
+enough to reuse this cache. `go_format_contract_test` compares ordinary and
+cached import repairs and covers the script's inventory and failure behavior.
+
+## Workladder property coverage survives scheduling changes
+
+The three ladder invariant simulations cover the same fixed seed space through
+eight top-level test partitions each. Keep `sequenceParts`, their wrappers,
+`heavy_tests.txt` and the Bazel shard layout together: every partition must run
+exactly once in the unit target. The workladder scheduling guards check those
+bindings and keep heavy tests apart. Its CPU reservation must also match the
+simulation worker ceiling, so local compilation and other shards do not share
+CPUs the simulation already uses. Preserve the seed counts, assertions and
+300-second timeout when changing this layout.
+
 ## Codex setup must accept the builtin arguments
 
 The Codex setup pin is tested at 0.174.0. Keep it compatible with the builtin
@@ -77,6 +99,17 @@ through `run_suite`, never `exec`: a 141 (SIGPIPE) fails the push with a
 named error, because it says a writer hit a closed pipe, not whether the
 tests passed (`TestPrePushSuiteFailsClosedOnSIGPIPE`).
 
+## Worker pin skips apply only to remote execution
+
+In `bazel.yml`, a moved worker-env pin skips lane setup and tests only in
+`remote`, `fork-ro` and `fork-rw` modes, where pool workers cannot serve it.
+`local` and `cache` modes execute on the runner and must set up Bazel and run
+their suites even when the pin moves. Keep the preflight before setup:
+remote runs with a stale base, or an unchanged pin with an open drift issue,
+still fail there.
+`rbe_worker_env_drift_test.go` evaluates the mode/pin conditions and runs the
+preflight and suite shell against fixtures, including required-suite failures.
+
 ## The tmux test inventory is derived, never counted
 
 The `internal/runtime/tmux` integration inventory is `scripts/runtime-tmux-tests.manifest`
@@ -91,3 +124,24 @@ lines only; a new integration-only test file costs one sorted record line.
 The shard rule is `i % shard_total == shard_index - 1` in
 `scripts/test-go-test-shard` (`TestRuntimeTmuxIntegrationShardUsesCheckedManifestOnLinux`
 restates it and runs each shard through the real script).
+
+## Fork CI runner routing
+
+`CI_RUNNER` opts a fork into its own Linux build runners. The canonical owner
+ID keeps upstream routing unchanged. External pull requests and explicit dispatch
+sources stay on standard hosted runners under the configured workflow. Linux
+hosted fallbacks use `ubuntu-24.04` to match the pinned LLVM/libxml2/ICU runtime;
+never use the moving `ubuntu-latest` image for those fork paths. Opted-in fork
+policy runs inline without checking out or executing PR-controlled files. Workflow YAML itself
+is mutable, so this routing is not a security boundary: shared build runners need
+verified infrastructure isolation or trusted-workflow restrictions before use by
+public forks. Never route build jobs through a release runner variable
+or grant a release runner group to a fork. Native Windows and macOS checks keep
+separate optional runner variables and standard hosted fallbacks. Preserve every
+required gate and its failure behavior when changing routing or concurrency.
+The event-based workflow tests in `scripts/` and `ci_runner_policy_test` cover
+these boundaries. Inherited upstream maintenance is gated out of opted-in forks.
+Fork feature-branch push and manual verification stays enabled with `CI_RUNNER`.
+Non-PR Bazel builds retain unique run groups so a third arrival cannot cancel a
+pending build; only superseded PR runs cancel. Fork lane concurrency is bounded
+separately from workflow concurrency.

@@ -256,14 +256,44 @@ func TestDecodeLadderRefusesABadNoticeMark(t *testing.T) {
 }
 
 // WN1: no Decision nudges while an entry is marked, whatever the record and
-// observation; the sequence property (TestLadderInvariants) runs with
+// observation; the sequence property (TestLadderInvariantsPart*) runs with
 // random marks and their settles.
-func TestPropertyNoNudgeWhileMarked(t *testing.T) {
-	forEachSequence(t, func(seed uint64) error {
-		s := newSim(seed)
-		s.marks = true
-		return s.run()
-	})
+func TestPropertyNoNudgeWhileMarkedPart0(t *testing.T) {
+	forEachPartition(t, sequences(), 0, runMarkedSequence)
+}
+
+func TestPropertyNoNudgeWhileMarkedPart1(t *testing.T) {
+	forEachPartition(t, sequences(), 1, runMarkedSequence)
+}
+
+func TestPropertyNoNudgeWhileMarkedPart2(t *testing.T) {
+	forEachPartition(t, sequences(), 2, runMarkedSequence)
+}
+
+func TestPropertyNoNudgeWhileMarkedPart3(t *testing.T) {
+	forEachPartition(t, sequences(), 3, runMarkedSequence)
+}
+
+func TestPropertyNoNudgeWhileMarkedPart4(t *testing.T) {
+	forEachPartition(t, sequences(), 4, runMarkedSequence)
+}
+
+func TestPropertyNoNudgeWhileMarkedPart5(t *testing.T) {
+	forEachPartition(t, sequences(), 5, runMarkedSequence)
+}
+
+func TestPropertyNoNudgeWhileMarkedPart6(t *testing.T) {
+	forEachPartition(t, sequences(), 6, runMarkedSequence)
+}
+
+func TestPropertyNoNudgeWhileMarkedPart7(t *testing.T) {
+	forEachPartition(t, sequences(), 7, runMarkedSequence)
+}
+
+func runMarkedSequence(seed uint64) error {
+	s := newSim(seed)
+	s.marks = true
+	return s.run()
 }
 
 // A release that finds its claim started begins a new episode at the instant

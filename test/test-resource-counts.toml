@@ -2405,6 +2405,12 @@ calls = 1
 tagged = true
 
 [[count]]
+path = "internal/pidutil/orphan_adopter_linux_test.go"
+resource = "subprocess"
+calls = 2
+tagged = true
+
+[[count]]
 path = "internal/pidutil/pidutil_identity_windows_test.go"
 resource = "fixed_sleep"
 calls = 3
@@ -2542,6 +2548,12 @@ calls = 1
 path = "internal/runtime/acp/lifecycle_lock_open_windows_test.go"
 resource = "subprocess"
 calls = 1
+tagged = true
+
+[[count]]
+path = "internal/runtime/acp/proctable_linux_test.go"
+resource = "subprocess"
+calls = 2
 tagged = true
 
 [[count]]
@@ -3370,8 +3382,8 @@ calls = 1
 [[count]]
 path = "scripts/rbe_worker_env_drift_test.go"
 resource = "subprocess"
-calls = 2
-medium = 2
+calls = 3
+medium = 3
 
 [[count]]
 path = "scripts/rbe_worker_env_grace_test.go"

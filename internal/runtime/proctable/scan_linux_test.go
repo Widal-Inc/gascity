@@ -1014,7 +1014,7 @@ func TestOrphanCandidateScanReadsOnlyReparentedProcesses(t *testing.T) {
 			// full one.
 			SetScanRootForTesting(t, root)
 			savedDetect := detectSubreaper
-			detectSubreaper = func(int) int { return subreaper }
+			detectSubreaper = func() (int, error) { return subreaper, nil }
 			t.Cleanup(func() { detectSubreaper = savedDetect })
 			public, _ := ScanBySessionID("")
 			var publicIDs []string
@@ -1041,5 +1041,22 @@ func TestOrphanCandidate(t *testing.T) {
 		if got := OrphanCandidate(tc.ppid, tc.subreaper); got != tc.want {
 			t.Errorf("OrphanCandidate(%d, %d) = %t, want %t", tc.ppid, tc.subreaper, got, tc.want)
 		}
+	}
+}
+
+// A failed adopter probe cannot certify that the orphan set is empty. Exact
+// session scans do not need the probe and continue to work independently.
+func TestOrphanScanReportsAdopterDetectionFailure(t *testing.T) {
+	SetScanRootForTesting(t, t.TempDir())
+	savedDetect := detectSubreaper
+	probeErr := errors.New("probe unavailable")
+	detectSubreaper = func() (int, error) { return 0, probeErr }
+	t.Cleanup(func() { detectSubreaper = savedDetect })
+	found, err := ScanBySessionID("")
+	if !errors.Is(err, probeErr) || len(found) != 0 || !HasWholeScanFailure(err) {
+		t.Fatalf("orphan scan = %v, %v; want an incomplete scan wrapping the probe failure", found, err)
+	}
+	if _, err := ScanBySessionID("sid-owned"); err != nil {
+		t.Fatalf("exact session scan depended on orphan detection: %v", err)
 	}
 }

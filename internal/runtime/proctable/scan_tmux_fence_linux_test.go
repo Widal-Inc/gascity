@@ -51,7 +51,7 @@ func TestScanBySessionIDOutsideTmuxFencesTmuxSubtrees(t *testing.T) {
 	root := tmuxFenceFixture(t)
 	SetScanRootForTesting(t, root)
 	savedDetect := detectSubreaper
-	detectSubreaper = func(int) int { return 0 }
+	detectSubreaper = func() (int, error) { return 0, nil }
 	t.Cleanup(func() { detectSubreaper = savedDetect })
 
 	for _, tc := range []struct {
