@@ -239,6 +239,7 @@ go_test(
         "//internal/logutil",
         "//internal/packman",
         "//internal/packregistry",
+        "//internal/pidutil",
         "//internal/remotesource",
         "//internal/session",
         "//internal/suspensionstate",

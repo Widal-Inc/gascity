@@ -12,12 +12,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/gastownhall/gascity/internal/clock"
+	"github.com/gastownhall/gascity/internal/pidutil"
 	"github.com/gastownhall/gascity/internal/suspensionstate"
 	helpers "github.com/gastownhall/gascity/test/acceptance/helpers"
 )
@@ -90,6 +92,7 @@ const suspendDrainWait = 3 * time.Minute
 type scopeRecordingBD struct {
 	path    string
 	logPath string
+	offset  int
 }
 
 func newScopeRecordingBD(t *testing.T, realBD string) *scopeRecordingBD {
@@ -109,7 +112,7 @@ for _ in 1 2 3; do
 	callers="$callers [$(ps -o args= -p "$pid" 2>/dev/null | cut -c1-200)]"
 	pid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')
 done
-record="ts=$(date +%%s) beads_dir=${BEADS_DIR:-} pwd=$(pwd) argv=$* callers=$callers"
+record="ts=$(date +%%s) pid=$$ beads_dir=${BEADS_DIR:-} pwd=$(pwd) argv=$* callers=$callers"
 printf '%%s\n' "$record" >>%s 2>/dev/null || true
 exec %s "$@"
 `, shellQuoteArg(r.logPath), shellQuoteArg(realBD))
@@ -121,16 +124,19 @@ exec %s "$@"
 
 func shellQuoteArg(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-// reset forgets every call recorded so far.
-func (r *scopeRecordingBD) reset(t *testing.T) {
+// reset advances past a snapshot only when its targeted clients have exited.
+// A recorded client can still be starting the proxy: the absence of a proxy
+// and Dolt alone does not establish that the scope is drained. The shim execs
+// bd, so its PID stays live until that invocation finishes.
+//
+// Keep the log: calls appended after this snapshot must remain measurable,
+// including a fork racing the process census. Unlinking it loses those calls.
+func (r *scopeRecordingBD) reset(t *testing.T, roots ...string) bool {
 	t.Helper()
-	if err := os.Remove(r.logPath); err != nil && !os.IsNotExist(err) {
-		t.Fatal(err)
-	}
+	return r.advanceIfIdle(t, r.read(t), pidutil.Alive, roots...)
 }
 
-// callsUnder returns the recorded calls that targeted a scope under root.
-func (r *scopeRecordingBD) callsUnder(t *testing.T, root string) []string {
+func (r *scopeRecordingBD) read(t *testing.T) []byte {
 	t.Helper()
 	data, err := os.ReadFile(r.logPath)
 	if os.IsNotExist(err) {
@@ -139,12 +145,54 @@ func (r *scopeRecordingBD) callsUnder(t *testing.T, root string) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return data
+}
+
+func (r *scopeRecordingBD) advanceIfIdle(t *testing.T, snapshot []byte, alive func(int) bool, roots ...string) bool {
+	t.Helper()
+	if len(snapshot) > 0 && snapshot[len(snapshot)-1] != '\n' {
+		return false // an invocation is still publishing its record
+	}
+	for _, line := range scopeCallsUnder(snapshot, roots...) {
+		header, _, _ := strings.Cut(line, " beads_dir=")
+		_, value, ok := strings.Cut(header, " pid=")
+		pid, err := strconv.Atoi(value)
+		if !ok || err != nil || pid <= 0 {
+			t.Fatalf("scope recorder has no invocation PID: %q", line)
+		}
+		if alive(pid) {
+			return false
+		}
+	}
+	r.offset = len(snapshot)
+	return true
+}
+
+// callsUnder returns calls after the measurement cursor that targeted root.
+func (r *scopeRecordingBD) callsUnder(t *testing.T, root string) []string {
+	t.Helper()
+	data := r.read(t)
+	if len(data) < r.offset {
+		t.Fatal("scope recorder log was truncated during measurement")
+	}
+	return scopeCallsUnder(data[r.offset:], root)
+}
+
+func scopeCallsUnder(data []byte, roots ...string) []string {
 	underRoot := func(path string) bool {
 		if path == "" {
 			return false
 		}
-		rel, err := filepath.Rel(root, path)
-		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+		if len(roots) == 0 {
+			return true
+		}
+		for _, root := range roots {
+			rel, err := filepath.Rel(root, path)
+			if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return true
+			}
+		}
+		return false
 	}
 	var hits []string
 	for _, line := range strings.Split(string(data), "\n") {
@@ -285,20 +333,26 @@ func newQuiescenceCity(t *testing.T) *quiescenceCity {
 	return &quiescenceCity{city: city, rigDir: rigDir, rigName: rigName, shim: shim}
 }
 
-// awaitQuiescence starts the measurement only after every pair is gone and
-// any controller stop that held the suspension fence has finished. A pair can
-// idle out while that stop is still in flight; process absence alone does not
+// awaitQuiescence starts the measurement only after recorded clients have
+// exited, every pair is gone, and any controller stop that held the suspension
+// fence has finished. A pair can idle out while that stop is still in flight;
+// process absence alone does not
 // mean its final bd fork has been recorded. A stop still queued for the fence
 // re-checks liveness once admitted and skips the now-stopped pair.
 func (q *quiescenceCity) awaitQuiescence(t *testing.T, roots ...string) {
 	t.Helper()
 	var remaining []string
+	waitedForClients := 0
 	if !q.city.WaitForCondition(func() bool {
 		release, err := suspensionstate.Fence(q.city.Dir)
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer release()
+		if !q.shim.reset(t, roots...) {
+			waitedForClients++
+			return false
+		}
 		remaining = nil
 		for _, root := range roots {
 			remaining = append(remaining, doltProcessesUnder(t, root)...)
@@ -306,16 +360,52 @@ func (q *quiescenceCity) awaitQuiescence(t *testing.T, roots ...string) {
 		if len(remaining) > 0 {
 			return false
 		}
-		q.shim.reset(t)
 		return true
 	}, suspendDrainWait) {
 		sessions, _ := q.city.GC("session", "list")
-		t.Fatalf("suspended pairs are still running:\n%s\nsessions:\n%s", strings.Join(remaining, "\n"), sessions)
+		t.Fatalf("suspended scopes did not drain (waited %d observations for recorded clients); remaining pairs:\n%s\nsessions:\n%s", waitedForClients, strings.Join(remaining, "\n"), sessions)
 	}
+	t.Logf("quiescence boundary: recorded scope clients exited and pairs absent (waited %d observations for clients)", waitedForClients)
 }
 
 func TestProxiedSuspensionIsQuiescenceSuspendedRig(t *testing.T) {
 	t.Run("recorder-targets", scopeRecorderTargetsOnly)
+	t.Run("recorder-in-flight", func(t *testing.T) {
+		root := t.TempDir()
+		r := &scopeRecordingBD{logPath: filepath.Join(root, "calls.log")}
+		// A client already recorded its read but has not started the proxy
+		// yet. Process absence is not enough to discard that invocation.
+		pending := fmt.Sprintf("ts=1 pid=%d beads_dir=%s/.beads pwd=%s argv=list callers=[]\n", os.Getpid(), root, root)
+		if err := os.WriteFile(r.logPath, []byte(pending), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if r.reset(t) {
+			t.Fatal("advanced through a recorded client that is still running")
+		}
+		if calls := r.callsUnder(t, root); len(calls) != 1 {
+			t.Fatalf("reset discarded an in-flight client: %q", calls)
+		}
+		// A live call to another scope must not delay this rig. Once
+		// the rig's client exits, advance only through the snapshot read
+		// before the census: a later stop must still fail the quiet gate.
+		other := root + "-other"
+		completed := fmt.Sprintf("ts=2 pid=42 beads_dir=%s/.beads pwd=%s argv=list callers=[]\n", root, root)
+		cityCall := fmt.Sprintf("ts=3 pid=43 beads_dir=%s/.beads pwd=%s argv=list callers=[]\n", other, other)
+		snapshot := []byte(completed + cityCall)
+		lateStop := fmt.Sprintf("ts=4 pid=44 beads_dir=%s/.beads pwd=%s argv=dolt stop callers=[]\n", root, root)
+		if err := os.WriteFile(r.logPath, append(append([]byte(nil), snapshot...), []byte(lateStop)...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if !r.advanceIfIdle(t, snapshot, func(pid int) bool { return pid == 43 }, root) {
+			t.Fatal("another scope's client delayed the drained rig")
+		}
+		if calls := r.callsUnder(t, root); len(calls) != 1 || calls[0] != strings.TrimSuffix(lateStop, "\n") {
+			t.Fatalf("late stop was lost at the measurement boundary: %q", calls)
+		}
+		if r.advanceIfIdle(t, []byte("ts=5 pid=45 beads_dir="), func(int) bool { return false }, root) {
+			t.Fatal("advanced through a record still being published")
+		}
+	})
 	q := newQuiescenceCity(t)
 	city, rigDir, rigName, shim := q.city, q.rigDir, q.rigName, q.shim
 
