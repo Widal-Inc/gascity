@@ -119,54 +119,74 @@ func TestProviderOwnedLifecycleLeavesASuspendedRigCold(t *testing.T) {
 	}
 
 	t.Run("suspended while health waits for lifecycle slot", func(t *testing.T) {
-		city, rig, logPath := providerOwnedHealthFixture(t, "")
-		ctx, cancel := context.WithTimeout(context.Background(), hangBudget)
-		release, err := acquireProviderSemaphore(ctx, city)
-		if err != nil {
-			cancel()
-			t.Fatal(err)
-		}
-		selected := make(chan struct{}, 1)
-		old := beadsScopeIdleRetired
-		t.Cleanup(func() { beadsScopeIdleRetired = old })
-		beadsScopeIdleRetired = func(root string) bool {
-			if samePath(root, rig) {
-				select {
-				case selected <- struct{}{}:
-				default:
+		for _, scope := range []string{"rig", "city"} {
+			t.Run(scope, func(t *testing.T) {
+				city, rig, logPath := providerOwnedHealthFixture(t, "")
+				ctx, cancel := context.WithTimeout(context.Background(), hangBudget)
+				release, err := acquireProviderSemaphore(ctx, city)
+				if err != nil {
+					cancel()
+					t.Fatal(err)
 				}
-			}
-			return false
-		}
-		done := make(chan struct{})
-		var healthErr error
-		go func() {
-			healthErr = runProviderOwnedScopesLifecycleOpContext(ctx, city, "health")
-			close(done)
-		}()
-		defer func() {
-			cancel()
-			if release != nil {
+				selected := make(chan struct{}, 1)
+				old := beadsScopeIdleRetired
+				t.Cleanup(func() { beadsScopeIdleRetired = old })
+				beadsScopeIdleRetired = func(root string) bool {
+					if samePath(root, rig) {
+						select {
+						case selected <- struct{}{}:
+						default:
+						}
+					}
+					return false
+				}
+				done := make(chan struct{})
+				var healthErr error
+				go func() {
+					healthErr = runProviderOwnedScopesLifecycleOpContext(ctx, city, "health")
+					close(done)
+				}()
+				defer func() {
+					cancel()
+					if release != nil {
+						release()
+					}
+					awaitClose(t, done, "health cancellation")
+				}()
+				awaitClose(t, selected, "health selecting the running rig")
+				// The health pass selected this rig while it was running. The
+				// suspension and its retirement can finish before that pass gets
+				// the lifecycle slot; its queued health must not revive the pair.
+				setSuspended := func(value bool) error {
+					if scope == "city" {
+						return suspensionstate.SetCitySuspended(fsys.OSFS{}, city, &value)
+					}
+					return suspensionstate.SetRigSuspended(fsys.OSFS{}, city, "r1", &value)
+				}
+				if err := setSuspended(true); err != nil {
+					t.Fatal(err)
+				}
 				release()
-			}
-			awaitClose(t, done, "health cancellation")
-		}()
-		awaitClose(t, selected, "health selecting the running rig")
-		// The health pass selected this rig while it was running. The
-		// suspension and its retirement can finish before that pass gets
-		// the lifecycle slot; its queued health must not revive the pair.
-		suspended := true
-		if err := suspensionstate.SetRigSuspended(fsys.OSFS{}, city, "r1", &suspended); err != nil {
-			t.Fatal(err)
-		}
-		release()
-		release = nil
-		awaitClose(t, done, "queued health")
-		if healthErr != nil {
-			t.Fatal(healthErr)
-		}
-		if ops := providerOpsLogged(t, logPath); ops != "" {
-			t.Fatalf("queued health touched the now-suspended rig: %q", ops)
+				release = nil
+				awaitClose(t, done, "queued health")
+				if healthErr != nil {
+					t.Fatal(healthErr)
+				}
+				if ops := providerOpsLogged(t, logPath); ops != "" {
+					t.Fatalf("queued health touched the now-suspended rig: %q", ops)
+				}
+				// A later resume admits health normally; skipping every call would
+				// also satisfy the negative assertion above.
+				if err := setSuspended(false); err != nil {
+					t.Fatal(err)
+				}
+				if err := runProviderOwnedScopesLifecycleOpContext(ctx, city, "health"); err != nil {
+					t.Fatal(err)
+				}
+				if ops := providerOpsLogged(t, logPath); ops != "health" {
+					t.Fatalf("health after resume = %q, want one health call", ops)
+				}
+			})
 		}
 	})
 }

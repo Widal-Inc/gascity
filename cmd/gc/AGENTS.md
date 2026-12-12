@@ -23,6 +23,15 @@ claims it keeps.
 Suspended-scope retirement rechecks both suspension and proxied-pair liveness
 with the lifecycle slot and suspension fence held. A pair that exits while
 its stop queues gets no provider call; a later restart is still retired.
-Quiescence measurements take that fence while observing process absence and
-resetting their recorder, so an in-flight retirement finishes before the
-measurement begins.
+Quiescence measurements hold that fence while checking that recorded scope
+clients have exited, observing process absence, and advancing the recorder
+cursor through the inspected snapshot. They keep calls appended after that
+snapshot, so an in-flight retirement finishes before measurement begins and
+a later stop remains visible.
+
+Provider-owned scope `start`, `health`, and `recover` operations re-read
+effective suspension after acquiring the lifecycle slot. They hold the
+suspension fence through the provider call, so queued health or recovery
+leaves a newly suspended scope cold and a suspension write waits for an
+admitted call.
+Retiring operations still visit suspended scopes.

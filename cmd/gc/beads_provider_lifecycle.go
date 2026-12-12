@@ -24,6 +24,7 @@ import (
 	"github.com/gastownhall/gascity/internal/doctor"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/pidutil"
+	"github.com/gastownhall/gascity/internal/suspensionstate"
 )
 
 // providerLifecycleLaunchctlGetenv reads a value from `launchctl getenv` on
@@ -1425,6 +1426,9 @@ func runProviderOwnedScopeLifecycleOpContext(parent context.Context, cityPath, s
 // healthy proxy by the time the slot is granted (round4 review F3), and the
 // controller's stop of a suspended scope, which a resume may have reached by
 // then (stopStillSuspendedScope).
+// Starting operations also hold the suspension fence from their fresh state
+// check through the provider call: a health pass may have selected a scope
+// before it was suspended while waiting for the lifecycle slot.
 func runProviderOwnedScopeLifecycleOpGuarded(parent context.Context, cityPath, scopeRoot, op string, precondition func() error) error {
 	provider := beadsProvider(cityPath)
 	if !strings.HasPrefix(provider, "exec:") {
@@ -1454,6 +1458,24 @@ func runProviderOwnedScopeLifecycleOpGuarded(parent context.Context, cityPath, s
 	if precondition != nil {
 		if err := precondition(); err != nil {
 			return err
+		}
+	}
+	if !providerOwnedOpRetires(op) {
+		unfence, err := suspensionstate.Fence(cityPath)
+		if err != nil {
+			return fmt.Errorf("fencing provider-owned scope %q %s: %w", scopeRoot, op, err)
+		}
+		defer unfence()
+		cfg, err := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
+		if err != nil && cityConfigFilePresent(cityPath) {
+			return fmt.Errorf("re-reading city config for provider-owned scope %q %s: %w", scopeRoot, op, err)
+		}
+		st, err := loadSuspensionState(fsys.OSFS{}, cityPath)
+		if err != nil {
+			return fmt.Errorf("re-reading suspension state for provider-owned scope %q %s: %w", scopeRoot, op, err)
+		}
+		if suspendedBeadsScopesWithState(cityPath, cfg, st).Suspended(scopeRoot) {
+			return nil
 		}
 	}
 	env, err := providerLifecycleProcessEnvForScopeInitWithError(cityPath, scopeRoot, provider)
