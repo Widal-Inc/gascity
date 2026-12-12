@@ -1,11 +1,15 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gastownhall/gascity/internal/fsys"
+	"github.com/gastownhall/gascity/internal/suspensionstate"
 )
 
 // providerOwnedHealthFixture is a city with one provider-owned rig whose
@@ -113,6 +117,58 @@ func TestProviderOwnedLifecycleLeavesASuspendedRigCold(t *testing.T) {
 	if !found {
 		t.Fatalf("stop does not visit the suspended rig: %v", roots)
 	}
+
+	t.Run("suspended while health waits for lifecycle slot", func(t *testing.T) {
+		city, rig, logPath := providerOwnedHealthFixture(t, "")
+		ctx, cancel := context.WithTimeout(context.Background(), hangBudget)
+		release, err := acquireProviderSemaphore(ctx, city)
+		if err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+		selected := make(chan struct{}, 1)
+		old := beadsScopeIdleRetired
+		t.Cleanup(func() { beadsScopeIdleRetired = old })
+		beadsScopeIdleRetired = func(root string) bool {
+			if samePath(root, rig) {
+				select {
+				case selected <- struct{}{}:
+				default:
+				}
+			}
+			return false
+		}
+		done := make(chan struct{})
+		var healthErr error
+		go func() {
+			healthErr = runProviderOwnedScopesLifecycleOpContext(ctx, city, "health")
+			close(done)
+		}()
+		defer func() {
+			cancel()
+			if release != nil {
+				release()
+			}
+			awaitClose(t, done, "health cancellation")
+		}()
+		awaitClose(t, selected, "health selecting the running rig")
+		// The health pass selected this rig while it was running. The
+		// suspension and its retirement can finish before that pass gets
+		// the lifecycle slot; its queued health must not revive the pair.
+		suspended := true
+		if err := suspensionstate.SetRigSuspended(fsys.OSFS{}, city, "r1", &suspended); err != nil {
+			t.Fatal(err)
+		}
+		release()
+		release = nil
+		awaitClose(t, done, "queued health")
+		if healthErr != nil {
+			t.Fatal(healthErr)
+		}
+		if ops := providerOpsLogged(t, logPath); ops != "" {
+			t.Fatalf("queued health touched the now-suspended rig: %q", ops)
+		}
+	})
 }
 
 // A suspended city leaves every scope out of start and health.
