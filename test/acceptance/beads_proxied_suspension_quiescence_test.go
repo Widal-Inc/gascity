@@ -333,17 +333,17 @@ func newQuiescenceCity(t *testing.T) *quiescenceCity {
 		}
 	}
 	t.Cleanup(func() {
-		if !t.Failed() {
-			return
-		}
 		if data, err := os.ReadFile(bdTrace.Path); err == nil {
 			for _, line := range strings.Split(string(data), "\n") {
 				if strings.Contains(line, `"source":"provider-script"`) && strings.Contains(line, `"stop"`) {
-					t.Logf("provider stop trace: %s", line)
+					fmt.Printf("provider stop trace: %s\n", line)
 				}
 			}
 		} else {
-			t.Logf("reading provider stop trace: %v", err)
+			fmt.Printf("reading provider stop trace: %v\n", err)
+		}
+		if !t.Failed() {
+			return
 		}
 		if data, err := os.ReadFile(filepath.Join(env.Get("GC_HOME"), "supervisor.log")); err == nil {
 			if len(data) > 64<<10 {
@@ -402,11 +402,20 @@ func (q *quiescenceCity) awaitQuiescence(t *testing.T, roots ...string) {
 				t.Fatalf("resolve proxy root for %s: %v", root, err)
 			}
 			ep := proxyendpoint.Inspect(proxyRoot, proxyendpoint.DefaultProcessTable())
-			t.Logf("boundary %s scope=%s proxy_root=%s verdict=%s pid=%d error=%v COLUMNS=%q", time.Now().UTC().Format(time.RFC3339Nano), root, proxyRoot, ep.Verdict, ep.Record.PID, ep.Err, os.Getenv("COLUMNS"))
+			fmt.Printf("boundary %s scope=%s proxy_root=%s verdict=%s pid=%d error=%v COLUMNS=%q\n", time.Now().UTC().Format(time.RFC3339Nano), root, proxyRoot, ep.Verdict, ep.Record.PID, ep.Err, os.Getenv("COLUMNS"))
 			if ep.Verdict.Live() {
-				t.Logf("live proxy argv missed by scope process census: %q", ep.Liveness.Argv)
+				fmt.Printf("live proxy argv missed by scope process census: %q\n", ep.Liveness.Argv)
+			}
+			for _, name := range []string{"metadata.json", "proxied_server_client_info.json"} {
+				data, err := os.ReadFile(filepath.Join(root, ".beads", name))
+				fmt.Printf("boundary %s %s: %v\n%s\n", root, name, err, data)
 			}
 		}
+		calls := scopeCallsUnder(q.shim.read(t), roots...)
+		if len(calls) > 6 {
+			calls = calls[len(calls)-6:]
+		}
+		fmt.Printf("scope calls before boundary:\n%s\n", strings.Join(calls, "\n"))
 		return true
 	}, suspendDrainWait) {
 		sessions, _ := q.city.GC("session", "list")
