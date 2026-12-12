@@ -1,5 +1,16 @@
 # scripts — change guide
 
+## Workladder property coverage survives scheduling changes
+
+The three ladder invariant simulations cover the same fixed seed space through
+eight top-level test partitions each. Keep `sequenceParts`, their wrappers,
+`heavy_tests.txt` and the Bazel shard layout together: every partition must run
+exactly once in the unit target. The workladder scheduling guards check those
+bindings and keep heavy tests apart. Its CPU reservation must also match the
+simulation worker ceiling, so local compilation and other shards do not share
+CPUs the simulation already uses. Preserve the seed counts, assertions and
+300-second timeout when changing this layout.
+
 ## Codex setup must accept the builtin arguments
 
 The Codex setup pin is tested at 0.174.0. Keep it compatible with the builtin
