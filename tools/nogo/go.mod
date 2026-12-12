@@ -1,6 +1,6 @@
 module github.com/gastownhall/gascity/tools/nogo
 
-go 1.27.4
+go 1.27.5
 
 require (
 	codeberg.org/polyfloyd/go-errorlint v1.9.0
