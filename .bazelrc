@@ -176,6 +176,8 @@ test:acceptance --define=gotags=acceptance_a
 test:acceptance --test_timeout=1100
 # Retain quiescence diagnostics even when this intermittent row passes.
 test:acceptance --test_output=all
+# Repeat only the intermittent rig row; every attempt must pass.
+test:acceptance --runs_per_test=^//test/acceptance:proxied_suspended_rig_quiescence_test$@4
 test:integration --define=gotags=integration
 test:integration --test_timeout=1100
 # The integration tier also runs the process-backed tests the unit lane
