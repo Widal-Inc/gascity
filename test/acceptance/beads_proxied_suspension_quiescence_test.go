@@ -335,8 +335,8 @@ func newQuiescenceCity(t *testing.T) *quiescenceCity {
 	t.Cleanup(func() {
 		if data, err := os.ReadFile(bdTrace.Path); err == nil {
 			for _, line := range strings.Split(string(data), "\n") {
-				if strings.Contains(line, `"source":"provider-script"`) && strings.Contains(line, `"stop"`) {
-					fmt.Printf("provider stop trace: %s\n", line)
+				if strings.Contains(line, rigDir) || strings.Contains(line, `"source":"provider-script"`) {
+					fmt.Printf("scope lifecycle trace: %s\n", line)
 				}
 			}
 		} else {
