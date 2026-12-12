@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/suspensionstate"
 )
@@ -119,7 +120,7 @@ func TestProviderOwnedLifecycleLeavesASuspendedRigCold(t *testing.T) {
 	}
 
 	t.Run("suspended while health waits for lifecycle slot", func(t *testing.T) {
-		for _, scope := range []string{"rig", "city"} {
+		for _, scope := range []string{"rig", "city", "unreadable state"} {
 			t.Run(scope, func(t *testing.T) {
 				city, rig, logPath := providerOwnedHealthFixture(t, "")
 				ctx, cancel := context.WithTimeout(context.Background(), hangBudget)
@@ -166,14 +167,26 @@ func TestProviderOwnedLifecycleLeavesASuspendedRigCold(t *testing.T) {
 				if err := setSuspended(true); err != nil {
 					t.Fatal(err)
 				}
+				if scope == "unreadable state" {
+					path := citylayout.SuspensionStateFile(city)
+					if err := os.WriteFile(path, []byte("not-json"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
 				release()
 				release = nil
 				awaitClose(t, done, "queued health")
-				if healthErr != nil {
-					t.Fatal(healthErr)
-				}
 				if ops := providerOpsLogged(t, logPath); ops != "" {
 					t.Fatalf("queued health touched the now-suspended rig: %q", ops)
+				}
+				if scope == "unreadable state" {
+					if healthErr == nil {
+						t.Fatal("queued health hid unreadable suspension state")
+					}
+					return
+				}
+				if healthErr != nil {
+					t.Fatal(healthErr)
 				}
 				// A later resume admits health normally; skipping every call would
 				// also satisfy the negative assertion above.
