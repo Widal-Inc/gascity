@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gastownhall/gascity/internal/beads/proxyendpoint"
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/pidutil"
 	"github.com/gastownhall/gascity/internal/suspensionstate"
@@ -300,7 +301,8 @@ func newQuiescenceCity(t *testing.T) *quiescenceCity {
 	bdPath, doltPath := requireProxiedTooling(t)
 	env, wrappedBD := proxiedEnvWithBD(t, bdPath, doltPath)
 	shim := newScopeRecordingBD(t, wrappedBD)
-	env = forwardBackstopSpeedup(t, env.With("BD_BIN", shim.path))
+	bdTrace := helpers.NewBDTrace(t)
+	env = forwardBackstopSpeedup(t, env.With("BD_BIN", shim.path).With("GC_BD_TRACE_JSON", bdTrace.Path))
 	// The orders the rows run, and the controller's, call bare `gc` through
 	// PATH: unless that gc is the binary under test, they never start or run
 	// another gc, and a row measures nothing or the wrong binary.
@@ -330,6 +332,40 @@ func newQuiescenceCity(t *testing.T) *quiescenceCity {
 			t.Fatalf("gc bd --rig %s list: %v\n%s", rigName, err, out)
 		}
 	}
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		if data, err := os.ReadFile(bdTrace.Path); err == nil {
+			for _, line := range strings.Split(string(data), "\n") {
+				if strings.Contains(line, `"source":"provider-script"`) && strings.Contains(line, `"stop"`) {
+					t.Logf("provider stop trace: %s", line)
+				}
+			}
+		} else {
+			t.Logf("reading provider stop trace: %v", err)
+		}
+		if data, err := os.ReadFile(filepath.Join(env.Get("GC_HOME"), "supervisor.log")); err == nil {
+			if len(data) > 64<<10 {
+				data = data[len(data)-(64<<10):]
+			}
+			t.Logf("supervisor log tail:\n%s", data)
+		} else {
+			t.Logf("reading supervisor log: %v", err)
+		}
+		for _, args := range [][]string{
+			{"trace", "status"},
+			{"trace", "reasons", "--since", "15m"},
+			{"trace", "show", "--since", "15m", "--type", "cycle_result", "--json"},
+			{"trace", "show", "--since", "15m", "--json"},
+		} {
+			out, err := city.GC(args...)
+			if len(out) > 64<<10 {
+				out = out[len(out)-(64<<10):]
+			}
+			t.Logf("gc %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+	})
 	return &quiescenceCity{city: city, rigDir: rigDir, rigName: rigName, shim: shim}
 }
 
@@ -359,6 +395,17 @@ func (q *quiescenceCity) awaitQuiescence(t *testing.T, roots ...string) {
 		}
 		if len(remaining) > 0 {
 			return false
+		}
+		for _, root := range roots {
+			proxyRoot, err := proxyendpoint.ProviderRoot(root)
+			if err != nil {
+				t.Fatalf("resolve proxy root for %s: %v", root, err)
+			}
+			ep := proxyendpoint.Inspect(proxyRoot, proxyendpoint.DefaultProcessTable())
+			t.Logf("boundary %s scope=%s proxy_root=%s verdict=%s pid=%d error=%v COLUMNS=%q", time.Now().UTC().Format(time.RFC3339Nano), root, proxyRoot, ep.Verdict, ep.Record.PID, ep.Err, os.Getenv("COLUMNS"))
+			if ep.Verdict.Live() {
+				t.Logf("live proxy argv missed by scope process census: %q", ep.Liveness.Argv)
+			}
 		}
 		return true
 	}, suspendDrainWait) {
