@@ -1,5 +1,16 @@
 # scripts — change guide
 
+## Whole-tree Go formatting uses immutable inputs
+
+`check-go-format.sh` checks every declared Go source with gofumpt and
+goimports, retaining their import insertion and deletion behavior. It runs
+goimports with the local x/tools patch's `-readonly-siblings` option only
+because the Bazel source inputs do not change during the check. That option
+reuses sibling syntax trees within an invocation and rejects `-w`; do not
+use it in a formatter that writes source files. Keep goimports batches large
+enough to reuse this cache. `go_format_contract_test` compares ordinary and
+cached import repairs and covers the script's inventory and failure behavior.
+
 ## Codex setup must accept the builtin arguments
 
 The Codex setup pin is tested at 0.174.0. Keep it compatible with the builtin
