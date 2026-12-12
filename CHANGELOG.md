@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading Notes
 
+- **Source builds require Go 1.27.5 or newer.** The module floor, Bazel SDK,
+  analyzer module, container builders and worker manifest use Go 1.27.5 to
+  fix GO-2026-7038 (`encoding/json`) and GO-2026-7052
+  (`net/http/httputil`). External builders must install Go 1.27.5 before
+  building this source; remote workers must advertise the updated manifest.
+
 - **gc no longer migrates an existing bd database's schema; an operator
   does.** `bd migrate schema` is bd's consent to a one-way schema change for
   every client of a database (gastownhall/beads#5920 on a shared server,
