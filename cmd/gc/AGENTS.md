@@ -34,4 +34,9 @@ effective suspension after acquiring the lifecycle slot. They hold the
 suspension fence through the provider call, so queued health or recovery
 leaves a newly suspended scope cold and a suspension write waits for an
 admitted call.
+Suspension admission and environment preparation precede effectful recovery
+preconditions. A refused provider admission returns an error to proxied ping
+and recovery, preserving same-generation stop permission and withholding
+readiness and successful-rung memoization. Lifecycle sweeps may treat a
+suspended scope as skipped.
 Retiring operations still visit suspended scopes.
