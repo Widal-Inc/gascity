@@ -99,6 +99,17 @@ through `run_suite`, never `exec`: a 141 (SIGPIPE) fails the push with a
 named error, because it says a writer hit a closed pipe, not whether the
 tests passed (`TestPrePushSuiteFailsClosedOnSIGPIPE`).
 
+## Worker pin skips apply only to remote execution
+
+In `bazel.yml`, a moved worker-env pin skips lane setup and tests only in
+`remote`, `fork-ro` and `fork-rw` modes, where pool workers cannot serve it.
+`local` and `cache` modes execute on the runner and must set up Bazel and run
+their suites even when the pin moves. Keep the preflight before setup:
+remote runs with a stale base, or an unchanged pin with an open drift issue,
+still fail there.
+`rbe_worker_env_drift_test.go` evaluates the mode/pin conditions and runs the
+preflight and suite shell against fixtures, including required-suite failures.
+
 ## The tmux test inventory is derived, never counted
 
 The `internal/runtime/tmux` integration inventory is `scripts/runtime-tmux-tests.manifest`

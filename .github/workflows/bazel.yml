@@ -497,7 +497,7 @@ jobs:
       # worker-env (tools/rbe/worker-env-drift): rbe-west's schedulers match
       # the worker-env pin exactly, and pool workers serve the default
       # branch's pin only. A change that moves the pin can't run remotely
-      # before it merges: the bazel run is skipped (pin-moved) and the
+      # before it merges: the remote bazel run is skipped (pin-moved) and the
       # worker-host job measures this Blacksmith host against the new
       # manifest instead, as it does for any change to the worker host
       # (measure). A remote run on a pin with an open drift issue fails here
@@ -505,7 +505,8 @@ jobs:
       # rbe-fork certificate). A pull request run whose base predates a
       # re-pin (BASE_SHA: "Re-run failed jobs" keeps the first attempt's
       # base) is told from a change that moves the pin: a remote lane on it
-      # fails with its cure instead of skipping bazel green.
+      # fails with its cure instead of skipping bazel green. Local and cache
+      # modes execute on this runner, so a moved pin does not skip their suites.
       - name: worker-env preflight
         id: worker-env
         env:
@@ -546,7 +547,7 @@ jobs:
       # have chosen with the mint closed.
       - name: Set up Bazel
         id: bazel
-        if: steps.worker-env.outputs.pin-moved != 'true'
+        if: needs.rbe.outputs.mode == 'local' || needs.rbe.outputs.mode == 'cache' || steps.worker-env.outputs.pin-moved != 'true'
         continue-on-error: ${{ startsWith(needs.rbe.outputs.mode, 'fork-') }}
         uses: ./.github/actions/setup-bazel
         env:
@@ -701,7 +702,7 @@ jobs:
       # values the ci-analytics extractor reads and redacts, never the farm.
       - name: bazel ${{ matrix.cmd }}
         id: test
-        if: steps.worker-env.outputs.pin-moved != 'true'
+        if: needs.rbe.outputs.mode == 'local' || needs.rbe.outputs.mode == 'cache' || steps.worker-env.outputs.pin-moved != 'true'
         env:
           CMD: ${{ matrix.cmd }}
           MODE: ${{ needs.rbe.outputs.mode }}
