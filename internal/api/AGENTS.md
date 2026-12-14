@@ -84,6 +84,17 @@ a sanctioned bypass of the worker boundary. Do not add others; see
   `npm run preview -- --host 127.0.0.1 --port <port>` from
   `internal/api/dashboardspa/web/frontend` after `make dashboard-build-npm`
 
+## Fresh status publication
+
+A fresh status read's timeout fallback can race its own build publishing to
+the response cache. Set `statusBuild.built` under `responseCacheMu` before
+saving that body, and check it under the same lock after loading a fallback.
+Once set, wait for `done` and answer from the build with its captured index
+and bead-cache freshness; never mark that build's own saved body as rebuilding.
+`done` closes after the cache save, so completion also guarantees visibility
+to later pollers. A stalled build still falls back to an older saved body,
+and a cold read with nothing saved still waits or ends with its request.
+
 ## Fresh active-work lookup
 
 Batch a session's assignee aliases into one live `List` call per bead store,

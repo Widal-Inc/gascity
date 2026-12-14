@@ -195,6 +195,15 @@ func (s *Server) freshStatusOutput(ctx context.Context, cacheKey string, lite bo
 			return &IndexOutput[StatusBody]{Index: b.built.Index, CacheAgeS: f.ageS, CacheRefresh: f.refresh, Body: b.built.Body}, nil
 		case <-overrun.C:
 			if out, ok := s.savedStatusOutput(cacheKey, cacheAgeSeconds(s.state.Stores().Work())); ok {
+				// The build can publish its body during the fallback lookup,
+				// before done closes. Once built is set, wait for that build
+				// instead of labelling its own saved body as rebuilding.
+				s.responseCacheMu.Lock()
+				built := b.built != nil
+				s.responseCacheMu.Unlock()
+				if built {
+					continue
+				}
 				return out, nil
 			}
 			// Nothing saved: wait on for the build. The timer fires only once.
@@ -246,8 +255,10 @@ func statusCacheFreshness(body StatusBody, f cacheFreshness) cacheFreshness {
 }
 
 // statusBuild is one detached build of a /status view. done closes when the
-// build ends; built, set before that, is the body it saved, nil when the
-// build panicked.
+// build ends; built is set under responseCacheMu before the body is saved,
+// so a fallback lookup can recognize its own build even during publication.
+// After done closes, built can be read without the lock; nil means the build
+// panicked.
 type statusBuild struct {
 	done  chan struct{}
 	built *indexedResponse[StatusBody]
@@ -336,8 +347,10 @@ func (s *Server) runStatusBuild(cacheKey string, lite bool, b *statusBuild) {
 		}()
 		index := s.latestIndex()
 		built := indexedResponse[StatusBody]{Index: index, Body: s.buildStatusBody(ctx, lite)}
-		s.storeResponse(cacheKey, responseCacheTimeBucket(time.Now()), built)
+		s.responseCacheMu.Lock()
 		b.built = &built
+		s.responseCacheMu.Unlock()
+		s.storeResponse(cacheKey, responseCacheTimeBucket(time.Now()), built)
 	})
 }
 
