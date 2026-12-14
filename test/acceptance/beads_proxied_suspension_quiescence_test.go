@@ -210,7 +210,8 @@ func newQuiescenceCity(t *testing.T) *quiescenceCity {
 	bdPath, doltPath := requireProxiedTooling(t)
 	env, wrappedBD := proxiedEnvWithBD(t, bdPath, doltPath)
 	shim := newScopeRecordingBD(t, wrappedBD)
-	env = forwardBackstopSpeedup(t, env.With("BD_BIN", shim.path))
+	bdTrace := helpers.NewBDTrace(t)
+	env = forwardBackstopSpeedup(t, env.With("BD_BIN", shim.path).With("GC_BD_TRACE_JSON", bdTrace.Path))
 	// The orders the rows run, and the controller's, call bare `gc` through
 	// PATH: unless that gc is the binary under test, they never start or run
 	// another gc, and a row measures nothing or the wrong binary.
@@ -240,6 +241,38 @@ func newQuiescenceCity(t *testing.T) *quiescenceCity {
 			t.Fatalf("gc bd --rig %s list: %v\n%s", rigName, err, out)
 		}
 	}
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		t.Logf("all rig-targeted shim calls:\n%s", strings.Join(scopeCallsUnder(shim.read(t), rigDir), "\n"))
+		if data, err := os.ReadFile(bdTrace.Path); err == nil {
+			for _, line := range strings.Split(string(data), "\n") {
+				// The Go trace also captures bd calls whose scope-specific
+				// binary resolution bypasses the ambient BD_BIN shim.
+				if strings.Contains(line, rigDir) || strings.Contains(line, `"source":"provider-script"`) {
+					t.Logf("bd trace: %s", line)
+				}
+			}
+		} else {
+			t.Logf("reading bd trace: %v", err)
+		}
+		if data, err := os.ReadFile(filepath.Join(env.Get("GC_HOME"), "supervisor.log")); err == nil {
+			if len(data) > 64<<10 {
+				data = data[len(data)-(64<<10):]
+			}
+			t.Logf("supervisor log tail:\n%s", data)
+		}
+		for _, args := range [][]string{
+			{"trace", "status"},
+			{"trace", "reasons", "--since", "15m"},
+			{"trace", "show", "--since", "15m", "--type", "cycle_result", "--json"},
+			{"trace", "show", "--since", "15m", "--json"},
+		} {
+			out, err := city.GC(args...)
+			t.Logf("gc %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+	})
 	return &quiescenceCity{city: city, rigDir: rigDir, rigName: rigName, shim: shim}
 }
 
