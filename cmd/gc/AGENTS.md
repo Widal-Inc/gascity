@@ -20,6 +20,12 @@ check; a fresh claim read cannot replace a fresh session row. The
 execution-stalled fallback leaves marked claims to this release path, including
 claims it keeps.
 
+City retirement waits for sessions and all off-tick store work to drain.
+Rig retirement waits for its sessions and its own cache and ledger-feed work,
+counted by physical store root; city and other-rig work must not delay it.
+Keep cache primes, reconciles, journal reads and row refreshes counted until
+their logical operation finishes, including gaps between bd calls: retiring
+a pair during such a gap lets the remaining read restart it after suspension.
 Suspended-scope retirement rechecks both suspension and proxied-pair liveness
 with the lifecycle slot and suspension fence held. A pair that exits while
 its stop queues gets no provider call; a later restart is still retired.
