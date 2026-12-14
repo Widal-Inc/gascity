@@ -116,6 +116,11 @@ cmd_preflight() {
 	output "drift-issue=$issue"
 	echo "worker-env: this checkout pins $pin, the default branch $base; pin-moved=$moved measure=$measure drift-issue=${issue:-none}"
 	if [ "$moved" = true ]; then
+		if [ "${WORKER_ENV_REMOTE:-}" != true ]; then
+			echo "::notice title=rbe worker-env pin moved::this change pins worker-env=$pin, the default branch $base. This run does not execute remotely, so its bazel suite runs on this runner."
+			echo "rbe worker-env: the pin moves from \`$base\` to \`$pin\`; local bazel suite runs on this runner." | summary
+			return 0
+		fi
 		echo "::warning title=rbe worker-env pin moved::this change pins worker-env=$pin, the default branch $base. Pool workers check against the default branch's pin, so none can run these actions before this merges: the remote bazel suite is skipped here and runs on the default branch after merge. This job measures its own Blacksmith host against the new manifest instead."
 		echo "rbe worker-env: the pin moves from \`$base\` to \`$pin\`; remote bazel suite skipped, host measured instead." | summary
 	elif [ "$stale" = true ]; then

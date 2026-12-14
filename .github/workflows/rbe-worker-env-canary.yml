@@ -34,7 +34,7 @@ concurrency:
 jobs:
   measure:
     name: measure the Blacksmith worker host
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: ${{ (github.repository_owner_id == '255961667' || vars.CI_RUNNER == '') && (github.ref == format('refs/heads/{0}', github.event.repository.default_branch)) }}
     # The pool runs on blacksmith-32vcpu-ubuntu-2404; the 2-vCPU runner of the
     # same image measured byte-identically (#6995) at a sixteenth of the cost.
     runs-on: blacksmith-2vcpu-ubuntu-2404
@@ -93,7 +93,7 @@ jobs:
   report:
     name: worker-env drift report
     needs: measure
-    if: "!cancelled() && needs.measure.result != 'skipped'"
+    if: ${{ (github.repository_owner_id == '255961667' || vars.CI_RUNNER == '') && (!cancelled() && needs.measure.result != 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:

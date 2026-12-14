@@ -34,17 +34,14 @@ go_test(
         exclude = ["BUILD.bazel"],
     ),
     embed = [":workladder"],
-    # The property sims in heavy_tests.txt are CPU-bound: each runs 10 to
-    # 110 s on a typical worker, and a loaded worker stretches one up to about
-    # 2.5x (the slowest seen, 269 s). rules_go gives test i of the declaration
-    # order to shard i % shard_count. Six shards put two or three sims in one
-    # shard, and two of those shards timed out at 300 s (ga-9yad1bw0). The
-    # sims sit at positions 38, 43, 44, 45, 46, 48 and 49, all different mod 9,
-    # so nine shards give each a shard of its own and the slowest sim is the
-    # floor of the split. A test added or removed ahead of them shifts those
-    # positions: scripts/workladder_shards_test.go fails when two share a shard
-    # and prints the counts that keep them apart.
-    shard_count = 9,
+    # Each of the three 100k-sequence ladder sims is split into eight
+    # separately scheduled seed ranges. Their total coverage is unchanged;
+    # a single unsplit sim can exceed 300 s on a four-CPU hosted runner.
+    # Keep every heavy test in its own shard (scripts/workladder_shards_test.go).
+    shard_count = 36,
+    # forEachRange uses min(GOMAXPROCS, 8) workers. Local scheduling must
+    # reserve those CPUs instead of the default one per test action.
+    tags = ["resources:cpu:8"],
     deps = ["//internal/testenv"],
 )
 

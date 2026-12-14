@@ -14,11 +14,11 @@ import (
 // go.mod and hold go.mod at the first patched release.
 
 // patchedGoFloor is the oldest Go release that carries the standard-library fixes
-// the module vulnerability scan requires. Go 1.27.3 ships the net/http defect
-// GO-2026-6859, which the Go module vulnerabilities check reports on every pull
-// request until the toolchain reaches 1.27.4. Raise it with each stdlib advisory;
+// the module vulnerability scan requires. Go 1.27.4 ships the encoding/json and
+// net/http/httputil defects GO-2026-7038 and GO-2026-7052, which the module scan
+// reports until the toolchain reaches 1.27.5. Raise it with each stdlib advisory;
 // never lower it.
-const patchedGoFloor = "1.27.4"
+const patchedGoFloor = "1.27.5"
 
 var goDirectiveRE = regexp.MustCompile(`(?m)^go (\d+\.\d+\.\d+)$`)
 
@@ -36,7 +36,7 @@ func goDirective(t *testing.T, rel string) string {
 func TestGoModGoDirectiveIsAtPatchedFloor(t *testing.T) {
 	have := goDirective(t, "go.mod")
 	if !semverAtLeast(parseModuleSemver(t, have), parseModuleSemver(t, patchedGoFloor)) {
-		t.Errorf("go.mod declares go %s, below the patched floor %s (GO-2026-6859); move every Go pin with it: MODULE.bazel go_sdk, gazelle.go.work, tools/nogo/go.mod, the golang images in contrib/k8s, go_repository_tools.bzl _PINS and tools/rbe/worker-env.txt", have, patchedGoFloor)
+		t.Errorf("go.mod declares go %s, below the patched floor %s (GO-2026-7038, GO-2026-7052); move every Go pin with it: MODULE.bazel go_sdk, gazelle.go.work, tools/nogo/go.mod, the golang images in contrib/k8s, go_repository_tools.bzl _PINS and tools/rbe/worker-env.txt", have, patchedGoFloor)
 	}
 }
 

@@ -14,6 +14,7 @@ concurrency:
 
 jobs:
   tap-smoke:
+    if: ${{ github.repository_owner_id == '255961667' || vars.CI_RUNNER == '' }}
     name: Tap install smoke
     runs-on: blacksmith-12vcpu-macos-15
     timeout-minutes: 30

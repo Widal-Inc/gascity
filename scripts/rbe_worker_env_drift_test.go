@@ -223,7 +223,10 @@ func TestRBEWorkerEnvDriftPreflight(t *testing.T) {
 		{name: "rbe-worker H5 check changed", basePin: e.pin, changed: ".github/actions/rbe-worker/h5.sh\n", moved: "false", measure: "false"},
 		{name: "a gascity copy of a farm script", basePin: e.pin, changed: "tools/rbe/blacksmith-worker.sh\n", moved: "false", measure: "false"},
 		{name: "similar path", basePin: e.pin, changed: "tools/rbe/worker-env.txt.orig\n", moved: "false", measure: "false"},
-		{name: "pin moved", basePin: sha256Pin("b\n"), changed: "tools/rbe/worker-env.txt\n", moved: "true", measure: "true"},
+		{
+			name: "pin moved", basePin: sha256Pin("b\n"), changed: "tools/rbe/worker-env.txt\n", moved: "true", measure: "true",
+			has: []string{"does not execute remotely"}, lacks: []string{"suite skipped", "host measured instead"},
+		},
 		{name: "default branch has no pin", basePin: "", changed: "platforms/BUILD.bazel\n", moved: "true", measure: "true"},
 		{name: "moved pin ignores its issue", basePin: sha256Pin("b\n"), changed: "x\n", issue: true, remote: "true", moved: "true", measure: "true"},
 		{name: "drift issue, local run", basePin: e.pin, changed: "x\n", issue: true, moved: "false", measure: "false"},
@@ -252,7 +255,7 @@ func TestRBEWorkerEnvDriftPreflight(t *testing.T) {
 			lacks: []string{"stale base", "pin moved"},
 		},
 		{
-			name: "merged-onto commit has no pin", basePin: pinB, onto: ontoNone, changed: "platforms/BUILD.bazel\n", moved: "true", measure: "true",
+			name: "merged-onto commit has no pin", basePin: pinB, onto: ontoNone, changed: "platforms/BUILD.bazel\n", remote: "true", moved: "true", measure: "true",
 			has: []string{"::warning title=rbe worker-env pin moved::"},
 		},
 		{
@@ -675,7 +678,7 @@ func TestRBEWorkerEnvCanaryWorkflow(t *testing.T) {
 	}
 	checkDriftUpload(t, rbeWorkerEnvCanary, measure, i, "failure()")
 	report := wf.Jobs["report"]
-	if report.If != "!cancelled() && needs.measure.result != 'skipped'" { //nolint:misspell // GitHub Actions spells it cancelled()
+	if report.If != "${{ (github.repository_owner_id == '255961667' || vars.CI_RUNNER == '') && (!cancelled() && needs.measure.result != 'skipped') }}" { //nolint:misspell // GitHub Actions spells it cancelled()
 		t.Errorf("report if %q", report.If)
 	}
 	checkDriftReportJob(t, rbeWorkerEnvCanary, report, "measure")
@@ -693,8 +696,8 @@ func TestRBEWorkerEnvCanaryWorkflow(t *testing.T) {
 // worker-env preflight before any remote bazel run. The lane job asks
 // before setup-bazel (no rbe-fork certificate for a run that would only
 // queue), counts as remote in exactly the modes setup-bazel attaches a
-// remote executor, and skips Bazel when the change moves the pin. Neither it
-// nor the coverage job (remote only, which asks too) measures its own host:
+// remote executor, and skips only remote Bazel when the change moves the pin.
+// Neither it nor the coverage job (remote only, which asks too) measures its own host:
 // the worker-host job does (TestBazelWorkerHostFetchAlwaysRuns).
 func TestBazelMultiLaneWorkerEnvPreflight(t *testing.T) {
 	const (
@@ -725,8 +728,8 @@ func TestBazelMultiLaneWorkerEnvPreflight(t *testing.T) {
 					t.Errorf("%s preflight env %s = %q, want %q", id, k, pre.Env[k], v)
 				}
 			}
-			if setup.If != skip {
-				t.Errorf("%s setup-bazel if %q, want %q (no certificate or cache restore for a moved pin)", id, setup.If, skip)
+			if id == "coverage" && setup.If != skip {
+				t.Errorf("%s setup-bazel if %q, want %q (no certificate for a moved pin)", id, setup.If, skip)
 			}
 			bazelSteps := 0
 			for i, s := range job.Steps {
@@ -737,8 +740,23 @@ func TestBazelMultiLaneWorkerEnvPreflight(t *testing.T) {
 				if i < preAt {
 					t.Errorf("%s step %q runs bazel before the worker-env preflight", id, s.Name)
 				}
-				if s.If != skip {
+				if id == "coverage" && s.If != skip {
 					t.Errorf("%s step %q if %q: a moved pin must skip it (%s)", id, s.Name, s.If, skip)
+				}
+				if id == "lane" {
+					// Evaluate the actual conditions for every execution mode;
+					// a string check alone previously locked in zero-test greens.
+					for _, mode := range []string{"local", "cache", "remote", "fork-ro", "fork-rw"} {
+						for _, moved := range []string{"false", "true"} {
+							ctx := map[string]string{"needs.rbe.outputs.mode": mode, "steps.worker-env.outputs.pin-moved": moved}
+							want := moved != "true" || mode == "local" || mode == "cache"
+							for _, step := range []ghStep{*setup, s} {
+								if got := evalGHIf(t, step.If, ctx); got != want {
+									t.Errorf("%s mode=%s pin-moved=%s: runs=%v, want %v", step.Name, mode, moved, got, want)
+								}
+							}
+						}
+					}
 				}
 			}
 			if bazelSteps == 0 {
@@ -806,8 +824,35 @@ func laneWorkerEnvStep(t *testing.T) ghStep {
 // The checkout is the PR head merged onto BASE_SHA, as fresh-merge leaves it.
 // A stale base must fail a remote lane with its cure, not skip bazel green:
 // run 37579257822 (PR #7268, attempt 2) merged with zero tests run that way.
+// Local/cache lanes execute their suite shell even on a moved pin; remote
+// modes retain their moved-pin skip and stale-base/drift failures.
+// The optional review-formulas workflow uses the same origin to exercise its
+// preflight, suite shell and finalizer without dispatching a live Actions job.
 func TestBazelLaneWorkerEnvStepStaleBase(t *testing.T) {
 	step := laneWorkerEnvStep(t)
+	lane := parseWorkflow(t, bazelMultiLaneWorkflow).Jobs["lane"]
+	_, setup := findStep(lane, func(s ghStep) bool { return s.ID == "bazel" })
+	_, suite := findStep(lane, func(s ghStep) bool { return s.ID == "test" })
+	if setup == nil || suite == nil {
+		t.Fatal("lane must set up Bazel and run its suite")
+	}
+	review := parseWorkflow(t, ".github/workflows/review-formulas.yml")
+	reviewJob := review.Jobs["review-formulas-shard"]
+	preAt, reviewPre := findStep(reviewJob, func(s ghStep) bool { return s.ID == "worker-env" })
+	setupAt, reviewSetup := findStep(reviewJob, func(s ghStep) bool { return s.Uses == "./.github/actions/setup-bazel" })
+	_, reviewSuite := findStep(reviewJob, runs("bazel test --config=ci --config=integration-review-formulas"))
+	_, reviewFinal := findStep(review.Jobs["review-formulas"], runs("SHARD_RESULT"))
+	if reviewPre == nil || reviewSetup == nil || reviewSuite == nil || reviewFinal == nil || preAt >= setupAt {
+		t.Fatal("review formulas must preflight before setup, run its suite and finalize the result")
+	}
+	if reviewPre.Env["MODE"] != "${{ needs.gate.outputs.mode }}" || reviewJob.Permissions["issues"] != "read" {
+		t.Fatal("review formulas must preflight its own execution mode with drift issue access")
+	}
+	for _, selected := range []string{"false", "true"} {
+		if got := evalGHIf(t, reviewJob.If, map[string]string{"needs.gate.outputs.run_shard": selected}); got != (selected == "true") {
+			t.Fatalf("review formulas shard runs=%v when selected=%s", got, selected)
+		}
+	}
 	tmp := t.TempDir()
 	home := filepath.Join(tmp, "home")
 	env := []string{
@@ -897,6 +942,8 @@ func TestBazelLaneWorkerEnvStepStaleBase(t *testing.T) {
 	for _, tc := range []struct {
 		name, onto, head, baseSHA, mode string
 		fail                            bool
+		drift                           bool
+		review                          bool
 		moved, measure, wantOut         string
 	}{
 		{name: "stale base, remote", onto: s0, head: h, baseSHA: s0, mode: "remote", fail: true, moved: "false", measure: "false", wantOut: "::error title=rbe worker-env stale base::"},
@@ -904,11 +951,43 @@ func TestBazelLaneWorkerEnvStepStaleBase(t *testing.T) {
 		{name: "fresh base after the re-pin", onto: s1, head: h, baseSHA: s1, mode: "remote", moved: "false", measure: "false"},
 		{name: "push event, no base-sha", onto: s0, mode: "remote", moved: "true", measure: "true", wantOut: "::warning title=rbe worker-env pin moved::"},
 		{name: "a PR that re-pins", onto: s0, head: h2, baseSHA: s0, mode: "remote", moved: "true", measure: "true", wantOut: "::warning title=rbe worker-env pin moved::"},
+		{name: "re-pin local", onto: s0, head: h2, baseSHA: s0, mode: "local", moved: "true", measure: "true"},
+		{name: "re-pin cache", onto: s0, head: h2, baseSHA: s0, mode: "cache", moved: "true", measure: "true"},
+		{name: "re-pin fork-ro", onto: s0, head: h2, baseSHA: s0, mode: "fork-ro", moved: "true", measure: "true"},
+		{name: "re-pin fork-rw", onto: s0, head: h2, baseSHA: s0, mode: "fork-rw", moved: "true", measure: "true"},
+		{name: "stale base local", onto: s0, head: h, baseSHA: s0, mode: "local", moved: "false", measure: "false"},
+		{name: "stale base fork-ro", onto: s0, head: h, baseSHA: s0, mode: "fork-ro", fail: true, moved: "false", measure: "false", wantOut: "::error title=rbe worker-env stale base::"},
+		{name: "stale base fork-rw", onto: s0, head: h, baseSHA: s0, mode: "fork-rw", fail: true, moved: "false", measure: "false", wantOut: "::error title=rbe worker-env stale base::"},
+		{name: "drift local", onto: s1, head: h, baseSHA: s1, mode: "local", drift: true, moved: "false", measure: "false"},
+		{name: "drift cache", onto: s1, head: h, baseSHA: s1, mode: "cache", drift: true, moved: "false", measure: "false"},
+		{name: "drift remote", onto: s1, head: h, baseSHA: s1, mode: "remote", drift: true, fail: true, moved: "false", measure: "false", wantOut: "::error title=rbe worker-env drift::"},
+		{name: "drift fork-ro", onto: s1, head: h, baseSHA: s1, mode: "fork-ro", drift: true, fail: true, moved: "false", measure: "false", wantOut: "::error title=rbe worker-env drift::"},
+		{name: "drift fork-rw", onto: s1, head: h, baseSHA: s1, mode: "fork-rw", drift: true, fail: true, moved: "false", measure: "false", wantOut: "::error title=rbe worker-env drift::"},
 		{name: "base-sha is not a commit", onto: s0, head: h, baseSHA: strings.Repeat("ab", 20), mode: "remote", fail: true},
 		{name: "file absent at base-sha is empty", onto: sNoFile, head: hAddFile, baseSHA: sNoFile, mode: "remote", moved: "true", measure: "true", wantOut: "::warning title=rbe worker-env pin moved::"},
+		{name: "review local unchanged", onto: s1, mode: "local", review: true, moved: "false", measure: "false"},
+		{name: "review cache unchanged", onto: s1, mode: "cache", review: true, moved: "false", measure: "false"},
+		{name: "review remote unchanged", onto: s1, mode: "remote", review: true, moved: "false", measure: "false"},
+		{name: "review local moved pin", onto: s0, head: h2, mode: "local", review: true, moved: "true", measure: "true"},
+		{name: "review cache moved pin", onto: s0, head: h2, mode: "cache", review: true, moved: "true", measure: "true"},
+		{name: "review remote moved pin", onto: s0, head: h2, mode: "remote", review: true, moved: "true", measure: "true"},
+		{name: "review local drift", onto: s1, mode: "local", review: true, drift: true, moved: "false", measure: "false"},
+		{name: "review cache drift", onto: s1, mode: "cache", review: true, drift: true, moved: "false", measure: "false"},
+		{name: "review remote drift", onto: s1, mode: "remote", review: true, drift: true, fail: true, moved: "false", measure: "false", wantOut: "::error title=rbe worker-env drift::"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			step, setup, suite := step, setup, suite
+			modeKey, wantCall := "needs.rbe.outputs.mode", "test //fixture:required "
+			if tc.review {
+				step, setup, suite = *reviewPre, reviewSetup, reviewSuite
+				modeKey = "needs.gate.outputs.mode"
+				wantCall = "test --config=ci --config=integration-review-formulas --keep_going //test/integration:integration_test"
+			}
 			dir := checkout(tc.onto, tc.head)
+			e.setIssues()
+			if tc.drift {
+				e.setIssues(driftTitle(p1), "https://x/issues/7")
+			}
 			e.output = filepath.Join(dir, "..", "output"+strconv.Itoa(n))
 			stepEnv := map[string]string{
 				"PATH":              filepath.Join(e.dir, "bin") + string(os.PathListSeparator) + os.Getenv("PATH"),
@@ -946,6 +1025,54 @@ func TestBazelLaneWorkerEnvStepStaleBase(t *testing.T) {
 				if got, _ := readStepOutput(t, e.output, k); got != v {
 					t.Errorf("output %s = %q, want %q\n%s", k, got, v, out)
 				}
+			}
+			if tc.fail {
+				return // Actions' implicit success() stops setup and tests here.
+			}
+			ctx := map[string]string{modeKey: tc.mode, "steps.worker-env.outputs.pin-moved": tc.moved}
+			wantRun := tc.moved != "true" || tc.mode == "local" || tc.mode == "cache"
+			for _, s := range []ghStep{*setup, *suite} {
+				wantStepRun := wantRun
+				if tc.review && s.Uses == "./.github/actions/setup-bazel" {
+					wantStepRun = true // The optional workflow always sets up Bazel after a successful preflight.
+				}
+				if got := evalGHIf(t, s.If, ctx); got != wantStepRun {
+					t.Fatalf("%s runs=%v, want %v (mode=%s pin-moved=%s)", s.Name, got, wantStepRun, tc.mode, tc.moved)
+				}
+			}
+			if !wantRun {
+				return
+			}
+			// Run the workflow's suite shell with a recording Bazel stand-in.
+			// Both a successful suite and a failing required suite must execute.
+			calls := filepath.Join(dir, ".tmp", "bazel-calls")
+			writeExecutable(t, filepath.Join(dir, ".tmp", "bazel"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"$BAZEL_CALLS\"\nexit \"$BAZEL_EXIT\"\n")
+			for _, rc := range []int{0, 7} {
+				cmd := exec.Command("bash", "-e", "-c", suite.Run)
+				cmd.Dir = dir
+				cmd.Env = []string{
+					"PATH=" + dir + "/.tmp:" + os.Getenv("PATH"), "CMD=test //fixture:required", "MODE=" + tc.mode,
+					"LANE=unit", "EVIDENCE_ONLY=false", "RUNNER_TEMP=" + dir + "/.tmp",
+					"GITHUB_STEP_SUMMARY=" + stepEnv["GITHUB_STEP_SUMMARY"], "BAZEL_CALLS=" + calls, "BAZEL_EXIT=" + strconv.Itoa(rc),
+				}
+				out, err := cmd.CombinedOutput()
+				if (rc == 0 && err != nil) || (rc != 0 && (err == nil || cmd.ProcessState.ExitCode() != rc)) {
+					t.Fatalf("suite error %v, want exit %d\n%s", err, rc, out)
+				}
+				if tc.review {
+					result := "success"
+					if rc != 0 {
+						result = "failure"
+					}
+					final := exec.Command("bash", "-e", "-c", reviewFinal.Run)
+					final.Env = []string{"PATH=" + os.Getenv("PATH"), "GATE_RESULT=success", "RUN_SHARD=true", "REASON=fixture", "SHARD_RESULT=" + result}
+					if out, err := final.CombinedOutput(); (err != nil) != (rc != 0) {
+						t.Fatalf("review finalizer error %v for suite exit %d\n%s", err, rc, out)
+					}
+				}
+			}
+			if got := strings.Count(e.read(calls), wantCall); got != 2 {
+				t.Fatalf("Bazel invoked %d times, want 2", got)
 			}
 		})
 	}

@@ -589,8 +589,8 @@ func TestMacRegressionSummaryAlwaysRunsAndReadsGateResult(t *testing.T) {
 		t.Fatal("mac-regression workflow has no mac-regression-summary job")
 	}
 
-	if got := strings.TrimSpace(job.If); got != "always()" {
-		t.Errorf("mac-regression-summary if = %q, want bare always() so the summary itself is never skipped (D5: an all-skipped run must not report green)", got)
+	if got := strings.TrimSpace(job.If); got != "always() && (github.repository_owner_id == '255961667' || vars.CI_RUNNER == '' || github.event_name != 'schedule')" {
+		t.Errorf("mac-regression-summary if = %q, want always() except inherited fork schedules (D5: selected suites must not report green when skipped)", got)
 	}
 	if !slices.Contains(job.Needs, "gate") {
 		t.Errorf("mac-regression-summary needs = %v, want gate", job.Needs)

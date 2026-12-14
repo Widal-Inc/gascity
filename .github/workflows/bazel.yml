@@ -68,8 +68,9 @@
 #     mode local: lanes execute on the runner with no rbe-cache lookups and
 #     no probes. The id, not the name, so an org rename never flips
 #     upstream into fork mode. Every job that runs in mode local runs on
-#     ubuntu-latest there (a fork has no Blacksmith: its jobs would queue
-#     for a day and never start), Blacksmith only in gastownhall;
+#     vars.CI_RUNNER (or ubuntu-24.04 when unset) there. A fork has no
+#     Blacksmith: those jobs would queue for a day and never start.
+#     Blacksmith stays in gastownhall;
 #     Fork PRs into gascity are unaffected (their runs have github.repository
 #     gastownhall/gascity), as is a contributor's own --config=fork-cache;
 #   - a fork run mints at most 4 rbe-fork certificates, one per lane:
@@ -149,8 +150,8 @@ jobs:
   rbe:
     name: execution mode
     # Blacksmith in gastownhall only; a fork repository's own CI has none
-    # (mode local, ubuntu-latest: the header).
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    # (mode local, fork CI_RUNNER or ubuntu-24.04: the header).
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -471,13 +472,14 @@ jobs:
     # measurements per lane (ga-vnycm2.8, seeded runner cache) took 34-58 s
     # on 2 vCPU, 23-34 s on 4 and 15-19 s on 8. Unit and acceptance are the
     # critical lanes (ga-vnycm2.12). A fork repository's own CI (mode local)
-    # has no Blacksmith: ubuntu-latest.
-    runs-on: ${{ github.repository_owner_id != '255961667' && 'ubuntu-latest' || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}
+    # has no Blacksmith: ubuntu-24.04.
+    runs-on: ${{ github.repository_owner_id != '255961667' && ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04') || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}
     timeout-minutes: 90
     permissions:
       contents: read
       issues: read # worker-env drift issues (tools/rbe/worker-env-drift)
     strategy:
+      max-parallel: ${{ github.repository_owner_id != '255961667' && vars.CI_RUNNER != '' && 2 || 256 }}
       fail-fast: false
       # Entries {lane, cmd, evidence-only?} from the rbe job's Lanes step.
       matrix:
@@ -495,7 +497,7 @@ jobs:
       # worker-env (tools/rbe/worker-env-drift): rbe-west's schedulers match
       # the worker-env pin exactly, and pool workers serve the default
       # branch's pin only. A change that moves the pin can't run remotely
-      # before it merges: the bazel run is skipped (pin-moved) and the
+      # before it merges: the remote bazel run is skipped (pin-moved) and the
       # worker-host job measures this Blacksmith host against the new
       # manifest instead, as it does for any change to the worker host
       # (measure). A remote run on a pin with an open drift issue fails here
@@ -503,7 +505,8 @@ jobs:
       # rbe-fork certificate). A pull request run whose base predates a
       # re-pin (BASE_SHA: "Re-run failed jobs" keeps the first attempt's
       # base) is told from a change that moves the pin: a remote lane on it
-      # fails with its cure instead of skipping bazel green.
+      # fails with its cure instead of skipping bazel green. Local and cache
+      # modes execute on this runner, so a moved pin does not skip their suites.
       - name: worker-env preflight
         id: worker-env
         env:
@@ -544,7 +547,7 @@ jobs:
       # have chosen with the mint closed.
       - name: Set up Bazel
         id: bazel
-        if: steps.worker-env.outputs.pin-moved != 'true'
+        if: needs.rbe.outputs.mode == 'local' || needs.rbe.outputs.mode == 'cache' || steps.worker-env.outputs.pin-moved != 'true'
         continue-on-error: ${{ startsWith(needs.rbe.outputs.mode, 'fork-') }}
         uses: ./.github/actions/setup-bazel
         env:
@@ -699,7 +702,7 @@ jobs:
       # values the ci-analytics extractor reads and redacts, never the farm.
       - name: bazel ${{ matrix.cmd }}
         id: test
-        if: steps.worker-env.outputs.pin-moved != 'true'
+        if: needs.rbe.outputs.mode == 'local' || needs.rbe.outputs.mode == 'cache' || steps.worker-env.outputs.pin-moved != 'true'
         env:
           CMD: ${{ matrix.cmd }}
           MODE: ${{ needs.rbe.outputs.mode }}
@@ -1091,7 +1094,7 @@ jobs:
     name: bazel / split-strict alert
     needs: [rbe, lane]
     if: ${{ !cancelled() && github.event_name == 'schedule' && needs.rbe.result == 'success' }}
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       actions: read # this run's jobs, for the split-strict lane's conclusion
@@ -1237,7 +1240,7 @@ jobs:
     name: bazel / test cache report
     needs: [rbe, lane]
     if: always() && needs.rbe.result == 'success' && needs.rbe.outputs.lanes != '[]'
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -1465,7 +1468,7 @@ jobs:
   sync-check:
     name: BUILD files in sync
     needs: rbe
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -1540,7 +1543,7 @@ jobs:
   worker-host:
     name: rbe worker host
     needs: rbe
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 25
     permissions:
       contents: read
@@ -1678,7 +1681,7 @@ jobs:
     name: bazel test (side-by-side)
     needs: [rbe, lane, sync-check, worker-host]
     if: always()
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     steps:
       - name: Evaluate

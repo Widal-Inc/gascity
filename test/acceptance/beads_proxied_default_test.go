@@ -764,8 +764,8 @@ func newProxiedDefaultCity(t *testing.T, rigNames ...string) *proxiedDefaultCity
 		roots = append(roots, dir)
 	}
 	t.Cleanup(func() {
-		stopIfPairsRemain(t, env, p.cityRoot, roots...)
 		helpers.RunGC(env, "", "supervisor", "stop", "--wait") //nolint:errcheck
+		stopIfPairsRemain(t, env, p.cityRoot, roots...)
 		for _, root := range roots {
 			if leaked := waitForNoDoltProcesses(t, root, 15*time.Second); len(leaked) > 0 {
 				t.Errorf("processes under %s outlived the test:\n%s", root, strings.Join(leaked, "\n"))
@@ -962,6 +962,24 @@ func TestBeadsProxiedDefaultNativeLane(t *testing.T) {
 func TestBeadsProxiedDefaultRig(t *testing.T) {
 	p := newProxiedDefaultCity(t, "testrig", "adopted-rig", "embedded-rig")
 	rigDir := p.rigs["testrig"]
+	adopted := p.rigs["adopted-rig"]
+	var adoptedProcesses []string
+	adoptStarted := false
+	// Register before Init so the city's cleanups stop its readers first,
+	// but after newProxiedDefaultCity so its final leak check still runs last.
+	// This also retires a partially initialized or unsuccessfully adopted
+	// workspace that the city never learned about.
+	t.Cleanup(func() {
+		if !adoptStarted {
+			return
+		}
+		stop := exec.Command(p.bdPath, "dolt", "stop") //nolint:gosec // resolved test binary
+		stop.Dir = adopted
+		stop.Env = p.env.Clone().With("BEADS_DIR", filepath.Join(adopted, ".beads")).ToolList()
+		if out, err := stop.CombinedOutput(); err != nil {
+			t.Errorf("cleanup: bd dolt stop for adopted rig: %v\n%s", err, out)
+		}
+	})
 	p.initDefault(t)
 
 	t.Run("bd-front-door", func(t *testing.T) {
@@ -990,7 +1008,7 @@ func TestBeadsProxiedDefaultRig(t *testing.T) {
 		// A workspace bd initialised on its own carries the proxied binding
 		// with no gc journal entry — the migrated and cloned shapes R1 covers.
 		env, bdPath, cityRoot := p.env, p.bdPath, p.cityRoot
-		adopted := p.rigs["adopted-rig"]
+		adoptStarted = true
 		initCmd := exec.Command(bdPath, "init", "--proxied-server", "--proxied-server-idle-timeout", "0", //nolint:gosec // resolved test binary
 			"-p", "adopt", "--quiet", "--skip-hooks", "--skip-agents", "--non-interactive", adopted)
 		initCmd.Dir = adopted
@@ -998,16 +1016,6 @@ func TestBeadsProxiedDefaultRig(t *testing.T) {
 		if out, err := initCmd.CombinedOutput(); err != nil {
 			t.Fatalf("bd init --proxied-server: %v\n%s", err, out)
 		}
-		// bd started this workspace's proxy; if the adoption below fails the
-		// city never learns about the scope, so retire it here rather than
-		// leave it to the city-wide stop.
-		t.Cleanup(func() {
-			stop := exec.Command(bdPath, "dolt", "stop") //nolint:gosec // resolved test binary
-			stop.Dir = adopted
-			stop.Env = env.ToolList()
-			stop.Run() //nolint:errcheck // best effort
-		})
-
 		// A workspace that already holds a beads store is an adoption, which gc
 		// makes explicit rather than inferring. No --prefix: bd keeps the
 		// prefix only in the store, and the adopted rig takes it from there.
@@ -1018,6 +1026,7 @@ func TestBeadsProxiedDefaultRig(t *testing.T) {
 		}
 		assertProxiedScope(t, proxiedNeverIdleEnv(env.Clone()), adopted, "adopted rig")
 		p.assertAdoptedUnderStorePrefix(t, "adopted-rig", "adopt")
+		adoptedProcesses = doltProcessesUnder(t, adopted)
 
 		// The clone shape: metadata says proxied-server, but bd's store is
 		// gitignored and never came along. gc must refuse rather than let bd
@@ -1050,6 +1059,20 @@ func TestBeadsProxiedDefaultRig(t *testing.T) {
 		}
 	})
 
+	t.Run("adopted-rig-lifetime", func(t *testing.T) {
+		// Adoption transfers this never-idle store to the still-running city.
+		// A child cleanup must not stop it under the parent's live readers:
+		// their next bd command would cold-start another proxy generation.
+		if len(adoptedProcesses) != 2 {
+			t.Fatalf("adoption did not leave a proxy and server: %v", adoptedProcesses)
+		}
+		got := doltProcessesUnder(t, p.rigs["adopted-rig"])
+		if strings.Join(got, "\n") != strings.Join(adoptedProcesses, "\n") {
+			t.Errorf("adopted rig processes changed while the city is still running:\nbefore:\n%s\nafter:\n%s",
+				strings.Join(adoptedProcesses, "\n"), strings.Join(got, "\n"))
+		}
+	})
+
 	t.Run("adopt-embedded-without-prefix", func(t *testing.T) {
 		// bd's default store is embedded Dolt, and like the proxied one it
 		// records its prefix only in the database. gc reads it with a
@@ -1071,6 +1094,12 @@ func TestBeadsProxiedDefaultRig(t *testing.T) {
 			t.Fatalf("gc rig add --adopt on a bd-initialised embedded workspace: %v\n%s", err, out)
 		}
 		p.assertAdoptedUnderStorePrefix(t, "embedded-rig", "emb")
+	})
+
+	t.Run("stop-quiescent", func(t *testing.T) {
+		// Prove the city's own stop retires the adopted store before the
+		// parent fallback can clean up a failed adoption.
+		p.stopQuiescent(t, adopted)
 	})
 }
 

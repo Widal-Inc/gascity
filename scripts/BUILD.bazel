@@ -1,4 +1,5 @@
 load("@rules_go//go:def.bzl", "go_test")
+load("@rules_python//python:py_test.bzl", "py_test")
 load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 exports_files([
@@ -7,6 +8,25 @@ exports_files([
     "check-goreleaser-config.sh",
     "gc-session-docker",
 ])
+
+py_test(
+    name = "go_format_contract_test",
+    size = "small",
+    srcs = ["go_format_contract_test.py"],
+    args = [
+        "$(rootpath :check-go-format.sh)",
+        "$(rootpath @cc_mvdan_gofumpt//:gofumpt)",
+        "$(rootpath @org_golang_x_tools//cmd/goimports)",
+        "$(rootpath @go_sdk//:host_compatible_root_file)",
+    ],
+    data = [
+        "check-go-format.sh",
+        "@cc_mvdan_gofumpt//:gofumpt",
+        "@go_sdk//:files",
+        "@go_sdk//:host_compatible_root_file",
+        "@org_golang_x_tools//cmd/goimports",
+    ],
+)
 
 # The repo's shell guards (formerly preflight-static steps), each with
 # exactly the inputs it reads.

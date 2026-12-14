@@ -1,0 +1,127 @@
+diff --git a/cmd/goimports/goimports.go b/cmd/goimports/goimports.go
+--- a/cmd/goimports/goimports.go
++++ b/cmd/goimports/goimports.go
+@@ -53,6 +53,7 @@
+ )
+-
++
+ func init() {
++	flag.BoolVar(&options.Env.ReadOnlySiblings, "readonly-siblings", false, "cache sibling syntax trees; requires immutable input files and cannot be used with -w")
+-	flag.BoolVar(&options.AllErrors, "e", false, "report all errors (not just the first 10 on different lines)")
++	flag.BoolVar(&options.AllErrors, "e", false, "report all errors (not just the first 10 on different lines)")
+-	flag.StringVar(&options.LocalPrefix, "local", "", "put imports beginning with this string after 3rd-party packages; comma-separated list")
++	flag.StringVar(&options.LocalPrefix, "local", "", "put imports beginning with this string after 3rd-party packages; comma-separated list")
+-	flag.BoolVar(&options.FormatOnly, "format-only", false, "if true, don't fix imports and only format. In this mode, goimports is effectively gofmt, with the addition that imports are grouped into sections.")
++	flag.BoolVar(&options.FormatOnly, "format-only", false, "if true, don't fix imports and only format. In this mode, goimports is effectively gofmt, with the addition that imports are grouped into sections.")
+@@ -244,6 +245,11 @@
+ func gofmtMain() {
+-	flag.Usage = usage
++	flag.Usage = usage
+-	paths := parseFlags()
++	paths := parseFlags()
++	if options.Env.ReadOnlySiblings && *write {
++		fmt.Fprintln(os.Stderr, "goimports: -readonly-siblings cannot be used with -w")
++		exitCode = 2
++		return
++	}
+-
++
+-	if *cpuProfile != "" {
++	if *cpuProfile != "" {
+-		bw, flush := bufferedFileWriter(*cpuProfile)
++		bw, flush := bufferedFileWriter(*cpuProfile)
+diff --git a/internal/imports/fix.go b/internal/imports/fix.go
+--- a/internal/imports/fix.go
++++ b/internal/imports/fix.go
+@@ -97,7 +97,7 @@
+ //
+ // It returns an error only if ctx is cancelled. Files with parse errors are
+ // ignored.
+-func parseOtherFiles(ctx context.Context, fset *token.FileSet, srcDir, filename string) ([]*ast.File, error) {
++func parseOtherFiles(ctx context.Context, fset *token.FileSet, srcDir, filename string, siblingCache map[string]*ast.File) ([]*ast.File, error) {
+-	// This could use go/packages but it doesn't buy much, and it fails
++	// This could use go/packages but it doesn't buy much, and it fails
+-	// with https://golang.org/issue/26296 in LoadFiles mode in some cases.
++	// with https://golang.org/issue/26296 in LoadFiles mode in some cases.
+-	considerTests := strings.HasSuffix(filename, "_test.go")
++	considerTests := strings.HasSuffix(filename, "_test.go")
+@@ -120,9 +120,17 @@
+-			continue
++			continue
+-		}
++		}
+-
++
+-		f, err := parser.ParseFile(fset, filepath.Join(srcDir, fi.Name()), nil, parser.SkipObjectResolution)
+-		if err != nil {
+-			continue
++		path := filepath.Join(srcDir, fi.Name())
++		f := siblingCache[path]
++		if f == nil {
++			var err error
++			f, err = parser.ParseFile(fset, path, nil, parser.SkipObjectResolution)
++			if err != nil {
++				continue
++			}
++			if siblingCache != nil {
++				siblingCache[path] = f
++			}
+-		}
++		}
+-
++
+-		files = append(files, f)
++		files = append(files, f)
+@@ -696,7 +704,17 @@
+-		return fixes, nil
++		return fixes, nil
+-	}
++	}
+-
++
+-	otherFiles, err := parseOtherFiles(ctx, fset, srcDir, filename)
++	// Sibling ASTs are only inspected for declarations, imports and references;
++	// their token positions are not used, and the ASTs are never modified.
++	// Reuse them only when the caller promises immutable source inputs.
++	var siblingCache map[string]*ast.File
++	if source, ok := source.(*ProcessEnvSource); ok && source.env.ReadOnlySiblings {
++		if source.env.siblingFiles == nil {
++			source.env.siblingFiles = make(map[string]*ast.File)
++		}
++		siblingCache = source.env.siblingFiles
++	}
++	otherFiles, err := parseOtherFiles(ctx, fset, srcDir, filename, siblingCache)
+-	if err != nil {
++	if err != nil {
+-		return nil, err
++		return nil, err
+-	}
++	}
+@@ -1025,6 +1043,11 @@
+ // these are misused. Also, we'd delegate the caller the decision of how to
+ // handle a broken environment.
+ type ProcessEnv struct {
++	// ReadOnlySiblings permits caching sibling ASTs for immutable source trees.
++	// It must not be enabled when any source file may change during processing.
++	ReadOnlySiblings bool
++	siblingFiles     map[string]*ast.File
++
+-	GocmdRunner *gocommand.Runner
++	GocmdRunner *gocommand.Runner
+-
++
+-	BuildFlags []string
++	BuildFlags []string
+@@ -1085,6 +1108,7 @@
+-		resolver:    nil,
++		resolver:    nil,
+-		Env:         map[string]string{},
++		Env:         map[string]string{},
+-	}
++	}
++	copy.ReadOnlySiblings = e.ReadOnlySiblings
+-	maps.Copy(copy.Env, e.Env)
++	maps.Copy(copy.Env, e.Env)
+-	return copy
++	return copy
+ }

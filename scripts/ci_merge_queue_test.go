@@ -234,6 +234,26 @@ var mqEventRef = regexp.MustCompile(`github\.event_name|github\.event\.|github\.
 // here with its merge_group value: no github.event.pull_request.* read
 // without a fallback that keeps the merge group on the same-repo path.
 var mergeQueueEventExprs = map[string]string{
+	"bazel.yml jobs.rbe.runs-on":                                     "blacksmith-2vcpu-ubuntu-2404",
+	"bazel.yml jobs.split-strict-alert.runs-on":                      "blacksmith-2vcpu-ubuntu-2404",
+	"bazel.yml jobs.bep-summary.runs-on":                             "blacksmith-2vcpu-ubuntu-2404",
+	"bazel.yml jobs.sync-check.runs-on":                              "blacksmith-2vcpu-ubuntu-2404",
+	"bazel.yml jobs.worker-host.runs-on":                             "blacksmith-2vcpu-ubuntu-2404",
+	"bazel.yml jobs.gate.runs-on":                                    "blacksmith-2vcpu-ubuntu-2404",
+	"bazel.yml jobs.lane.runs-on":                                    "blacksmith-8vcpu-ubuntu-2404",
+	"ci.yml jobs.runner-policy.runs-on":                              "blacksmith-2vcpu-ubuntu-2404",
+	"ci.yml jobs.runner-policy.steps[policy].env.TRUSTED_SOURCE":     "true",
+	"codeql.yml jobs.runner-policy.runs-on":                          "blacksmith-2vcpu-ubuntu-2404",
+	"codeql.yml jobs.runner-policy.steps[policy].env.TRUSTED_SOURCE": "true",
+	// These fork-only steps are skipped upstream; their empty native runner
+	// variables still resolve to valid hosted labels on a merge-group event.
+	"ci.yml jobs.runner-policy.steps[fork-policy].env.LINUX_RUNNER":       "ubuntu-24.04",
+	"ci.yml jobs.runner-policy.steps[fork-policy].env.WINDOWS_RUNNER":     "windows-latest",
+	"ci.yml jobs.runner-policy.steps[fork-policy].env.MACOS_RUNNER":       "macos-15",
+	"codeql.yml jobs.runner-policy.steps[fork-policy].env.LINUX_RUNNER":   "ubuntu-24.04",
+	"codeql.yml jobs.runner-policy.steps[fork-policy].env.WINDOWS_RUNNER": "windows-latest",
+	"codeql.yml jobs.runner-policy.steps[fork-policy].env.MACOS_RUNNER":   "macos-15",
+
 	// bazel.yml
 	"bazel.yml concurrency.group":                                                          "bazel-yml-" + mergeQueueRef, // the queue ref: unique per entry and base
 	"bazel.yml concurrency.cancel-in-progress":                                             "false",                      // never cancel a queue run

@@ -9,6 +9,7 @@ permissions: read-all
 
 jobs:
   analysis:
+    if: ${{ github.repository_owner_id == '255961667' || vars.CI_RUNNER == '' }}
     name: Scorecard analysis
     runs-on: ubuntu-latest
     timeout-minutes: 20

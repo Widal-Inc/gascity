@@ -24,6 +24,7 @@ import (
 	"github.com/gastownhall/gascity/internal/doctor"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/pidutil"
+	"github.com/gastownhall/gascity/internal/suspensionstate"
 )
 
 // providerLifecycleLaunchctlGetenv reads a value from `launchctl getenv` on
@@ -1411,8 +1412,17 @@ func runProviderOwnedLifecycleOpContext(parent context.Context, cityPath, op str
 }
 
 func runProviderOwnedScopeLifecycleOpContext(parent context.Context, cityPath, scopeRoot, op string) error {
-	return runProviderOwnedScopeLifecycleOpGuarded(parent, cityPath, scopeRoot, op, nil)
+	err := runProviderOwnedScopeLifecycleOpGuarded(parent, cityPath, scopeRoot, op, nil)
+	// Lifecycle sweeps leave suspended scopes cold without reporting a
+	// failure. Admission uses the guarded runner directly: a skipped call
+	// cannot count as a successful ping or recovery there.
+	if errors.Is(err, errProviderScopeSuspended) {
+		return nil
+	}
+	return err
 }
+
+var errProviderScopeSuspended = errors.New("provider-owned scope is suspended")
 
 // runProviderOwnedScopeLifecycleOpGuarded is runProviderOwnedScopeLifecycleOpContext
 // with a precondition checked while the per-city lifecycle slot is HELD, after
@@ -1425,6 +1435,12 @@ func runProviderOwnedScopeLifecycleOpContext(parent context.Context, cityPath, s
 // healthy proxy by the time the slot is granted (round4 review F3), and the
 // controller's stop of a suspended scope, which a resume may have reached by
 // then (stopStillSuspendedScope).
+// Starting operations also hold the suspension fence from their fresh state
+// check through the provider call: a health pass may have selected a scope
+// before it was suspended while waiting for the lifecycle slot.
+// Admission precedes the precondition, which may spend a generation's
+// irreversible recovery permission. A suspended scope returns
+// errProviderScopeSuspended without running the precondition or provider.
 func runProviderOwnedScopeLifecycleOpGuarded(parent context.Context, cityPath, scopeRoot, op string, precondition func() error) error {
 	provider := beadsProvider(cityPath)
 	if !strings.HasPrefix(provider, "exec:") {
@@ -1451,9 +1467,22 @@ func runProviderOwnedScopeLifecycleOpGuarded(parent context.Context, cityPath, s
 		return err
 	}
 	defer release()
-	if precondition != nil {
-		if err := precondition(); err != nil {
-			return err
+	if !providerOwnedOpRetires(op) {
+		unfence, err := suspensionstate.Fence(cityPath)
+		if err != nil {
+			return fmt.Errorf("fencing provider-owned scope %q %s: %w", scopeRoot, op, err)
+		}
+		defer unfence()
+		cfg, err := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
+		if err != nil && cityConfigFilePresent(cityPath) {
+			return fmt.Errorf("re-reading city config for provider-owned scope %q %s: %w", scopeRoot, op, err)
+		}
+		st, err := loadSuspensionState(fsys.OSFS{}, cityPath)
+		if err != nil {
+			return fmt.Errorf("re-reading suspension state for provider-owned scope %q %s: %w", scopeRoot, op, err)
+		}
+		if suspendedBeadsScopesWithState(cityPath, cfg, st).Suspended(scopeRoot) {
+			return fmt.Errorf("provider-owned scope %q %s: %w", scopeRoot, op, errProviderScopeSuspended)
 		}
 	}
 	env, err := providerLifecycleProcessEnvForScopeInitWithError(cityPath, scopeRoot, provider)
@@ -1479,6 +1508,11 @@ func runProviderOwnedScopeLifecycleOpGuarded(parent context.Context, cityPath, s
 		"BEADS_DIR":               filepath.Join(scopeRoot, ".beads"),
 		"GC_BEADS_PROVIDER_OWNED": "1",
 	})
+	if precondition != nil {
+		if err := precondition(); err != nil {
+			return err
+		}
+	}
 	return runProviderOwnedOpStrict(parent, timeout, strings.TrimPrefix(provider, "exec:"), env, op)
 }
 

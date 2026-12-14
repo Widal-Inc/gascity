@@ -15,6 +15,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/runtime"
+	"github.com/gastownhall/gascity/internal/testutil"
 )
 
 // pinStatusBucket lands every /status read of one test in a single time
@@ -166,7 +167,7 @@ func awaitSignal(t *testing.T, ch <-chan struct{}, what string) {
 	t.Helper()
 	select {
 	case <-ch:
-	case <-time.After(5 * time.Second): // hang guard, not a timing bound
+	case <-time.After(testutil.GoroutineRaceTimeout): // hang guard, not a timing bound
 		t.Fatalf("timed out waiting: %s", what)
 	}
 }
@@ -334,6 +335,90 @@ func TestHandleStatusFreshWithNothingSavedWaitsForItsBuild(t *testing.T) {
 	saved, _, ok := staleResponseAs[indexedResponse[StatusBody]](srv, "status")
 	if !ok || saved.Body.Work.Open != 1 {
 		t.Errorf("saved /status entry = %+v (ok=%v), want the fresh read's build, Work.Open 1", saved.Body.Work, ok)
+	}
+}
+
+// fallbackStatsStore holds the timeout path's cache-age lookup while a
+// status build finishes. Later lookups, including the completed build's,
+// proceed normally. An unprimed cache reports zero freshness.
+type fallbackStatsStore struct {
+	beads.Store
+	once    sync.Once
+	entered chan struct{}
+	release <-chan struct{}
+}
+
+func (s *fallbackStatsStore) IsLive() bool { return true }
+
+func (s *fallbackStatsStore) Stats() beads.CacheStats {
+	s.once.Do(func() {
+		close(s.entered)
+		<-s.release
+	})
+	return beads.CacheStats{}
+}
+
+// The timeout can win the select before the build finishes, then observe
+// that build's saved body. Such a response must use the completed build's
+// index and freshness, rather than mark its own body as rebuilding.
+func TestHandleStatusFreshBuildFinishesDuringFallback(t *testing.T) {
+	for _, warm := range []bool{false, true} {
+		t.Run(fmt.Sprintf("saved=%v", warm), func(t *testing.T) {
+			pinStatusBucket(t)
+			shortenStatusFreshBuildWait(t, 0)
+			state := newFakeState(t)
+			if _, err := state.stores["myrig"].Create(beads.Bead{Title: "new work", Type: "task"}); err != nil {
+				t.Fatal(err)
+			}
+			ep := state.eventProv.(*events.Fake)
+			ep.Record(events.Event{Type: events.BeadCreated, Actor: "human"})
+			head, err := ep.LatestSeq()
+			if err != nil {
+				t.Fatal(err)
+			}
+			releaseBuild, releaseFallback := make(chan struct{}), make(chan struct{})
+			closeBuild := sync.OnceFunc(func() { close(releaseBuild) })
+			closeFallback := sync.OnceFunc(func() { close(releaseFallback) })
+			stats := &fallbackStatsStore{Store: beads.NewMemStore(), entered: make(chan struct{}), release: releaseFallback}
+			state.cityBeadStore = stats
+			late := &lateEventProvider{Provider: state.sp, ep: ep}
+			stalled := newStalledRuntime(late, releaseBuild)
+			state.sessionProvider = stalled
+			srv := New(state)
+			t.Cleanup(func() {
+				closeBuild()
+				closeFallback()
+				srv.waitForBackground()
+			})
+			if warm {
+				srv.storeResponse("status", responseCacheTimeBucket(time.Now()), indexedResponse[StatusBody]{})
+			}
+			h := newTestCityHandlerWith(t, state, srv)
+			rec, served := serveInBackground(h, freshStatusRequest(state))
+			awaitSignal(t, stalled.entered, "the build to reach the runtime")
+			awaitSignal(t, stats.entered, "the timeout to begin its fallback lookup")
+			closeBuild()
+			srv.waitForBackground()
+			saved, _, ok := staleResponseAs[indexedResponse[StatusBody]](srv, "status")
+			if !ok || saved.Index != head || saved.Body.Work.Open != 1 {
+				t.Fatalf("saved status = %+v (ok=%v), want build index %d and Work.Open 1", saved, ok, head)
+			}
+			closeFallback()
+			awaitSignal(t, served, "the response after the build was saved")
+			if rec.Code != http.StatusOK {
+				t.Fatalf("fresh read = %d: %s", rec.Code, rec.Body.String())
+			}
+			var body StatusBody
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if body.Work.Open != 1 || responseIndex(t, rec) != head || late.lateSeq <= head {
+				t.Errorf("fresh Work.Open = %d, index = %d, mid-build index = %d; want 1, %d and a later event", body.Work.Open, responseIndex(t, rec), late.lateSeq, head)
+			}
+			if got := rec.Header().Get("X-GC-Cache-Refresh"); got != "" {
+				t.Errorf("fresh X-GC-Cache-Refresh = %q, want empty for its own build over an unprimed cache", got)
+			}
+		})
 	}
 }
 

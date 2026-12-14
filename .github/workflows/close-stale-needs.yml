@@ -9,6 +9,7 @@ permissions: {}
 
 jobs:
   close-needs-info:
+    if: ${{ github.repository_owner_id == '255961667' || vars.CI_RUNNER == '' }}
     runs-on: ubuntu-latest
     permissions:
       issues: write

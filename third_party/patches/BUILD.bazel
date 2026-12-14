@@ -12,4 +12,5 @@ exports_files([
     "rules_go_nogo_golangci_nolint.patch",
     "rules_go_nogo_main_repo_data.patch",
     "x_tools_ctrlflow_stdlib_noreturn.patch",
+    "x_tools_goimports_readonly_siblings.patch",
 ])

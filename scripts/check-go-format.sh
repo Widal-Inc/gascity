@@ -34,9 +34,19 @@ fi
 status=0
 for formatter in gofumpt goimports; do
 	bin="$gofumpt"
-	[ "$formatter" = goimports ] && bin="$goimports"
+	args=(-l)
+	batches=(-n 64 -P "$jobs")
+	if [ "$formatter" = goimports ]; then
+		bin="$goimports"
+		# Bazel's source inputs are immutable. Reuse sibling ASTs instead of
+		# reparsing large packages for every file. Keep xargs' portable argument
+		# limit, but let each invocation retain its cache across a full batch.
+		args=(-readonly-siblings -l)
+		batches=(-P 1)
+	fi
+	echo "check-go-format: checking $formatter" >&2
 	# -l prints one whole line per file, so parallel batches do not interleave.
-	if ! unformatted="$(xargs -0 -n 64 -P "$jobs" "$bin" -l <"$files")"; then
+	if ! unformatted="$(xargs -0 "${batches[@]}" "$bin" "${args[@]}" <"$files")"; then
 		status=1
 		echo "check-go-format: $formatter failed (see errors above)" >&2
 	fi
@@ -44,7 +54,9 @@ for formatter in gofumpt goimports; do
 		status=1
 		echo "check-go-format: files $formatter would change:" >&2
 		printf '%s\n' "$unformatted" | sed 's|^\./|  |' >&2
-		printf '%s\n' "$unformatted" | tr '\n' '\0' | xargs -0 "$bin" -d >&2 || true
+		args=(-d)
+		[ "$formatter" = goimports ] && args=(-readonly-siblings -d)
+		printf '%s\n' "$unformatted" | tr '\n' '\0' | xargs -0 "$bin" "${args[@]}" >&2 || true
 	fi
 done
 

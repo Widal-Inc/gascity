@@ -20,8 +20,11 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/proxyendpoint"
 	"github.com/gastownhall/gascity/internal/beads/proxyendpoint/proxyendpointtest"
+	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/rollout/gate"
+	"github.com/gastownhall/gascity/internal/suspensionstate"
 )
 
 // proxiedScopeFixture is a scope that looks, on disk, exactly like one bd serves
@@ -1662,6 +1665,116 @@ func TestProxiedRecoverRunsNothingOnceTheZombieIsGone(t *testing.T) {
 			t.Fatal(err)
 		}
 		return strings.TrimSpace(string(data))
+	}
+
+	// A refusal before the script runs must preserve both the permanent
+	// stop permission and the readiness memo for this same generation.
+	for _, scope := range []string{"rig", "city", "unreadable state"} {
+		for _, verb := range []string{"recover", "ping"} {
+			t.Run(scope+" refuses queued "+verb+" without spending it", func(t *testing.T) {
+				f, logPath, generation := setup(t)
+				t.Setenv("GC_SUSPENDED", "")
+				city := f.scopeRoot
+				if scope == "rig" {
+					city = t.TempDir()
+					cfg, err := os.ReadFile(filepath.Join(f.scopeRoot, "city.toml"))
+					if err != nil {
+						t.Fatal(err)
+					}
+					cfg = append(cfg, []byte("[[rigs]]\nname = \"r1\"\npath = \""+f.scopeRoot+"\"\n")...)
+					if err := os.WriteFile(filepath.Join(city, "city.toml"), cfg, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				ops := proxiedProviderOps{cityPath: city, observed: beads.NewGenerationSet(), recovered: beads.NewGenerationSet()}
+				call := func(ctx context.Context) error {
+					if verb == "ping" {
+						return ops.Ping(ctx, f.scopeRoot)
+					}
+					return ops.Recover(ctx, f.scopeRoot, generation)
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), hangBudget)
+				defer cancel()
+				release, err := acquireProviderSemaphore(ctx, city)
+				if err != nil {
+					t.Fatal(err)
+				}
+				selected := make(chan struct{}, 1)
+				old := providerOwnedScopeLifecycleOp
+				t.Cleanup(func() { providerOwnedScopeLifecycleOp = old })
+				providerOwnedScopeLifecycleOp = func(ctx context.Context, city, root, op string, precondition func() error) error {
+					selected <- struct{}{}
+					return runProviderOwnedScopeLifecycleOpGuarded(ctx, city, root, op, precondition)
+				}
+				done := make(chan struct{})
+				var callErr error
+				go func() { callErr = call(ctx); close(done) }()
+				defer func() {
+					cancel()
+					if release != nil {
+						release()
+					}
+					awaitClose(t, done, "queued provider cancellation")
+				}()
+				awaitClose(t, selected, "provider op selecting the running scope")
+				setSuspended := func(value bool) error {
+					if scope == "rig" {
+						return suspensionstate.SetRigSuspended(fsys.OSFS{}, city, "r1", &value)
+					}
+					return suspensionstate.SetCitySuspended(fsys.OSFS{}, city, &value)
+				}
+				if err := setSuspended(true); err != nil {
+					t.Fatal(err)
+				}
+				if scope == "unreadable state" {
+					if err := os.WriteFile(citylayout.SuspensionStateFile(city), []byte("not-json"), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				release()
+				release = nil
+				awaitClose(t, done, "queued provider refusal")
+				providerOwnedScopeLifecycleOp = old
+				if callErr == nil || errors.Is(callErr, beads.ErrProviderReportedFailure) || errors.Is(callErr, beads.ErrRecoverAlreadyIssued) {
+					t.Fatalf("queued %s = %v, want a gc-side admission refusal", verb, callErr)
+				}
+				if got := invocations(t, logPath); got != "" {
+					t.Fatalf("refused %s ran provider %q", verb, got)
+				}
+				if ops.observed.Has(generation) {
+					t.Fatal("refused operation memoized readiness without a provider call")
+				}
+				if scope == "unreadable state" {
+					if err := os.Remove(citylayout.SuspensionStateFile(city)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := setSuspended(false); err != nil {
+					t.Fatal(err)
+				}
+				if err := call(ctx); err != nil {
+					t.Fatalf("same-generation %s after resume/repair: %v", verb, err)
+				}
+				want := proxiedProviderRecoverOp
+				if verb == "ping" {
+					want = proxiedProviderProbeOp
+				}
+				if got := invocations(t, logPath); got != want {
+					t.Fatalf("provider after resume/repair = %q, want %q", got, want)
+				}
+				if !ops.observed.Has(generation) {
+					t.Fatal("successful provider call did not memoize readiness")
+				}
+				if verb == "recover" {
+					if err := call(ctx); !errors.Is(err, beads.ErrRecoverAlreadyIssued) {
+						t.Fatalf("second admitted Recover = %v, want ErrRecoverAlreadyIssued", err)
+					}
+					if got := invocations(t, logPath); got != want {
+						t.Fatalf("second recovery ran provider again: %q", got)
+					}
+				}
+			})
+		}
 	}
 
 	t.Run("the health loop replaced the zombie while the recover waited: nothing runs", func(t *testing.T) {

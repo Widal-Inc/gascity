@@ -69,16 +69,16 @@ func assertQuiescentReaderRetired(t *testing.T, cr *CityRuntime, logPath string)
 }
 
 func TestBeadsQuiescenceRetiresOnlyAfterAnInFlightCacheReconcileFinishes(t *testing.T) {
-	// Both cases retire through city quiescence; rig-only retirement (tickRetireSuspendedRigScopes) does not yet consult store work.
+	// Both cases retire through city quiescence with different cache gates.
 	for _, scope := range []string{"city-gate", "rig-gate"} {
 		t.Run(scope, func(t *testing.T) {
-			cr, _, _, logPath := quiescenceRuntime(t, "")
+			cr, _, rig, logPath := quiescenceRuntime(t, "")
 			cr.cfg.Workspace.SuspendedOnStart = true
 			cs := &controllerState{beadsQuiescent: new(atomic.Bool)}
 			cr.cs = cs
 			option := cs.reconcileGate()
 			if scope == "rig-gate" {
-				option = cs.rigReconcileGate("r1")
+				option = cs.rigReconcileGate("r1", rig)
 			}
 			gate := newQuiescenceReadGate(beads.NewMemStore())
 			cache := beads.NewCachingStore(gate, nil, option)
@@ -139,6 +139,66 @@ func TestBeadsQuiescenceRetiresOnlyAfterAnInFlightCachePrimeFinishes(t *testing.
 			assertQuiescentReaderRetired(t, cr, logPath)
 		})
 	}
+	t.Run("suspended rig", func(t *testing.T) {
+		for _, workScope := range []string{"rig", "city", "other rig"} {
+			t.Run(workScope, func(t *testing.T) {
+				cr, _, rig, logPath := quiescenceRuntime(t, "suspended_on_start = true\n")
+				t.Setenv("GC_SUSPENDED", "")
+				oldPair := suspendedScopePair
+				t.Cleanup(func() { suspendedScopePair = oldPair })
+				// Model a live proxied pair until the recording provider stops it.
+				suspendedScopePair = func(root string) (bool, bool) {
+					return samePath(root, rig), samePath(root, rig) && providerOpsLogged(t, logPath) == ""
+				}
+				cs := &controllerState{beadsQuiescent: new(atomic.Bool)}
+				cr.cs = cs
+				gate := newQuiescenceReadGate(beads.NewMemStore())
+				option := cs.rigReconcileGate("r1", rig)
+				switch workScope {
+				case "city":
+					option = cs.reconcileGate()
+				case "other rig":
+					option = cs.rigReconcileGate("other", rig+"-other")
+				}
+				cache := beads.NewCachingStore(gate, nil, option)
+				gate.armed.Store(true)
+				done := make(chan struct{})
+				var primeErr error
+				go func() {
+					defer close(done)
+					primeErr = cache.PrimeActive()
+				}()
+				t.Cleanup(func() {
+					gate.unblock()
+					awaitClose(t, done, "rig cache prime cleanup")
+				})
+				awaitClose(t, gate.entered, "rig cache prime entering its backing read")
+				cs.setSuspendedRigs(map[string]bool{"r1": true})
+				p := &tickPass{ctx: context.Background(), sessionBeads: newSessionBeadSnapshotFromInfos(nil)}
+				for range 3 {
+					cr.tickRetireSuspendedRigScopes(p)
+				}
+				want := "stop"
+				if workScope == "rig" {
+					want = ""
+				}
+				if ops := providerOpsLogged(t, logPath); ops != want {
+					t.Fatalf("rig provider ops while %s cache prime is in flight = %q, want %q", workScope, ops, want)
+				}
+				gate.unblock()
+				awaitClose(t, done, "rig cache prime finishing")
+				if primeErr != nil {
+					t.Fatalf("rig cache prime: %v", primeErr)
+				}
+				for range 3 {
+					cr.tickRetireSuspendedRigScopes(p)
+				}
+				if ops := providerOpsLogged(t, logPath); ops != "stop" {
+					t.Fatalf("rig provider ops after its cache prime finished = %q, want exactly one stop", ops)
+				}
+			})
+		}
+	})
 }
 
 // quiescenceEventLog delegates to the standard event fake. caughtUp marks the
