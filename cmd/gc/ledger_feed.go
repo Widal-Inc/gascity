@@ -312,11 +312,13 @@ type ledgerFeedRequest struct {
 	mode  string
 	// admit is the scope's gate, the reconcile gate's predicate.
 	admit func() bool
+	// work counts reads in this feed's scope, or defaults to the set hook.
+	work func() func()
 }
 
 // ledgerFeedRequest builds the feed request for one scope under cfg's mode,
 // or nil when cs has no feed set.
-func (cs *controllerState) ledgerFeedRequest(cfg *config.City, scope string, admit func() bool) *ledgerFeedRequest {
+func (cs *controllerState) ledgerFeedRequest(cfg *config.City, scope string, admit func() bool, work func() func()) *ledgerFeedRequest {
 	if cs == nil || cs.ledgerFeeds == nil {
 		return nil
 	}
@@ -325,7 +327,7 @@ func (cs *controllerState) ledgerFeedRequest(cfg *config.City, scope string, adm
 		mode = cfg.Beads.NormalizedLedgerFeed()
 	}
 	cs.ledgerFeeds.setMode(mode)
-	return &ledgerFeedRequest{set: cs.ledgerFeeds, scope: scope, mode: mode, admit: admit}
+	return &ledgerFeedRequest{set: cs.ledgerFeeds, scope: scope, mode: mode, admit: admit, work: work}
 }
 
 // ledgerFeedAttachment is the attach decision for one cache: a feed, or a
@@ -411,6 +413,7 @@ type ledgerFeed struct {
 	scope  string
 	lane   string
 	admit  func() bool
+	work   func() func()
 	cache  *beads.CachingStore
 	src    *gatedJournal
 	tailer *ledgerfeed.Tailer
@@ -463,6 +466,15 @@ type ledgerFeedCounters struct {
 	ages, applies                                               []time.Duration
 }
 
+// beginWork counts a logical read in the feed's scope, including refreshes
+// and retry passes whose next backing call could restart a retired pair.
+func (f *ledgerFeed) beginWork() func() {
+	if f.work != nil {
+		return f.work()
+	}
+	return f.set.hooks.beginWork()
+}
+
 func newLedgerFeed(req *ledgerFeedRequest, journal journalops.Journal, lane string) *ledgerFeed {
 	admit := req.admit
 	if admit == nil {
@@ -473,6 +485,7 @@ func newLedgerFeed(req *ledgerFeedRequest, journal journalops.Journal, lane stri
 		scope:   req.scope,
 		lane:    lane,
 		admit:   admit,
+		work:    req.work,
 		now:     time.Now,
 		started: time.Now(),
 		state:   ledgerFeedStateStarting,
@@ -486,7 +499,7 @@ func newLedgerFeed(req *ledgerFeedRequest, journal journalops.Journal, lane stri
 	f.src = &gatedJournal{
 		inner:  journal,
 		admit:  admit,
-		work:   req.set.hooks.beginWork,
+		work:   f.beginWork,
 		idle:   ledgerFeedIdlePoll,
 		gated:  func() { f.miss.noteUnhealthy(f.now()); f.setState(ledgerFeedStateGated, errLedgerFeedGated) },
 		readOK: f.noteReadOK,
@@ -566,7 +579,7 @@ func (f *ledgerFeed) pendingRetries() int {
 
 // retryPending refreshes the rows kept for a retry, while the gate admits it.
 func (f *ledgerFeed) retryPending() {
-	end := f.set.hooks.beginWork()
+	end := f.beginWork()
 	defer end()
 	if !f.admit() {
 		return
@@ -661,7 +674,7 @@ func (f *ledgerFeed) onGap(_ context.Context, gap ledgerfeed.Gap) error {
 // the rows kept for a retry. A row whose refresh is dropped is kept for a
 // retry rather than stalling the feed; only a closed gate fails the page.
 func (f *ledgerFeed) apply(_ context.Context, page journalops.Page) error {
-	end := f.set.hooks.beginWork()
+	end := f.beginWork()
 	defer end()
 	if !f.admit() {
 		return errLedgerFeedGated

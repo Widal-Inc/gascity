@@ -160,12 +160,13 @@ func (cr *CityRuntime) repairResumedScopes(suspended beadsScopeSuspension) {
 }
 
 // tickRetireSuspendedRigScopes stops the pair of each suspended rig whose
-// sessions have drained. It runs after the session reconcile, which is what
-// stops a suspended rig's sessions. The city scope is left to
+// sessions and off-tick store work have drained. It runs after session
+// reconciliation, which stops a suspended rig's sessions. The city scope is left to
 // enterBeadsQuiescenceIfDue: it is retired only once nothing runs at all.
-// It checks session drain only: off-tick store work (offTickStoreWorkInFlight)
-// is not consulted for a rig suspended on its own, so a late read that restarts
-// the rig's pair is undone by convergence on a later tick.
+// A cache read admitted before suspension can span several bd calls and retry
+// gaps. Wait for that logical work to finish before retiring the pair, using
+// the drain for this rig's physical scope. City and other-rig work must not
+// delay its retirement.
 func (cr *CityRuntime) tickRetireSuspendedRigScopes(p *tickPass) bool {
 	suspended := suspendedBeadsScopes(cr.cityPath, cr.cfg)
 	cr.retiredScopes.forgetResumed(suspended)
@@ -187,7 +188,7 @@ func (cr *CityRuntime) tickRetireSuspendedRigScopes(p *tickPass) bool {
 				return false
 			}
 		}
-		return true
+		return !cr.cs.rigStoreWorkInFlight(scopeRoot)
 	}
 	cr.retireSuspendedScopes(p.ctx, suspended.withoutCity(), drained)
 	return false
