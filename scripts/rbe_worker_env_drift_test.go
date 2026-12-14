@@ -826,6 +826,8 @@ func laneWorkerEnvStep(t *testing.T) ghStep {
 // run 37579257822 (PR #7268, attempt 2) merged with zero tests run that way.
 // Local/cache lanes execute their suite shell even on a moved pin; remote
 // modes retain their moved-pin skip and stale-base/drift failures.
+// The optional review-formulas workflow uses the same origin to exercise its
+// preflight, suite shell and finalizer without dispatching a live Actions job.
 func TestBazelLaneWorkerEnvStepStaleBase(t *testing.T) {
 	step := laneWorkerEnvStep(t)
 	lane := parseWorkflow(t, bazelMultiLaneWorkflow).Jobs["lane"]
@@ -833,6 +835,23 @@ func TestBazelLaneWorkerEnvStepStaleBase(t *testing.T) {
 	_, suite := findStep(lane, func(s ghStep) bool { return s.ID == "test" })
 	if setup == nil || suite == nil {
 		t.Fatal("lane must set up Bazel and run its suite")
+	}
+	review := parseWorkflow(t, ".github/workflows/review-formulas.yml")
+	reviewJob := review.Jobs["review-formulas-shard"]
+	preAt, reviewPre := findStep(reviewJob, func(s ghStep) bool { return s.ID == "worker-env" })
+	setupAt, reviewSetup := findStep(reviewJob, func(s ghStep) bool { return s.Uses == "./.github/actions/setup-bazel" })
+	_, reviewSuite := findStep(reviewJob, runs("bazel test --config=ci --config=integration-review-formulas"))
+	_, reviewFinal := findStep(review.Jobs["review-formulas"], runs("SHARD_RESULT"))
+	if reviewPre == nil || reviewSetup == nil || reviewSuite == nil || reviewFinal == nil || preAt >= setupAt {
+		t.Fatal("review formulas must preflight before setup, run its suite and finalize the result")
+	}
+	if reviewPre.Env["MODE"] != "${{ needs.gate.outputs.mode }}" || reviewJob.Permissions["issues"] != "read" {
+		t.Fatal("review formulas must preflight its own execution mode with drift issue access")
+	}
+	for _, selected := range []string{"false", "true"} {
+		if got := evalGHIf(t, reviewJob.If, map[string]string{"needs.gate.outputs.run_shard": selected}); got != (selected == "true") {
+			t.Fatalf("review formulas shard runs=%v when selected=%s", got, selected)
+		}
 	}
 	tmp := t.TempDir()
 	home := filepath.Join(tmp, "home")
@@ -924,6 +943,7 @@ func TestBazelLaneWorkerEnvStepStaleBase(t *testing.T) {
 		name, onto, head, baseSHA, mode string
 		fail                            bool
 		drift                           bool
+		review                          bool
 		moved, measure, wantOut         string
 	}{
 		{name: "stale base, remote", onto: s0, head: h, baseSHA: s0, mode: "remote", fail: true, moved: "false", measure: "false", wantOut: "::error title=rbe worker-env stale base::"},
@@ -945,8 +965,24 @@ func TestBazelLaneWorkerEnvStepStaleBase(t *testing.T) {
 		{name: "drift fork-rw", onto: s1, head: h, baseSHA: s1, mode: "fork-rw", drift: true, fail: true, moved: "false", measure: "false", wantOut: "::error title=rbe worker-env drift::"},
 		{name: "base-sha is not a commit", onto: s0, head: h, baseSHA: strings.Repeat("ab", 20), mode: "remote", fail: true},
 		{name: "file absent at base-sha is empty", onto: sNoFile, head: hAddFile, baseSHA: sNoFile, mode: "remote", moved: "true", measure: "true", wantOut: "::warning title=rbe worker-env pin moved::"},
+		{name: "review local unchanged", onto: s1, mode: "local", review: true, moved: "false", measure: "false"},
+		{name: "review cache unchanged", onto: s1, mode: "cache", review: true, moved: "false", measure: "false"},
+		{name: "review remote unchanged", onto: s1, mode: "remote", review: true, moved: "false", measure: "false"},
+		{name: "review local moved pin", onto: s0, head: h2, mode: "local", review: true, moved: "true", measure: "true"},
+		{name: "review cache moved pin", onto: s0, head: h2, mode: "cache", review: true, moved: "true", measure: "true"},
+		{name: "review remote moved pin", onto: s0, head: h2, mode: "remote", review: true, moved: "true", measure: "true"},
+		{name: "review local drift", onto: s1, mode: "local", review: true, drift: true, moved: "false", measure: "false"},
+		{name: "review cache drift", onto: s1, mode: "cache", review: true, drift: true, moved: "false", measure: "false"},
+		{name: "review remote drift", onto: s1, mode: "remote", review: true, drift: true, fail: true, moved: "false", measure: "false", wantOut: "::error title=rbe worker-env drift::"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			step, setup, suite := step, setup, suite
+			modeKey, wantCall := "needs.rbe.outputs.mode", "test //fixture:required "
+			if tc.review {
+				step, setup, suite = *reviewPre, reviewSetup, reviewSuite
+				modeKey = "needs.gate.outputs.mode"
+				wantCall = "test --config=ci --config=integration-review-formulas --keep_going //test/integration:integration_test"
+			}
 			dir := checkout(tc.onto, tc.head)
 			e.setIssues()
 			if tc.drift {
@@ -993,11 +1029,15 @@ func TestBazelLaneWorkerEnvStepStaleBase(t *testing.T) {
 			if tc.fail {
 				return // Actions' implicit success() stops setup and tests here.
 			}
-			ctx := map[string]string{"needs.rbe.outputs.mode": tc.mode, "steps.worker-env.outputs.pin-moved": tc.moved}
+			ctx := map[string]string{modeKey: tc.mode, "steps.worker-env.outputs.pin-moved": tc.moved}
 			wantRun := tc.moved != "true" || tc.mode == "local" || tc.mode == "cache"
 			for _, s := range []ghStep{*setup, *suite} {
-				if got := evalGHIf(t, s.If, ctx); got != wantRun {
-					t.Fatalf("%s runs=%v, want %v (mode=%s pin-moved=%s)", s.Name, got, wantRun, tc.mode, tc.moved)
+				wantStepRun := wantRun
+				if tc.review && s.Uses == "./.github/actions/setup-bazel" {
+					wantStepRun = true // The optional workflow always sets up Bazel after a successful preflight.
+				}
+				if got := evalGHIf(t, s.If, ctx); got != wantStepRun {
+					t.Fatalf("%s runs=%v, want %v (mode=%s pin-moved=%s)", s.Name, got, wantStepRun, tc.mode, tc.moved)
 				}
 			}
 			if !wantRun {
@@ -1019,8 +1059,19 @@ func TestBazelLaneWorkerEnvStepStaleBase(t *testing.T) {
 				if (rc == 0 && err != nil) || (rc != 0 && (err == nil || cmd.ProcessState.ExitCode() != rc)) {
 					t.Fatalf("suite error %v, want exit %d\n%s", err, rc, out)
 				}
+				if tc.review {
+					result := "success"
+					if rc != 0 {
+						result = "failure"
+					}
+					final := exec.Command("bash", "-e", "-c", reviewFinal.Run)
+					final.Env = []string{"PATH=" + os.Getenv("PATH"), "GATE_RESULT=success", "RUN_SHARD=true", "REASON=fixture", "SHARD_RESULT=" + result}
+					if out, err := final.CombinedOutput(); (err != nil) != (rc != 0) {
+						t.Fatalf("review finalizer error %v for suite exit %d\n%s", err, rc, out)
+					}
+				}
 			}
-			if got := strings.Count(e.read(calls), "test //fixture:required "); got != 2 {
+			if got := strings.Count(e.read(calls), wantCall); got != 2 {
 				t.Fatalf("Bazel invoked %d times, want 2", got)
 			}
 		})

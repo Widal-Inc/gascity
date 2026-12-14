@@ -3382,8 +3382,8 @@ calls = 1
 [[count]]
 path = "scripts/rbe_worker_env_drift_test.go"
 resource = "subprocess"
-calls = 3
-medium = 3
+calls = 4
+medium = 4
 
 [[count]]
 path = "scripts/rbe_worker_env_grace_test.go"

@@ -104,11 +104,14 @@ tests passed (`TestPrePushSuiteFailsClosedOnSIGPIPE`).
 In `bazel.yml`, a moved worker-env pin skips lane setup and tests only in
 `remote`, `fork-ro` and `fork-rw` modes, where pool workers cannot serve it.
 `local` and `cache` modes execute on the runner and must set up Bazel and run
-their suites even when the pin moves. Keep the preflight before setup:
+their suites even when the pin moves. The same mode/pin rule applies to the
+opt-in `review-formulas.yml` suite; preserve its explicit shard selection.
+Keep the preflight before setup:
 remote runs with a stale base, or an unchanged pin with an open drift issue,
 still fail there.
 `rbe_worker_env_drift_test.go` evaluates the mode/pin conditions and runs the
-preflight and suite shell against fixtures, including required-suite failures.
+preflight and suite shell against fixtures, including required-suite failures
+and propagation of a selected review-formulas suite failure to its finalizer.
 
 ## The tmux test inventory is derived, never counted
 

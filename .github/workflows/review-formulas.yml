@@ -265,7 +265,8 @@ jobs:
       - name: Create Bazel test tmpdir
         run: mkdir -p /tmp/bt
       - name: bazel test (review formulas)
-        if: steps.worker-env.outputs.pin-moved != 'true'
+        # Local/cache runs execute on this runner even when no remote worker serves the pin.
+        if: needs.gate.outputs.mode == 'local' || needs.gate.outputs.mode == 'cache' || steps.worker-env.outputs.pin-moved != 'true'
         run: |
           bazel test --config=ci --config=integration-review-formulas --keep_going \
             //test/integration:integration_test
