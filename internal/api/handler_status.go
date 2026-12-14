@@ -197,7 +197,7 @@ func (s *Server) freshStatusOutput(ctx context.Context, cacheKey string, lite bo
 			if out, ok := s.savedStatusOutput(cacheKey, cacheAgeSeconds(s.state.Stores().Work())); ok {
 				// The build can publish its body during the fallback lookup,
 				// before done closes. Once built is set, wait for that build
-				// instead of labelling its own saved body as rebuilding.
+				// instead of labeling its own saved body as rebuilding.
 				s.responseCacheMu.Lock()
 				built := b.built != nil
 				s.responseCacheMu.Unlock()
