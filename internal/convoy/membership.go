@@ -287,7 +287,14 @@ func checkExternalDependents(scope CancellationScope, convoy beads.Bead, selecte
 		for _, id := range group {
 			list, found := edges[id]
 			if !found {
-				return fmt.Errorf("dependency inventory for %s in %s is incomplete", id, scope.Name)
+				// Some stores omit edge-free rows from the batch map.
+				row, err := scope.Reader.Get(id)
+				if err != nil {
+					return fmt.Errorf("confirming dependency anchor %s in %s: %w", id, scope.Name, err)
+				}
+				if row.ID != id {
+					return fmt.Errorf("dependency inventory for %s in %s is incomplete", id, scope.Name)
+				}
 			}
 			for _, dep := range list {
 				target, capability := beads.ExternalBlockerTarget(dep.DependsOnID)

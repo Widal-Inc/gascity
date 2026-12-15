@@ -60,6 +60,9 @@ func TestTrackedConvoyCancelClosesDependentsBeforeRunningWork(t *testing.T) {
 	requireNoError(t, err)
 	unrelated, err := store.Create(beads.Bead{Title: "unrelated"})
 	requireNoError(t, err)
+	otherStore := convoyRigFlagStore(t, env.city, "frontend")
+	foreign, err := otherStore.Create(beads.Bead{Title: "unrelated rig work"})
+	requireNoError(t, err)
 	requireNoError(t, store.DepAdd(b.ID, a.ID, "blocks"))
 	requireNoError(t, store.DepAdd(c.ID, b.ID, "blocks"))
 	convoyID := convoyRigFlagCreate(t, "--city", env.city, "convoy", "create", "manual", a.ID, b.ID, c.ID)
@@ -135,6 +138,11 @@ func TestTrackedConvoyCancelClosesDependentsBeforeRunningWork(t *testing.T) {
 	requireNoError(t, err)
 	if current.Revision != unrelated.Revision || current.Status != unrelated.Status {
 		t.Fatal("cancellation changed unrelated work")
+	}
+	current, err = otherStore.Get(foreign.ID)
+	requireNoError(t, err)
+	if current.Revision != foreign.Revision || current.Status != foreign.Status {
+		t.Fatal("cancellation changed unrelated rig work")
 	}
 
 	if claim := currentClaimStamp(t, store, seat.ID); claim != a.ID {
