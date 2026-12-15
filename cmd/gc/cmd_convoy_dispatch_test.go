@@ -192,6 +192,8 @@ func TestTrackedConvoyCancelRefusesSharedOrUnresolvedWork(t *testing.T) {
 		{name: "missing", want: "cannot resolve tracked bead"},
 		{name: "membership read fails", want: "membership read unavailable"},
 		{name: "dependent", want: "open dependent outside the convoy"},
+		{name: "convoy dependent", want: "open dependent outside the convoy"},
+		{name: "external dependent", want: "open dependent outside the convoy"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mem := beads.NewMemStore()
@@ -201,6 +203,7 @@ func TestTrackedConvoyCancelRefusesSharedOrUnresolvedWork(t *testing.T) {
 			work, err := store.Create(beads.Bead{Title: "work"})
 			requireNoError(t, err)
 			requireNoError(t, store.DepAdd(convoy.ID, work.ID, "tracks"))
+			var otherScopes []convoyStoreView
 			switch tc.name {
 			case "shared":
 				other, err := store.Create(beads.Bead{Title: "other", Type: "convoy"})
@@ -211,13 +214,25 @@ func TestTrackedConvoyCancelRefusesSharedOrUnresolvedWork(t *testing.T) {
 				store = convoyJoinedMembershipStore{MemStore: mem}
 			case "membership read fails":
 				store = convoyMembershipReadFailure{Store: store, convoyID: convoy.ID}
-			case "dependent":
+			case "dependent", "convoy dependent":
 				dependent, err := store.Create(beads.Bead{Title: "outside"})
 				requireNoError(t, err)
-				requireNoError(t, store.DepAdd(dependent.ID, work.ID, "waits-for"))
+				blocker := work.ID
+				if tc.name == "convoy dependent" {
+					blocker = convoy.ID
+				}
+				requireNoError(t, store.DepAdd(dependent.ID, blocker, "waits-for"))
+			case "external dependent":
+				other := beads.NewMemStore()
+				other.IDPrefix = "rg"
+				dependent, err := other.Create(beads.Bead{Title: "outside the city store"})
+				requireNoError(t, err)
+				requireNoError(t, other.DepAdd(dependent.ID, "external:"+work.ID, "blocks"))
+				otherScopes = append(otherScopes, convoyStoreView{path: "rig", store: other})
 			}
 			var stderr bytes.Buffer
-			code, found := tryCancelTrackedConvoy("", nil, []convoyStoreView{{store: store}}, convoy.ID, true, false, io.Discard, &stderr)
+			views := append([]convoyStoreView{{store: store}}, otherScopes...)
+			code, found := tryCancelTrackedConvoy("", nil, views, convoy.ID, true, false, io.Discard, &stderr)
 			if code != 1 || !found || !strings.Contains(stderr.String(), tc.want) {
 				t.Fatalf("cancel = (%d, %v), stderr %q; want refusal containing %q", code, found, stderr.String(), tc.want)
 			}
@@ -230,6 +245,61 @@ func TestTrackedConvoyCancelRefusesSharedOrUnresolvedWork(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestTrackedConvoyCancelRefusesMembershipChangeBeforeApply(t *testing.T) {
+	store := beadstest.Work(beads.NewMemStore())
+	convoy, err := store.Create(beads.Bead{Title: "manual", Type: "convoy"})
+	requireNoError(t, err)
+	work, err := store.Create(beads.Bead{Title: "work"})
+	requireNoError(t, err)
+	requireNoError(t, store.DepAdd(convoy.ID, work.ID, "tracks"))
+
+	plan, err := convoycore.PlanCancellation(store, convoy, nil)
+	requireNoError(t, err)
+	requireNoError(t, store.DepRemove(convoy.ID, work.ID))
+	if err := plan.Apply(); err == nil || !strings.Contains(err.Error(), "changed during cancellation") {
+		t.Fatalf("apply = %v, want changed membership refusal", err)
+	}
+	for _, original := range []beads.Bead{convoy, work} {
+		current, err := store.Get(original.ID)
+		requireNoError(t, err)
+		if current.Status != original.Status || current.Metadata[beadmeta.OutcomeMetadataKey] != "" {
+			t.Fatalf("refused cancellation changed %s: %+v", current.ID, current)
+		}
+	}
+}
+
+func TestTrackedConvoyCancelLeavesNoAuditOnWriteConflict(t *testing.T) {
+	store := beadstest.Work(beads.NewMemStore())
+	convoy, err := store.Create(beads.Bead{Title: "manual", Type: "convoy"})
+	requireNoError(t, err)
+	first, err := store.Create(beads.Bead{Title: "first"})
+	requireNoError(t, err)
+	second, err := store.Create(beads.Bead{Title: "second"})
+	requireNoError(t, err)
+	for _, member := range []beads.Bead{first, second} {
+		requireNoError(t, store.DepAdd(convoy.ID, member.ID, "tracks"))
+	}
+
+	plan, err := convoycore.PlanCancellation(store, convoy, nil)
+	requireNoError(t, err)
+	title := "updated concurrently"
+	requireNoError(t, store.Update(second.ID, beads.UpdateOpts{Title: &title}))
+	if err := plan.Apply(); err == nil {
+		t.Fatal("cancellation committed despite a changed member revision")
+	}
+	for _, original := range []beads.Bead{convoy, first, second} {
+		current, err := store.Get(original.ID)
+		requireNoError(t, err)
+		if current.Status != original.Status || current.Metadata[beadmeta.OutcomeMetadataKey] != "" ||
+			current.CloseReason != "" {
+			t.Fatalf("failed close wrote terminal state or audit metadata to %s: %+v", current.ID, current)
+		}
+	}
+	retry, err := convoycore.PlanCancellation(store, convoy, nil)
+	requireNoError(t, err)
+	requireNoError(t, retry.Apply())
 }
 
 func TestDrainItemRecipeVarsIncludesRuntimeMetadata(t *testing.T) {

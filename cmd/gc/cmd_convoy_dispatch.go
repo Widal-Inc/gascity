@@ -1856,6 +1856,7 @@ to close them as skipped, dependents first, and retain their history.
 The command refuses when it cannot read the full membership, a member is
 shared with another open convoy, or an open dependent is outside the convoy.
 Cancel nested convoys and formula workflows using their own IDs.
+Applying the cancellation requires a store that supports atomic batch closes.
 
 For a formula workflow, searches city and rig stores for the root and its
 descendants. Use --apply to close them as skipped. To remove formula
@@ -2010,13 +2011,8 @@ func cmdWorkflowDelete(workflowID string, apply, deleteBeads bool, stdout, stder
 
 	var matches []workflowStoreMatch
 
-	var openErr error
 	stores, err := openConvoyStores(cfg, cityPath, workflowID, func(dir string) (beads.Store, error) {
-		store, err := openControlStoreAtForCity(dir, cityPath, cfg)
-		if err != nil {
-			openErr = errors.Join(openErr, fmt.Errorf("opening %s: %w", dir, err))
-		}
-		return store, err
+		return openControlStoreAtForCity(dir, cityPath, cfg)
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "gc workflow delete: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -2077,11 +2073,16 @@ func cmdWorkflowDelete(workflowID string, apply, deleteBeads bool, stdout, stder
 		}
 	}
 	if total == 0 {
-		if openErr != nil {
-			fmt.Fprintf(stderr, "gc convoy delete: could not resolve convoy %s: %v\n", workflowID, openErr) //nolint:errcheck // best-effort stderr
+		workViews, code := openEveryStoreAt(cityPath, stderr, "gc convoy delete", "convoy", false)
+		if code != 0 {
+			return code
+		}
+		workViews, err = federateSweepViews(cityPath, workViews)
+		if err != nil {
+			fmt.Fprintf(stderr, "gc convoy delete: %v\n", err) //nolint:errcheck // best-effort stderr
 			return 1
 		}
-		if code, found := tryCancelTrackedConvoy(cityPath, routes, stores, workflowID, apply, deleteBeads, stdout, stderr); found {
+		if code, found := tryCancelTrackedConvoy(cityPath, routes, workViews, workflowID, apply, deleteBeads, stdout, stderr); found {
 			return code
 		}
 		fmt.Fprintf(stderr, "gc workflow delete: no beads found for workflow %s\n", workflowID) //nolint:errcheck // best-effort stderr
@@ -2146,18 +2147,30 @@ func tryCancelTrackedConvoy(cityPath string, routes *storageRoutes, stores []con
 	if owner == nil {
 		return 0, false
 	}
-	if err := cancelTrackedConvoy(scopeStores(cityPath, routes, owner).Work(), convoy, apply, deleteBeads, stdout); err != nil {
+	var scopes []convoycore.CancellationScope
+	for _, view := range stores {
+		if beads.SameStore(owner, view.store) {
+			continue
+		}
+		edges, _ := beads.As[beads.DependencyBatchLister](view.store)
+		scopes = append(scopes, convoycore.CancellationScope{
+			Name:   view.path,
+			Reader: beads.HandlesFor(view.store).Live,
+			Edges:  edges,
+		})
+	}
+	if err := cancelTrackedConvoy(scopeStores(cityPath, routes, owner).Work(), convoy, scopes, apply, deleteBeads, stdout); err != nil {
 		fmt.Fprintf(stderr, "gc convoy delete: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1, true
 	}
 	return 0, true
 }
 
-func cancelTrackedConvoy(store beads.WorkStore, convoy beads.Bead, apply, deleteBeads bool, stdout io.Writer) error {
+func cancelTrackedConvoy(store beads.WorkStore, convoy beads.Bead, scopes []convoycore.CancellationScope, apply, deleteBeads bool, stdout io.Writer) error {
 	if deleteBeads {
 		return fmt.Errorf("--delete is only supported for formula workflows; use --apply to cancel tracked convoy %s", convoy.ID)
 	}
-	plan, err := convoycore.PlanCancellation(store, convoy)
+	plan, err := convoycore.PlanCancellation(store, convoy, scopes)
 	if err != nil {
 		return err
 	}

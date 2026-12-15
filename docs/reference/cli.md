@@ -1369,6 +1369,7 @@ to close them as skipped, dependents first, and retain their history.
 The command refuses when it cannot read the full membership, a member is
 shared with another open convoy, or an open dependent is outside the convoy.
 Cancel nested convoys and formula workflows using their own IDs.
+Applying the cancellation requires a store that supports atomic batch closes.
 
 For a formula workflow, searches city and rig stores for the root and its
 descendants. Use --apply to close them as skipped. To remove formula
