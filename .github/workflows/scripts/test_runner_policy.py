@@ -6,6 +6,16 @@ import runner_policy
 
 
 class RunnerPolicyTests(unittest.TestCase):
+    def test_fork_ci_uses_compatible_hosted_runners(self) -> None:
+        use_blacksmith, _, runners = runner_policy.select_runners(
+            "pull_request", "contributor", set(), fork_hosted_runners=True,
+        )
+
+        self.assertFalse(use_blacksmith)
+        for size in (2, 8, 16, 32):
+            self.assertEqual(runners[f"runner_{size}vcpu"], "ubuntu-24.04")
+        self.assertEqual(runners["runner_windows"], "windows-latest")
+
     def test_load_allowlist_ignores_comments_and_case_normalizes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "allowlist.txt"

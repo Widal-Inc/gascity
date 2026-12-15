@@ -19,3 +19,8 @@ that fresh row, never the stop plan's snapshot. Both paths share the live eviden
 check; a fresh claim read cannot replace a fresh session row. The
 execution-stalled fallback leaves marked claims to this release path, including
 claims it keeps.
+
+Tracked convoy cancellation must read complete membership and check for live
+dependents and shared work before closing any member. Close the dependents
+first and keep the tracking edges and closed beads. The reconciler retires a
+seat whose canceled claim no longer supplies work.

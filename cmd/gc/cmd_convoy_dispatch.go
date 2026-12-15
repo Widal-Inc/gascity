@@ -1843,28 +1843,35 @@ func propagateDynamicScopeMetadata(step *formula.RecipeStep, source beads.Bead) 
 }
 
 func newConvoyDeleteCmd(stdout, stderr io.Writer) *cobra.Command {
-	var force bool
+	var apply bool
 	var deleteBeads bool
 	cmd := &cobra.Command{
 		Use:   "delete <convoy-id>",
-		Short: "Close or delete a convoy and all its beads",
-		Long: `Close all open beads in a convoy, or delete them.
+		Short: "Cancel a tracked convoy or clean up a formula workflow",
+		Long: `Close the open beads in a tracked convoy or formula workflow.
 
-Searches all stores (city + rigs) for the convoy root and all beads
-with matching gc.root_bead_id. Without --force, shows a preview.
+For a convoy made with gc convoy create, the preview lists the unfinished
+members in the order they will close, followed by the convoy. Use --apply
+to close them as skipped, dependents first, and retain their history.
+The command refuses when it cannot read the full membership, a member is
+shared with another open convoy, or an open dependent is outside the convoy.
+Cancel nested convoys and formula workflows using their own IDs.
+Applying the cancellation requires a store that supports atomic batch closes.
 
-By default, beads are closed with gc.outcome=skipped. Use --delete to
-remove them from the store via bd delete --cascade --force.`,
+For a formula workflow, searches city and rig stores for the root and its
+descendants. Use --apply to close them as skipped. To remove formula
+workflow beads from the store, use --apply --delete.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			if cmdWorkflowDelete(args[0], force, deleteBeads, stdout, stderr) != 0 {
+			if cmdWorkflowDelete(args[0], apply, deleteBeads, stdout, stderr) != 0 {
 				return errExit
 			}
 			return nil
 		},
 	}
-	cmd.Flags().BoolVarP(&force, "force", "f", false, "Actually close/delete (without this, shows preview)")
-	cmd.Flags().BoolVar(&deleteBeads, "delete", false, "Delete beads from the store instead of closing")
+	cmd.Flags().BoolVar(&apply, "apply", false, "Apply the operation (default: preview)")
+	cmd.Flags().BoolVarP(&apply, "force", "f", false, "Alias for --apply")
+	cmd.Flags().BoolVar(&deleteBeads, "delete", false, "Permanently delete formula workflow beads")
 	return cmd
 }
 
@@ -1989,7 +1996,7 @@ func workflowDeleteRunnerForView(cfg *config.City, cityPath string, view convoyS
 	return workflowDeleteRunnerForPath(cfg, cityPath, view.path)
 }
 
-func cmdWorkflowDelete(workflowID string, force, deleteBeads bool, stdout, stderr io.Writer) int {
+func cmdWorkflowDelete(workflowID string, apply, deleteBeads bool, stdout, stderr io.Writer) int {
 	cityPath, err := resolveCity()
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "gc workflow delete: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -2066,6 +2073,18 @@ func cmdWorkflowDelete(workflowID string, force, deleteBeads bool, stdout, stder
 		}
 	}
 	if total == 0 {
+		workViews, code := openEveryStoreAt(cityPath, stderr, "gc convoy delete", "convoy", false)
+		if code != 0 {
+			return code
+		}
+		workViews, err = federateSweepViews(cityPath, workViews)
+		if err != nil {
+			fmt.Fprintf(stderr, "gc convoy delete: %v\n", err) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+		if code, found := tryCancelTrackedConvoy(cityPath, routes, workViews, workflowID, apply, deleteBeads, stdout, stderr); found {
+			return code
+		}
 		fmt.Fprintf(stderr, "gc workflow delete: no beads found for workflow %s\n", workflowID) //nolint:errcheck // best-effort stderr
 		return 1
 	}
@@ -2079,8 +2098,8 @@ func cmdWorkflowDelete(workflowID string, force, deleteBeads bool, stdout, stder
 		fmt.Fprintf(stdout, "  %s: %d beads\n", m.label, len(m.beads)) //nolint:errcheck // best-effort stdout
 	}
 
-	if !force {
-		fmt.Fprintln(stdout, "\nDry run. Use --force to proceed.") //nolint:errcheck // best-effort stdout
+	if !apply {
+		fmt.Fprintln(stdout, "\nDry run. Use --apply to proceed.") //nolint:errcheck // best-effort stdout
 		return 0
 	}
 
@@ -2102,6 +2121,72 @@ func cmdWorkflowDelete(workflowID string, force, deleteBeads bool, stdout, stder
 	}
 	fmt.Fprintf(stdout, "Closed %d open beads\n", closed) //nolint:errcheck // best-effort stdout
 	return 0
+}
+
+func tryCancelTrackedConvoy(cityPath string, routes *storageRoutes, stores []convoyStoreView, id string, apply, deleteBeads bool, stdout, stderr io.Writer) (int, bool) {
+	var owner beads.Store
+	var convoy beads.Bead
+	for _, view := range stores {
+		b, err := view.store.Get(id)
+		if errors.Is(err, beads.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "gc convoy delete: locating convoy %s: %v\n", id, err) //nolint:errcheck // best-effort stderr
+			return 1, true
+		}
+		if b.ID != id || b.Type != "convoy" {
+			continue
+		}
+		if owner != nil {
+			fmt.Fprintf(stderr, "gc convoy delete: convoy %s belongs to more than one store\n", id) //nolint:errcheck // best-effort stderr
+			return 1, true
+		}
+		owner, convoy = view.store, b
+	}
+	if owner == nil {
+		return 0, false
+	}
+	var scopes []convoycore.CancellationScope
+	for _, view := range stores {
+		if beads.SameStore(owner, view.store) {
+			continue
+		}
+		edges, _ := beads.As[beads.DependencyBatchLister](view.store)
+		scopes = append(scopes, convoycore.CancellationScope{
+			Name:   view.path,
+			Reader: beads.HandlesFor(view.store).Live,
+			Edges:  edges,
+		})
+	}
+	if err := cancelTrackedConvoy(scopeStores(cityPath, routes, owner).Work(), convoy, scopes, apply, deleteBeads, stdout); err != nil {
+		fmt.Fprintf(stderr, "gc convoy delete: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1, true
+	}
+	return 0, true
+}
+
+func cancelTrackedConvoy(store beads.WorkStore, convoy beads.Bead, scopes []convoycore.CancellationScope, apply, deleteBeads bool, stdout io.Writer) error {
+	if deleteBeads {
+		return fmt.Errorf("--delete is only supported for formula workflows; use --apply to cancel tracked convoy %s", convoy.ID)
+	}
+	plan, err := convoycore.PlanCancellation(store, convoy, scopes)
+	if err != nil {
+		return err
+	}
+	ordered := plan.Members()
+	fmt.Fprintf(stdout, "Convoy %s: %d unfinished members — close as skipped\n", convoy.ID, len(ordered)) //nolint:errcheck // best-effort stdout
+	for _, id := range ordered {
+		fmt.Fprintf(stdout, "  %s\n", id) //nolint:errcheck // best-effort stdout
+	}
+	if !convoycore.IsTerminalStatus(convoy.Status) {
+		fmt.Fprintf(stdout, "  %s (convoy)\n", convoy.ID) //nolint:errcheck // best-effort stdout
+	}
+	if !apply {
+		fmt.Fprintln(stdout, "Dry run. Use --apply to proceed.") //nolint:errcheck // best-effort stdout
+		return nil
+	}
+	return plan.Apply()
 }
 
 // sweepOrder is the match order a MUTATION runs in: the class binding first,

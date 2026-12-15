@@ -22,10 +22,10 @@ BLACKSMITH_RUNNERS = {
 }
 
 GITHUB_RUNNERS = {
-    "runner_2vcpu": "ubuntu-latest",
-    "runner_8vcpu": "ubuntu-latest",
-    "runner_16vcpu": "ubuntu-latest",
-    "runner_32vcpu": "ubuntu-latest",
+    "runner_2vcpu": "ubuntu-24.04",
+    "runner_8vcpu": "ubuntu-24.04",
+    "runner_16vcpu": "ubuntu-24.04",
+    "runner_32vcpu": "ubuntu-24.04",
     "runner_macos": "macos-15",
     "runner_windows": "windows-latest",
 }
@@ -49,16 +49,20 @@ def select_runners(
     allowlist: set[str],
     *,
     force_blacksmith: bool = False,
+    fork_hosted_runners: bool = False,
 ) -> tuple[bool, str, dict[str, str]]:
     """Return whether to use Blacksmith, the reason, and runner labels.
 
-    Blacksmith for every event and author: Blacksmith donates compute to this
+    Fork CI uses standard hosted runners. Upstream uses Blacksmith for every
+    event and author: Blacksmith donates compute to this
     OSS repository, and GitHub-hosted jobs queue behind the organisation's
     concurrent-job cap (fork and push jobs waited p90 4-9 minutes on
     2026-10-02/03, Blacksmith jobs 7-9 seconds). The arguments stay for the
     callers and tests; the allowlist no longer selects runners.
     """
     del event_name, author, allowlist, force_blacksmith
+    if fork_hosted_runners:
+        return False, "Fork CI on standard GitHub-hosted runners", GITHUB_RUNNERS
     return True, "Blacksmith for every event (OSS repository)", BLACKSMITH_RUNNERS
 
 
@@ -96,6 +100,7 @@ def main() -> None:
         author,
         load_allowlist(),
         force_blacksmith=force_blacksmith,
+        fork_hosted_runners=os.environ.get("FORK_HOSTED_RUNNERS") == "true",
     )
     append_outputs(use_blacksmith, reason, runners)
     append_summary(use_blacksmith, reason, event_name, author)
