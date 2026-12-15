@@ -36,6 +36,103 @@ import (
 	"github.com/gastownhall/gascity/internal/storeref"
 )
 
+func TestTrackedConvoyCancelClosesDependentsBeforeRunningWork(t *testing.T) {
+	store := beads.NewMemStore()
+	convoy, err := store.Create(beads.Bead{Title: "manual", Type: "convoy"})
+	requireNoError(t, err)
+	a, err := store.Create(beads.Bead{Title: "A", Status: "in_progress", Assignee: "worker"})
+	requireNoError(t, err)
+	b, err := store.Create(beads.Bead{Title: "B"})
+	requireNoError(t, err)
+	c, err := store.Create(beads.Bead{Title: "C"})
+	requireNoError(t, err)
+	unrelated, err := store.Create(beads.Bead{Title: "unrelated"})
+	requireNoError(t, err)
+	for _, member := range []beads.Bead{a, b, c} {
+		requireNoError(t, store.DepAdd(convoy.ID, member.ID, "tracks"))
+	}
+	requireNoError(t, store.DepAdd(b.ID, a.ID, "blocks"))
+	requireNoError(t, store.DepAdd(c.ID, b.ID, "blocks"))
+
+	var stdout, stderr bytes.Buffer
+	stores := []convoyStoreView{{store: store}}
+	if code, found := tryCancelTrackedConvoy(stores, convoy.ID, false, false, &stdout, &stderr); code != 0 || !found {
+		t.Fatalf("preview = (%d, %v), stderr %s", code, found, stderr.String())
+	}
+	want := "  " + c.ID + "\n  " + b.ID + "\n  " + a.ID + "\n"
+	if !strings.Contains(stdout.String(), want) {
+		t.Fatalf("preview = %q, want dependent-first order %q", stdout.String(), want)
+	}
+	for _, bead := range []beads.Bead{convoy, a, b, c} {
+		current, err := store.Get(bead.ID)
+		requireNoError(t, err)
+		if current.Status != bead.Status {
+			t.Fatalf("preview changed %s from %s to %s", bead.ID, bead.Status, current.Status)
+		}
+	}
+	for range 2 {
+		if code, found := tryCancelTrackedConvoy(stores, convoy.ID, true, false, &stdout, &stderr); code != 0 || !found {
+			t.Fatalf("cancel = (%d, %v), stderr %s", code, found, stderr.String())
+		}
+	}
+	for _, bead := range []beads.Bead{convoy, a, b, c} {
+		current, err := store.Get(bead.ID)
+		requireNoError(t, err)
+		if current.Status != "closed" || current.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeSkipped {
+			t.Fatalf("%s: status=%s outcome=%s", bead.ID, current.Status, current.Metadata[beadmeta.OutcomeMetadataKey])
+		}
+	}
+	current, err := store.Get(unrelated.ID)
+	requireNoError(t, err)
+	if current.Status != unrelated.Status {
+		t.Fatalf("unrelated bead status = %s, want %s", current.Status, unrelated.Status)
+	}
+}
+
+func TestTrackedConvoyCancelRefusesSharedOrUnresolvedWork(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want string
+	}{
+		{name: "shared", want: "shared with open convoy"},
+		{name: "missing", want: "cannot resolve tracked bead"},
+		{name: "dependent", want: "open dependent outside the convoy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := beads.NewMemStore()
+			convoy, err := store.Create(beads.Bead{Title: "manual", Type: "convoy"})
+			requireNoError(t, err)
+			work, err := store.Create(beads.Bead{Title: "work"})
+			requireNoError(t, err)
+			requireNoError(t, store.DepAdd(convoy.ID, work.ID, "tracks"))
+			switch tc.name {
+			case "shared":
+				other, err := store.Create(beads.Bead{Title: "other", Type: "convoy"})
+				requireNoError(t, err)
+				requireNoError(t, store.DepAdd(other.ID, work.ID, "tracks"))
+			case "missing":
+				requireNoError(t, store.DepAdd(convoy.ID, "gc-missing", "tracks"))
+			case "dependent":
+				dependent, err := store.Create(beads.Bead{Title: "outside"})
+				requireNoError(t, err)
+				requireNoError(t, store.DepAdd(dependent.ID, work.ID, "waits-for"))
+			}
+			var stderr bytes.Buffer
+			code, found := tryCancelTrackedConvoy([]convoyStoreView{{store: store}}, convoy.ID, true, false, io.Discard, &stderr)
+			if code != 1 || !found || !strings.Contains(stderr.String(), tc.want) {
+				t.Fatalf("cancel = (%d, %v), stderr %q; want refusal containing %q", code, found, stderr.String(), tc.want)
+			}
+			for _, bead := range []beads.Bead{convoy, work} {
+				current, err := store.Get(bead.ID)
+				requireNoError(t, err)
+				if current.Status != bead.Status {
+					t.Fatalf("refused cancellation changed %s from %s to %s", bead.ID, bead.Status, current.Status)
+				}
+			}
+		})
+	}
+}
+
 func TestDrainItemRecipeVarsIncludesRuntimeMetadata(t *testing.T) {
 	recipe := &formula.Recipe{
 		Steps: []formula.RecipeStep{{

@@ -1847,14 +1847,17 @@ func newConvoyDeleteCmd(stdout, stderr io.Writer) *cobra.Command {
 	var deleteBeads bool
 	cmd := &cobra.Command{
 		Use:   "delete <convoy-id>",
-		Short: "Close or delete a convoy and all its beads",
-		Long: `Close all open beads in a convoy, or delete them.
+		Short: "Cancel a tracked convoy or clean up a formula workflow",
+		Long: `Close the open beads in a tracked convoy or formula workflow.
 
-Searches all stores (city + rigs) for the convoy root and all beads
-with matching gc.root_bead_id. Without --force, shows a preview.
+For a convoy made with gc convoy create, the preview lists its open members.
+Use --apply to close them as skipped in dependency order and then close the
+convoy. A missing member or work shared with another open convoy is reported
+before any beads are closed.
 
-By default, beads are closed with gc.outcome=skipped. Use --delete to
-remove them from the store via bd delete --cascade --force.`,
+For a formula workflow, searches city and rig stores for the root and its
+descendants. Use --apply (or --force) to close them as skipped. Use --delete
+with a formula workflow only to remove its beads from the store.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
 			if cmdWorkflowDelete(args[0], force, deleteBeads, stdout, stderr) != 0 {
@@ -1863,6 +1866,7 @@ remove them from the store via bd delete --cascade --force.`,
 			return nil
 		},
 	}
+	cmd.Flags().BoolVar(&force, "apply", false, "Apply the previewed operation")
 	cmd.Flags().BoolVarP(&force, "force", "f", false, "Actually close/delete (without this, shows preview)")
 	cmd.Flags().BoolVar(&deleteBeads, "delete", false, "Delete beads from the store instead of closing")
 	return cmd
@@ -2066,6 +2070,9 @@ func cmdWorkflowDelete(workflowID string, force, deleteBeads bool, stdout, stder
 		}
 	}
 	if total == 0 {
+		if code, found := tryCancelTrackedConvoy(stores, workflowID, force, deleteBeads, stdout, stderr); found {
+			return code
+		}
 		fmt.Fprintf(stderr, "gc workflow delete: no beads found for workflow %s\n", workflowID) //nolint:errcheck // best-effort stderr
 		return 1
 	}
@@ -2102,6 +2109,172 @@ func cmdWorkflowDelete(workflowID string, force, deleteBeads bool, stdout, stder
 	}
 	fmt.Fprintf(stdout, "Closed %d open beads\n", closed) //nolint:errcheck // best-effort stdout
 	return 0
+}
+
+func tryCancelTrackedConvoy(stores []convoyStoreView, id string, apply, deleteBeads bool, stdout, stderr io.Writer) (int, bool) {
+	var owner beads.Store
+	var convoy beads.Bead
+	for _, view := range stores {
+		b, err := view.store.Get(id)
+		if errors.Is(err, beads.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "gc convoy delete: locating convoy %s: %v\n", id, err) //nolint:errcheck // best-effort stderr
+			return 1, true
+		}
+		if b.Type != "convoy" {
+			continue
+		}
+		if owner != nil {
+			fmt.Fprintf(stderr, "gc convoy delete: convoy %s belongs to more than one store\n", id) //nolint:errcheck // best-effort stderr
+			return 1, true
+		}
+		owner, convoy = view.store, b
+	}
+	if owner == nil {
+		return 0, false
+	}
+	if err := cancelTrackedConvoy(beads.WorkStore{Store: owner}, convoy, apply, deleteBeads, stdout); err != nil {
+		fmt.Fprintf(stderr, "gc convoy delete: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1, true
+	}
+	return 0, true
+}
+
+func cancelTrackedConvoy(store beads.WorkStore, convoy beads.Bead, apply, deleteBeads bool, stdout io.Writer) error {
+	if deleteBeads {
+		return fmt.Errorf("--delete is only supported for formula workflows; use --apply to cancel tracked convoy %s", convoy.ID)
+	}
+	ordered, err := trackedConvoyCloseOrder(store, convoy.ID)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Convoy %s: %d open tracked beads — close as skipped\n", convoy.ID, len(ordered)) //nolint:errcheck // best-effort stdout
+	for _, id := range ordered {
+		fmt.Fprintf(stdout, "  %s\n", id) //nolint:errcheck // best-effort stdout
+	}
+	if !apply {
+		fmt.Fprintln(stdout, "Dry run. Use --apply to proceed.") //nolint:errcheck // best-effort stdout
+		return nil
+	}
+	metadata := map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomeSkipped, "close_reason": "tracked convoy canceled"}
+	closer, conditional := beads.AtomicConditionalCloserFor(store.Store)
+	for _, id := range append(ordered, convoy.ID) {
+		if id == convoy.ID {
+			remaining, err := trackedConvoyCloseOrder(store, id)
+			if err != nil {
+				return err
+			}
+			if len(remaining) != 0 {
+				return fmt.Errorf("convoy %s gained open work during cancellation: %s", id, strings.Join(remaining, ", "))
+			}
+		}
+		b, err := store.Get(id)
+		if err != nil {
+			return fmt.Errorf("reading %s before close: %w", id, err)
+		}
+		if convoycore.IsTerminalStatus(b.Status) {
+			continue
+		}
+		if conditional {
+			_, err = closer.CloseWithMetadataIfMatch(id, b.Revision, metadata)
+		} else {
+			_, err = store.CloseAll([]string{id}, metadata)
+		}
+		if err != nil {
+			return fmt.Errorf("closing %s: %w", id, err)
+		}
+		current, err := store.Get(id)
+		if err != nil {
+			return fmt.Errorf("checking close of %s: %w", id, err)
+		}
+		if current.Status != "closed" {
+			return fmt.Errorf("bead %s is still %s after close", id, current.Status)
+		}
+	}
+	return nil
+}
+
+// Plan the whole cancellation before closing anything. Edges from outside the
+// convoy would either cancel shared work or release another graph's dependency.
+func trackedConvoyCloseOrder(store beads.WorkStore, convoyID string) ([]string, error) {
+	members, err := convoycore.MembersIn(convoycore.MemberClasses{Convoy: store}, convoyID, true)
+	if err != nil {
+		return nil, err
+	}
+	open := make(map[string]bool, len(members))
+	for _, b := range members {
+		if b.Status == "unknown" {
+			return nil, fmt.Errorf("cannot resolve tracked bead %s", b.ID)
+		}
+		if convoycore.IsTerminalStatus(b.Status) {
+			continue
+		}
+		if b.Type == "convoy" || sourceworkflow.IsWorkflowRoot(b) {
+			return nil, fmt.Errorf("tracked bead %s has its own convoy or workflow; cancel it separately first", b.ID)
+		}
+		open[b.ID] = true
+	}
+	var order []string
+	visiting := make(map[string]bool, len(open))
+	planned := make(map[string]bool, len(open))
+	var visit func(string) error
+	visit = func(id string) error {
+		if visiting[id] {
+			return fmt.Errorf("dependency cycle at tracked bead %s", id)
+		}
+		if !open[id] {
+			return nil
+		}
+		visiting[id] = true
+		deps, err := store.DepList(id, "up")
+		if err != nil {
+			return fmt.Errorf("reading dependents of tracked bead %s: %w", id, err)
+		}
+		for _, dep := range deps {
+			if dep.IssueID == convoyID {
+				continue
+			}
+			tracks := dep.Type == convoycore.TrackingDepType
+			if !tracks && !beads.IsReadyBlockingDependencyType(dep.Type) && dep.Type != "parent-child" {
+				continue
+			}
+			if !tracks {
+				if planned[dep.IssueID] {
+					continue
+				}
+				if open[dep.IssueID] {
+					if err := visit(dep.IssueID); err != nil {
+						return err
+					}
+					continue
+				}
+			}
+			other, err := store.Get(dep.IssueID)
+			if err != nil {
+				return fmt.Errorf("checking dependent %s of tracked bead %s: %w", dep.IssueID, id, err)
+			}
+			if convoycore.IsTerminalStatus(other.Status) {
+				continue
+			}
+			if tracks {
+				return fmt.Errorf("tracked bead %s is shared with open convoy %s", id, other.ID)
+			}
+			return fmt.Errorf("tracked bead %s has an open dependent outside the convoy: %s", id, other.ID)
+		}
+		delete(visiting, id)
+		delete(open, id)
+		planned[id] = true
+		order = append(order, id)
+		return nil
+	}
+	for _, b := range members {
+		if err := visit(b.ID); err != nil {
+			return nil, err
+		}
+	}
+	return order, nil
 }
 
 // sweepOrder is the match order a MUTATION runs in: the class binding first,
