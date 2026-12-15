@@ -1,51 +1,82 @@
 name: fork-verify
 
-# Minimal fork-only CI for gascity forks. Verifies WIP feature branches
-# WITHOUT upstream's Blacksmith
-# self-hosted runners, runner-policy gating, or secrets — none of which a fork
-# has. ubuntu-latest compiles the Dolt go-icu-regex CGO dependency cleanly; the
-# `unicode/regex.h` build failure is macOS-only (icu4c@78 header layout), so a
-# Linux runner is exactly what's needed to get a real green/red signal.
-#
-# Reuses the upstream composite action .github/actions/setup-gascity-ubuntu so
-# the Go + Dolt + native-dependency setup is not re-solved here.
-
 on:
-  push:
-    branches: ["feat/**", "fix/**"]
   workflow_dispatch:
+    inputs:
+      commit:
+        description: Exact convoy cancellation commit to validate
+        type: string
+        required: true
 
 permissions:
   contents: read
 
 jobs:
-  verify:
-    # Canonical PR branches already run the complete Blacksmith CI graph.
-    # This lightweight fallback exists only for forks that cannot use those
-    # runners or repository secrets.
-    if: ${{ github.repository != 'gastownhall/gascity' }}
-    runs-on: ubuntu-latest
-    env:
-      DOLT_VERSION: "2.6.0"
-      BD_VERSION: "v1.3.4"
+  convoy:
+    name: Tracked convoy cancellation (Bazel)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
-      - uses: ./.github/actions/setup-gascity-ubuntu
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          dolt-version: ${{ env.DOLT_VERSION }}
-          bd-version: ${{ env.BD_VERSION }}
-          install-claude-cli: "false"
-      - name: Build (compiles the whole tree — catches compile errors the macOS ICU break hides)
-        run: go build ./...
-      - name: Vet changed package
-        run: go vet ./cmd/gc/...
-      - name: Unit tests — cross-store work delivery
-        run: go test ./cmd/gc/ -run 'TestFilterAssignedWorkBeads|TestAssignedWork|TestFirstStoreWithWork|TestCrossStoreClaimDir|TestRunBDForBead|TestGateOpenWorkBounded|TestCrossStorePipeline' -count=1 -v
-      - name: Unit tests — cross-store reachability predicate + fail-loud guard
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - name: Verify checkout
+        env:
+          EXPECTED_COMMIT: ${{ inputs.commit }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+      - uses: ./.github/actions/setup-bazel
+        env:
+          BAZEL_FORK_CACHE: 'true'
+      - uses: ./.github/actions/llvm-archive-cache
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Run the tracked convoy and formula workflow regressions
         run: |
-          go test ./internal/agentutil/ -run 'TestAgentReachesWorkflowStore|TestAgentIsCrossStoreEligible' -count=1 -v
-          go test ./internal/sling/ -run 'TestValidateBuiltInRouteStoreReachableAllowsCityScopedTarget|TestDoSlingRefusesCrossStore' -count=1 -v
-      - name: Unit tests — order scope (#2830)
-        run: go test ./internal/orders/ -run 'TestParseScope|TestValidateRejectsUnknownScope|TestValidateAcceptsCityAndRigScope|TestParseEnv' -count=1 -v
-      - name: Unit tests — scale from zero (#2819)
-        run: go test ./cmd/gc/ -run 'TestBuildDesiredState_ScaleFromZero' -count=1 -v
+          set -euo pipefail
+          mkdir -p /tmp/bt
+          bazel test //cmd/gc:gc_test --test_sharding_strategy=disabled \
+            --test_filter='^(TestTrackedConvoyCancel(ClosesDependentsBeforeRunningWork|RefusesSharedOrUnresolvedWork)|TestWorkflowDeleteSweepsTheRelocatedTreeAndTheRetainedCopy|TestWorkflowDeleteRefusesToSweepPastABindingThatFaultsMidRead|TestFindWorkflowBeadsCloseOrderKeepsRootClosedLast)$' \
+            --test_env=GO_TEST_WRAP_TESTV=1 --test_output=all | tee "$RUNNER_TEMP/convoy-tests.log"
+          for name in TestTrackedConvoyCancelClosesDependentsBeforeRunningWork TestTrackedConvoyCancelRefusesSharedOrUnresolvedWork TestWorkflowDeleteSweepsTheRelocatedTreeAndTheRetainedCopy TestWorkflowDeleteRefusesToSweepPastABindingThatFaultsMidRead TestFindWorkflowBeadsCloseOrderKeepsRootClosedLast; do
+            grep -F -- "--- PASS: $name (" "$RUNNER_TEMP/convoy-tests.log"
+          done
+  build:
+    name: Release-line Linux binaries and CLI reference
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+      - name: Verify checkout
+        env:
+          EXPECTED_COMMIT: ${{ inputs.commit }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build and verify runtime binaries
+        run: |
+          set -euo pipefail
+          go version
+          pkg-config --modversion icu-i18n
+          GOTOOLCHAIN=local make build BUILD_DIR="$RUNNER_TEMP/gc-build"
+          "$RUNNER_TEMP/gc-build/gc" version | tee "$RUNNER_TEMP/gc-version.txt"
+          grep -F "$(git rev-parse --short HEAD)" "$RUNNER_TEMP/gc-version.txt"
+          (cd "$RUNNER_TEMP/gc-build" && sha256sum gc gc-osc7501) | tee "$RUNNER_TEMP/gc-sha256.txt"
+          "$RUNNER_TEMP/gc-build/gc" gen-doc
+          git diff -- docs/reference/cli.md > "$RUNNER_TEMP/cli-reference.patch"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: convoy-build-evidence
+          path: |
+            ${{ runner.temp }}/gc-version.txt
+            ${{ runner.temp }}/gc-sha256.txt
+            ${{ runner.temp }}/cli-reference.patch
+          if-no-files-found: error
+          retention-days: 14
