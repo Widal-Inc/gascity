@@ -103,6 +103,26 @@ func MembersIn(classes MemberClasses, convoyID string, includeClosed bool) ([]be
 	})
 }
 
+// MembersForCancellation inventories the convoy and its co-resident members.
+// When available, read raw edges: bd's per-ID dependency listing joins target
+// rows and drops any tracking edge whose member disappeared.
+func MembersForCancellation(store beads.WorkStore, convoyID string) ([]beads.Bead, error) {
+	reader := cancellationMembershipReader{WorkStore: store}
+	return membersFrom(reader, convoyID, true, store.Get)
+}
+
+type cancellationMembershipReader struct {
+	beads.WorkStore
+}
+
+func (r cancellationMembershipReader) DepList(id, direction string) ([]beads.Dep, error) {
+	if batch, ok := beads.As[beads.DependencyBatchLister](r.WorkStore); ok {
+		edges, err := batch.DepListBatch([]string{id})
+		return edges[id], err
+	}
+	return r.WorkStore.DepList(id, direction)
+}
+
 // MembersOn is MembersIn over one read-only leg of a convoy federation (a
 // storeref plan leg): the convoy's own store is the only class it spans, as
 // MembersIn's is when the caller names the convoy's class alone. A member is

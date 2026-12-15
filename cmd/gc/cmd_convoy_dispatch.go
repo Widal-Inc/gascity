@@ -1855,6 +1855,7 @@ members in the order they will close, followed by the convoy. Use --apply
 to close them as skipped, dependents first, and retain their history.
 The command refuses when it cannot read the full membership, a member is
 shared with another open convoy, or an open dependent is outside the convoy.
+Cancel nested convoys and formula workflows using their own IDs.
 
 For a formula workflow, searches city and rig stores for the root and its
 descendants. Use --apply to close them as skipped. To remove formula
@@ -2080,7 +2081,7 @@ func cmdWorkflowDelete(workflowID string, apply, deleteBeads bool, stdout, stder
 			fmt.Fprintf(stderr, "gc convoy delete: could not resolve convoy %s: %v\n", workflowID, openErr) //nolint:errcheck // best-effort stderr
 			return 1
 		}
-		if code, found := tryCancelTrackedConvoy(stores, workflowID, apply, deleteBeads, stdout, stderr); found {
+		if code, found := tryCancelTrackedConvoy(cityPath, routes, stores, workflowID, apply, deleteBeads, stdout, stderr); found {
 			return code
 		}
 		fmt.Fprintf(stderr, "gc workflow delete: no beads found for workflow %s\n", workflowID) //nolint:errcheck // best-effort stderr
@@ -2121,7 +2122,7 @@ func cmdWorkflowDelete(workflowID string, apply, deleteBeads bool, stdout, stder
 	return 0
 }
 
-func tryCancelTrackedConvoy(stores []convoyStoreView, id string, apply, deleteBeads bool, stdout, stderr io.Writer) (int, bool) {
+func tryCancelTrackedConvoy(cityPath string, routes *storageRoutes, stores []convoyStoreView, id string, apply, deleteBeads bool, stdout, stderr io.Writer) (int, bool) {
 	var owner beads.Store
 	var convoy beads.Bead
 	for _, view := range stores {
@@ -2145,7 +2146,7 @@ func tryCancelTrackedConvoy(stores []convoyStoreView, id string, apply, deleteBe
 	if owner == nil {
 		return 0, false
 	}
-	if err := cancelTrackedConvoy(beads.WorkStore{Store: owner}, convoy, apply, deleteBeads, stdout); err != nil {
+	if err := cancelTrackedConvoy(scopeStores(cityPath, routes, owner).Work(), convoy, apply, deleteBeads, stdout); err != nil {
 		fmt.Fprintf(stderr, "gc convoy delete: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1, true
 	}
@@ -2155,6 +2156,9 @@ func tryCancelTrackedConvoy(stores []convoyStoreView, id string, apply, deleteBe
 func cancelTrackedConvoy(store beads.WorkStore, convoy beads.Bead, apply, deleteBeads bool, stdout io.Writer) error {
 	if deleteBeads {
 		return fmt.Errorf("--delete is only supported for formula workflows; use --apply to cancel tracked convoy %s", convoy.ID)
+	}
+	if convoycore.IsSynthetic(convoy) {
+		return fmt.Errorf("convoy %s is managed by a formula workflow; select that workflow's root", convoy.ID)
 	}
 	ordered, err := trackedConvoyCloseOrder(store, convoy.ID)
 	if err != nil {
@@ -2214,7 +2218,7 @@ func cancelTrackedConvoy(store beads.WorkStore, convoy beads.Bead, apply, delete
 // Plan the whole cancellation before closing anything. Edges from outside the
 // convoy would either cancel shared work or release another graph's dependency.
 func trackedConvoyCloseOrder(store beads.WorkStore, convoyID string) ([]string, error) {
-	members, err := convoycore.MembersIn(convoycore.MemberClasses{Convoy: store}, convoyID, true)
+	members, err := convoycore.MembersForCancellation(store, convoyID)
 	if err != nil {
 		return nil, err
 	}
@@ -2226,8 +2230,11 @@ func trackedConvoyCloseOrder(store beads.WorkStore, convoyID string) ([]string, 
 		if convoycore.IsTerminalStatus(b.Status) {
 			continue
 		}
-		if b.Type == "convoy" || sourceworkflow.IsWorkflowRoot(b) {
-			return nil, fmt.Errorf("tracked bead %s has its own convoy or workflow; cancel it separately first", b.ID)
+		if b.Type == "convoy" {
+			return nil, fmt.Errorf("tracked bead %s is a convoy; cancel it separately first", b.ID)
+		}
+		if class := coordclass.Classify(b); class != coordclass.ClassWork {
+			return nil, fmt.Errorf("tracked bead %s belongs to the %s class and cannot be canceled as convoy work", b.ID, class)
 		}
 		open[b.ID] = true
 	}

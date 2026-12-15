@@ -165,6 +165,17 @@ func (s convoyMembershipReadFailure) DepList(id, direction string) ([]beads.Dep,
 	return s.Store.DepList(id, direction)
 }
 
+type convoyJoinedMembershipStore struct {
+	*beads.MemStore
+}
+
+func (s convoyJoinedMembershipStore) DepList(id, direction string) ([]beads.Dep, error) {
+	edges, err := s.MemStore.DepList(id, direction)
+	// bd dep list for a single id omits edges with no matching target row.
+	edges = slices.DeleteFunc(edges, func(edge beads.Dep) bool { return edge.DependsOnID == "gc-missing" })
+	return edges, err
+}
+
 func TestTrackedConvoyCancelRefusesSharedOrUnresolvedWork(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -176,7 +187,8 @@ func TestTrackedConvoyCancelRefusesSharedOrUnresolvedWork(t *testing.T) {
 		{name: "dependent", want: "open dependent outside the convoy"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var store beads.Store = beads.NewMemStore()
+			mem := beads.NewMemStore()
+			var store beads.Store = mem
 			convoy, err := store.Create(beads.Bead{Title: "manual", Type: "convoy"})
 			requireNoError(t, err)
 			work, err := store.Create(beads.Bead{Title: "work"})
@@ -189,6 +201,7 @@ func TestTrackedConvoyCancelRefusesSharedOrUnresolvedWork(t *testing.T) {
 				requireNoError(t, store.DepAdd(other.ID, work.ID, "tracks"))
 			case "missing":
 				requireNoError(t, store.DepAdd(convoy.ID, "gc-missing", "tracks"))
+				store = convoyJoinedMembershipStore{MemStore: mem}
 			case "membership read fails":
 				store = convoyMembershipReadFailure{Store: store, convoyID: convoy.ID}
 			case "dependent":
@@ -197,7 +210,7 @@ func TestTrackedConvoyCancelRefusesSharedOrUnresolvedWork(t *testing.T) {
 				requireNoError(t, store.DepAdd(dependent.ID, work.ID, "waits-for"))
 			}
 			var stderr bytes.Buffer
-			code, found := tryCancelTrackedConvoy([]convoyStoreView{{store: store}}, convoy.ID, true, false, io.Discard, &stderr)
+			code, found := tryCancelTrackedConvoy("", nil, []convoyStoreView{{store: store}}, convoy.ID, true, false, io.Discard, &stderr)
 			if code != 1 || !found || !strings.Contains(stderr.String(), tc.want) {
 				t.Fatalf("cancel = (%d, %v), stderr %q; want refusal containing %q", code, found, stderr.String(), tc.want)
 			}

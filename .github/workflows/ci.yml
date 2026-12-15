@@ -34,7 +34,7 @@ concurrency:
 jobs:
   runner-policy:
     name: Runner policy
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     outputs:
       use_blacksmith: ${{ steps.policy.outputs.use_blacksmith }}
       reason: ${{ steps.policy.outputs.reason }}
@@ -49,6 +49,7 @@ jobs:
         id: policy
         env:
           EVENT_NAME: ${{ github.event_name }}
+          FORK_HOSTED_RUNNERS: ${{ github.repository_owner_id != '255961667' }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           FORCE_BLACKSMITH: ${{ inputs.force_blacksmith }}
         run: |
