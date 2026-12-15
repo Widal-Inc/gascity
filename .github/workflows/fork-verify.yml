@@ -42,9 +42,9 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/bt
           bazel test //cmd/gc:gc_test --jobs=1 --test_sharding_strategy=disabled \
-            --test_filter='^(TestTrackedConvoyCancel(ClosesDependentsBeforeRunningWork|RefusesSharedOrUnresolvedWork)|TestWorkflowDeleteSweepsTheRelocatedTreeAndTheRetainedCopy|TestWorkflowDeleteRefusesToSweepPastABindingThatFaultsMidRead|TestFindWorkflowBeadsCloseOrderKeepsRootClosedLast)$' \
+            --test_filter='^(TestTrackedConvoyCancel.*|TestWorkflowDeleteSweepsTheRelocatedTreeAndTheRetainedCopy|TestWorkflowDeleteRefusesToSweepPastABindingThatFaultsMidRead|TestFindWorkflowBeadsCloseOrderKeepsRootClosedLast)$' \
             --test_env=GO_TEST_WRAP_TESTV=1 --test_output=all 2>&1 | tee "$RUNNER_TEMP/convoy-tests.log"
-          for name in TestTrackedConvoyCancelClosesDependentsBeforeRunningWork TestTrackedConvoyCancelRefusesSharedOrUnresolvedWork TestWorkflowDeleteSweepsTheRelocatedTreeAndTheRetainedCopy TestWorkflowDeleteRefusesToSweepPastABindingThatFaultsMidRead TestFindWorkflowBeadsCloseOrderKeepsRootClosedLast; do
+          for name in TestTrackedConvoyCancelClosesDependentsBeforeRunningWork TestTrackedConvoyCancelRefusesSharedOrUnresolvedWork TestTrackedConvoyCancelRefusesMembershipChangeBeforeApply TestTrackedConvoyCancelLeavesNoAuditOnWriteConflict TestWorkflowDeleteSweepsTheRelocatedTreeAndTheRetainedCopy TestWorkflowDeleteRefusesToSweepPastABindingThatFaultsMidRead TestFindWorkflowBeadsCloseOrderKeepsRootClosedLast; do
             grep -F -- "--- PASS: $name (" "$RUNNER_TEMP/convoy-tests.log"
           done
   build:
