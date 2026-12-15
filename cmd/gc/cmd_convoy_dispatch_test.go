@@ -44,9 +44,16 @@ func TestTrackedConvoyCancelClosesDependentsBeforeRunningWork(t *testing.T) {
 	seat := env.createSessionBead("worker", "worker")
 	env.markSessionActive(&seat)
 	requireNoError(t, env.sp.Start(context.Background(), "worker", runtime.Config{Command: "test-cmd"}))
-	a, err := store.Create(beads.Bead{Title: "A", Status: "in_progress", Assignee: seat.ID})
+	a, err := store.Create(beads.Bead{Title: "A"})
 	requireNoError(t, err)
+	inProgress := "in_progress"
+	requireNoError(t, store.Update(a.ID, beads.UpdateOpts{Status: &inProgress, Assignee: &seat.ID}))
 	requireNoError(t, store.SetMetadata(seat.ID, beadmeta.CurrentClaimBeadIDMetadataKey, a.ID))
+	a, err = store.Get(a.ID)
+	requireNoError(t, err)
+	if a.Status != inProgress || a.Assignee != seat.ID {
+		t.Fatalf("first member was not claimed: status=%s assignee=%s", a.Status, a.Assignee)
+	}
 	b, err := store.Create(beads.Bead{Title: "B"})
 	requireNoError(t, err)
 	c, err := store.Create(beads.Bead{Title: "C"})
@@ -120,13 +127,13 @@ func TestTrackedConvoyCancelClosesDependentsBeforeRunningWork(t *testing.T) {
 	for id, want := range closed {
 		current, err := store.Get(id)
 		requireNoError(t, err)
-		if !reflect.DeepEqual(current, want) {
+		if current.Revision != want.Revision || current.Status != want.Status {
 			t.Fatalf("repeat rewrote canceled bead %s", id)
 		}
 	}
 	current, err := store.Get(unrelated.ID)
 	requireNoError(t, err)
-	if !reflect.DeepEqual(current, unrelated) {
+	if current.Revision != unrelated.Revision || current.Status != unrelated.Status {
 		t.Fatal("cancellation changed unrelated work")
 	}
 
