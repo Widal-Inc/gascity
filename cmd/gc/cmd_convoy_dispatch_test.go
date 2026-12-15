@@ -37,31 +37,53 @@ import (
 )
 
 func TestTrackedConvoyCancelClosesDependentsBeforeRunningWork(t *testing.T) {
-	store := beads.NewMemStore()
-	convoy, err := store.Create(beads.Bead{Title: "manual", Type: "convoy"})
+	env := newReconcilerTestEnv(t)
+	env.city = convoyRigFlagCity(t)
+	store := convoyRigFlagStore(t, env.city, "")
+	env.store = store
+	seat := env.createSessionBead("worker", "worker")
+	env.markSessionActive(&seat)
+	requireNoError(t, env.sp.Start(context.Background(), "worker", runtime.Config{Command: "test-cmd"}))
+	a, err := store.Create(beads.Bead{Title: "A", Status: "in_progress", Assignee: seat.ID})
 	requireNoError(t, err)
-	a, err := store.Create(beads.Bead{Title: "A", Status: "in_progress", Assignee: "worker"})
-	requireNoError(t, err)
+	requireNoError(t, store.SetMetadata(seat.ID, beadmeta.CurrentClaimBeadIDMetadataKey, a.ID))
 	b, err := store.Create(beads.Bead{Title: "B"})
 	requireNoError(t, err)
 	c, err := store.Create(beads.Bead{Title: "C"})
 	requireNoError(t, err)
 	unrelated, err := store.Create(beads.Bead{Title: "unrelated"})
 	requireNoError(t, err)
-	for _, member := range []beads.Bead{a, b, c} {
-		requireNoError(t, store.DepAdd(convoy.ID, member.ID, "tracks"))
-	}
 	requireNoError(t, store.DepAdd(b.ID, a.ID, "blocks"))
 	requireNoError(t, store.DepAdd(c.ID, b.ID, "blocks"))
+	convoyID := convoyRigFlagCreate(t, "--city", env.city, "convoy", "create", "manual", a.ID, b.ID, c.ID)
+	convoy, err := store.Get(convoyID)
+	requireNoError(t, err)
 
-	var stdout, stderr bytes.Buffer
-	stores := []convoyStoreView{{store: store}}
-	if code, found := tryCancelTrackedConvoy(stores, convoy.ID, false, false, &stdout, &stderr); code != 0 || !found {
-		t.Fatalf("preview = (%d, %v), stderr %s", code, found, stderr.String())
+	checkReady := func() {
+		t.Helper()
+		ready, err := store.Ready()
+		requireNoError(t, err)
+		for _, item := range ready {
+			if item.ID == b.ID || item.ID == c.ID {
+				t.Fatalf("blocked work became ready: %s", item.ID)
+			}
+		}
 	}
-	want := "  " + c.ID + "\n  " + b.ID + "\n  " + a.ID + "\n"
-	if !strings.Contains(stdout.String(), want) {
-		t.Fatalf("preview = %q, want dependent-first order %q", stdout.String(), want)
+	checkReady()
+
+	runDelete := func(flags ...string) (string, string, int) {
+		t.Helper()
+		var stdout, stderr bytes.Buffer
+		code := run(append([]string{"--city", env.city, "convoy", "delete", convoy.ID}, flags...), &stdout, &stderr)
+		return stdout.String(), stderr.String(), code
+	}
+	stdout, stderr, code := runDelete()
+	want := fmt.Sprintf("  %s\n  %s\n  %s\n  %s (convoy)\n", c.ID, b.ID, a.ID, convoy.ID)
+	if code != 0 || !strings.Contains(stdout, want) || !strings.Contains(stdout, "Use --apply") {
+		t.Fatalf("preview exit %d: stdout=%q stderr=%q, want order %q and confirmation", code, stdout, stderr, want)
+	}
+	if _, stderr, code := runDelete("--apply", "--delete"); code == 0 || !strings.Contains(stderr, "only supported for formula workflows") {
+		t.Fatalf("permanent delete exit %d: stderr=%q", code, stderr)
 	}
 	for _, bead := range []beads.Bead{convoy, a, b, c} {
 		current, err := store.Get(bead.ID)
@@ -70,23 +92,77 @@ func TestTrackedConvoyCancelClosesDependentsBeforeRunningWork(t *testing.T) {
 			t.Fatalf("preview changed %s from %s to %s", bead.ID, bead.Status, current.Status)
 		}
 	}
-	for range 2 {
-		if code, found := tryCancelTrackedConvoy(stores, convoy.ID, true, false, &stdout, &stderr); code != 0 || !found {
-			t.Fatalf("cancel = (%d, %v), stderr %s", code, found, stderr.String())
-		}
+	if _, stderr, code := runDelete("--apply"); code != 0 {
+		t.Fatalf("cancel exit %d: %s", code, stderr)
 	}
-	for _, bead := range []beads.Bead{convoy, a, b, c} {
+	checkReady()
+	var previous time.Time
+	closed := make(map[string]beads.Bead)
+	for _, bead := range []beads.Bead{c, b, a, convoy} {
 		current, err := store.Get(bead.ID)
 		requireNoError(t, err)
-		if current.Status != "closed" || current.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeSkipped {
-			t.Fatalf("%s: status=%s outcome=%s", bead.ID, current.Status, current.Metadata[beadmeta.OutcomeMetadataKey])
+		if current.Status != "closed" || current.Metadata[beadmeta.OutcomeMetadataKey] != beadmeta.OutcomeSkipped ||
+			!strings.Contains(current.CloseReason, convoy.ID) {
+			t.Fatalf("%s: status=%s outcome=%s reason=%q", bead.ID, current.Status, current.Metadata[beadmeta.OutcomeMetadataKey], current.CloseReason)
+		}
+		if current.UpdatedAt.Before(previous) {
+			t.Fatalf("%s was closed before its dependent", bead.ID)
+		}
+		previous = current.UpdatedAt
+		closed[bead.ID] = current
+	}
+	for _, member := range []beads.Bead{a, b, c} {
+		requireConvoyTrack(t, store, convoy.ID, member.ID)
+	}
+	if _, stderr, code := runDelete("--apply"); code != 0 {
+		t.Fatalf("repeat exit %d: %s", code, stderr)
+	}
+	for id, want := range closed {
+		current, err := store.Get(id)
+		requireNoError(t, err)
+		if !reflect.DeepEqual(current, want) {
+			t.Fatalf("repeat rewrote canceled bead %s", id)
 		}
 	}
 	current, err := store.Get(unrelated.ID)
 	requireNoError(t, err)
-	if current.Status != unrelated.Status {
-		t.Fatalf("unrelated bead status = %s, want %s", current.Status, unrelated.Status)
+	if !reflect.DeepEqual(current, unrelated) {
+		t.Fatal("cancellation changed unrelated work")
 	}
+
+	if claim := currentClaimStamp(t, store, seat.ID); claim != a.ID {
+		t.Fatalf("claim before controller reconcile = %q, want %s", claim, a.ID)
+	}
+	dops := newFakeDrainOps()
+	requireNoError(t, dops.setDrainAck("worker"))
+	woken := reconcileSessionBeadsAtPath(
+		context.Background(), env.city, []beads.Bead{seat}, env.desiredState, nil, env.cfg, env.sp,
+		store, dops, nil, nil, nil, env.dt, nil, false, nil, "",
+		nil, env.clk, env.rec, 0, 0, &env.stdout, &env.stderr,
+		withAsyncDrainAckStopTracker(env.stops),
+	)
+	if woken != 0 {
+		t.Fatalf("controller started %d sessions after cancellation", woken)
+	}
+	retired := env.reconcileStopPendingToTerminal(t, env.sp, seat, dops, nil)
+	if retired.Status != "closed" || env.sp.IsRunning("worker") {
+		t.Fatalf("controller did not retire the canceled seat: %v", retired)
+	}
+	if claim := currentClaimStamp(t, store, seat.ID); claim != "" {
+		t.Fatalf("claim after controller retirement = %q, want cleared", claim)
+	}
+}
+
+type convoyMembershipReadFailure struct {
+	beads.Store
+	convoyID string
+}
+
+func (s convoyMembershipReadFailure) DepList(id, direction string) ([]beads.Dep, error) {
+	if id == s.convoyID && direction == "down" {
+		return nil, errors.New("membership read unavailable")
+	}
+	return s.Store.DepList(id, direction)
 }
 
 func TestTrackedConvoyCancelRefusesSharedOrUnresolvedWork(t *testing.T) {
@@ -96,10 +172,11 @@ func TestTrackedConvoyCancelRefusesSharedOrUnresolvedWork(t *testing.T) {
 	}{
 		{name: "shared", want: "shared with open convoy"},
 		{name: "missing", want: "cannot resolve tracked bead"},
+		{name: "membership read fails", want: "membership read unavailable"},
 		{name: "dependent", want: "open dependent outside the convoy"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			store := beads.NewMemStore()
+			var store beads.Store = beads.NewMemStore()
 			convoy, err := store.Create(beads.Bead{Title: "manual", Type: "convoy"})
 			requireNoError(t, err)
 			work, err := store.Create(beads.Bead{Title: "work"})
@@ -112,6 +189,8 @@ func TestTrackedConvoyCancelRefusesSharedOrUnresolvedWork(t *testing.T) {
 				requireNoError(t, store.DepAdd(other.ID, work.ID, "tracks"))
 			case "missing":
 				requireNoError(t, store.DepAdd(convoy.ID, "gc-missing", "tracks"))
+			case "membership read fails":
+				store = convoyMembershipReadFailure{Store: store, convoyID: convoy.ID}
 			case "dependent":
 				dependent, err := store.Create(beads.Bead{Title: "outside"})
 				requireNoError(t, err)

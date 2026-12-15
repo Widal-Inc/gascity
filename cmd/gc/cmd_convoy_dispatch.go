@@ -1843,32 +1843,33 @@ func propagateDynamicScopeMetadata(step *formula.RecipeStep, source beads.Bead) 
 }
 
 func newConvoyDeleteCmd(stdout, stderr io.Writer) *cobra.Command {
-	var force bool
+	var apply bool
 	var deleteBeads bool
 	cmd := &cobra.Command{
 		Use:   "delete <convoy-id>",
 		Short: "Cancel a tracked convoy or clean up a formula workflow",
 		Long: `Close the open beads in a tracked convoy or formula workflow.
 
-For a convoy made with gc convoy create, the preview lists its open members.
-Use --apply to close them as skipped in dependency order and then close the
-convoy. A missing member or work shared with another open convoy is reported
-before any beads are closed.
+For a convoy made with gc convoy create, the preview lists the unfinished
+members in the order they will close, followed by the convoy. Use --apply
+to close them as skipped, dependents first, and retain their history.
+The command refuses when it cannot read the full membership, a member is
+shared with another open convoy, or an open dependent is outside the convoy.
 
 For a formula workflow, searches city and rig stores for the root and its
-descendants. Use --apply (or --force) to close them as skipped. Use --delete
-with a formula workflow only to remove its beads from the store.`,
+descendants. Use --apply to close them as skipped. To remove formula
+workflow beads from the store, use --apply --delete.`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
-			if cmdWorkflowDelete(args[0], force, deleteBeads, stdout, stderr) != 0 {
+			if cmdWorkflowDelete(args[0], apply, deleteBeads, stdout, stderr) != 0 {
 				return errExit
 			}
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&force, "apply", false, "Apply the previewed operation")
-	cmd.Flags().BoolVarP(&force, "force", "f", false, "Actually close/delete (without this, shows preview)")
-	cmd.Flags().BoolVar(&deleteBeads, "delete", false, "Delete beads from the store instead of closing")
+	cmd.Flags().BoolVar(&apply, "apply", false, "Apply the operation (default: preview)")
+	cmd.Flags().BoolVarP(&apply, "force", "f", false, "Alias for --apply")
+	cmd.Flags().BoolVar(&deleteBeads, "delete", false, "Permanently delete formula workflow beads")
 	return cmd
 }
 
@@ -1993,7 +1994,7 @@ func workflowDeleteRunnerForView(cfg *config.City, cityPath string, view convoyS
 	return workflowDeleteRunnerForPath(cfg, cityPath, view.path)
 }
 
-func cmdWorkflowDelete(workflowID string, force, deleteBeads bool, stdout, stderr io.Writer) int {
+func cmdWorkflowDelete(workflowID string, apply, deleteBeads bool, stdout, stderr io.Writer) int {
 	cityPath, err := resolveCity()
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "gc workflow delete: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -2008,8 +2009,13 @@ func cmdWorkflowDelete(workflowID string, force, deleteBeads bool, stdout, stder
 
 	var matches []workflowStoreMatch
 
+	var openErr error
 	stores, err := openConvoyStores(cfg, cityPath, workflowID, func(dir string) (beads.Store, error) {
-		return openControlStoreAtForCity(dir, cityPath, cfg)
+		store, err := openControlStoreAtForCity(dir, cityPath, cfg)
+		if err != nil {
+			openErr = errors.Join(openErr, fmt.Errorf("opening %s: %w", dir, err))
+		}
+		return store, err
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "gc workflow delete: %v\n", err) //nolint:errcheck // best-effort stderr
@@ -2070,7 +2076,11 @@ func cmdWorkflowDelete(workflowID string, force, deleteBeads bool, stdout, stder
 		}
 	}
 	if total == 0 {
-		if code, found := tryCancelTrackedConvoy(stores, workflowID, force, deleteBeads, stdout, stderr); found {
+		if openErr != nil {
+			fmt.Fprintf(stderr, "gc convoy delete: could not resolve convoy %s: %v\n", workflowID, openErr) //nolint:errcheck // best-effort stderr
+			return 1
+		}
+		if code, found := tryCancelTrackedConvoy(stores, workflowID, apply, deleteBeads, stdout, stderr); found {
 			return code
 		}
 		fmt.Fprintf(stderr, "gc workflow delete: no beads found for workflow %s\n", workflowID) //nolint:errcheck // best-effort stderr
@@ -2086,8 +2096,8 @@ func cmdWorkflowDelete(workflowID string, force, deleteBeads bool, stdout, stder
 		fmt.Fprintf(stdout, "  %s: %d beads\n", m.label, len(m.beads)) //nolint:errcheck // best-effort stdout
 	}
 
-	if !force {
-		fmt.Fprintln(stdout, "\nDry run. Use --force to proceed.") //nolint:errcheck // best-effort stdout
+	if !apply {
+		fmt.Fprintln(stdout, "\nDry run. Use --apply to proceed.") //nolint:errcheck // best-effort stdout
 		return 0
 	}
 
@@ -2123,7 +2133,7 @@ func tryCancelTrackedConvoy(stores []convoyStoreView, id string, apply, deleteBe
 			fmt.Fprintf(stderr, "gc convoy delete: locating convoy %s: %v\n", id, err) //nolint:errcheck // best-effort stderr
 			return 1, true
 		}
-		if b.Type != "convoy" {
+		if b.ID != id || b.Type != "convoy" {
 			continue
 		}
 		if owner != nil {
@@ -2150,16 +2160,22 @@ func cancelTrackedConvoy(store beads.WorkStore, convoy beads.Bead, apply, delete
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "Convoy %s: %d open tracked beads — close as skipped\n", convoy.ID, len(ordered)) //nolint:errcheck // best-effort stdout
+	fmt.Fprintf(stdout, "Convoy %s: %d unfinished members — close as skipped\n", convoy.ID, len(ordered)) //nolint:errcheck // best-effort stdout
 	for _, id := range ordered {
 		fmt.Fprintf(stdout, "  %s\n", id) //nolint:errcheck // best-effort stdout
+	}
+	if !convoycore.IsTerminalStatus(convoy.Status) {
+		fmt.Fprintf(stdout, "  %s (convoy)\n", convoy.ID) //nolint:errcheck // best-effort stdout
 	}
 	if !apply {
 		fmt.Fprintln(stdout, "Dry run. Use --apply to proceed.") //nolint:errcheck // best-effort stdout
 		return nil
 	}
-	metadata := map[string]string{beadmeta.OutcomeMetadataKey: beadmeta.OutcomeSkipped, "close_reason": "tracked convoy canceled"}
-	closer, conditional := beads.AtomicConditionalCloserFor(store.Store)
+	metadata := map[string]string{
+		beadmeta.OutcomeMetadataKey: beadmeta.OutcomeSkipped,
+		"close_reason":              "canceled tracked convoy " + convoy.ID,
+	}
+	closer, conditional := beads.As[beads.AtomicConditionalCloser](store)
 	for _, id := range append(ordered, convoy.ID) {
 		if id == convoy.ID {
 			remaining, err := trackedConvoyCloseOrder(store, id)
@@ -2178,19 +2194,18 @@ func cancelTrackedConvoy(store beads.WorkStore, convoy beads.Bead, apply, delete
 			continue
 		}
 		if conditional {
-			_, err = closer.CloseWithMetadataIfMatch(id, b.Revision, metadata)
+			b, err = closer.CloseWithMetadataIfMatch(id, b.Revision, metadata)
 		} else {
 			_, err = store.CloseAll([]string{id}, metadata)
+			if err == nil {
+				b, err = store.Get(id)
+			}
 		}
 		if err != nil {
 			return fmt.Errorf("closing %s: %w", id, err)
 		}
-		current, err := store.Get(id)
-		if err != nil {
-			return fmt.Errorf("checking close of %s: %w", id, err)
-		}
-		if current.Status != "closed" {
-			return fmt.Errorf("bead %s is still %s after close", id, current.Status)
+		if b.Status != "closed" {
+			return fmt.Errorf("bead %s is still %s after close", id, b.Status)
 		}
 	}
 	return nil
@@ -2205,7 +2220,7 @@ func trackedConvoyCloseOrder(store beads.WorkStore, convoyID string) ([]string, 
 	}
 	open := make(map[string]bool, len(members))
 	for _, b := range members {
-		if b.Status == "unknown" {
+		if convoycore.IsUnresolvedTrackedItem(b) {
 			return nil, fmt.Errorf("cannot resolve tracked bead %s", b.ID)
 		}
 		if convoycore.IsTerminalStatus(b.Status) {
