@@ -3,9 +3,13 @@ package convoy
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
+	"strings"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/coordclass"
 )
 
 // TrackingDepType is the dependency type used for convoy membership edges.
@@ -103,10 +107,159 @@ func MembersIn(classes MemberClasses, convoyID string, includeClosed bool) ([]be
 	})
 }
 
-// MembersForCancellation inventories the convoy and its co-resident members.
+// CancellationPlan holds the order and store selected for a manual convoy.
+type CancellationPlan struct {
+	store    beads.WorkStore
+	convoyID string
+	members  []string
+}
+
+// PlanCancellation checks the membership and ownership before any writes.
+func PlanCancellation(store beads.WorkStore, convoy beads.Bead) (CancellationPlan, error) {
+	if IsSynthetic(convoy) {
+		return CancellationPlan{}, fmt.Errorf("convoy %s is managed by a formula workflow; select that workflow's root", convoy.ID)
+	}
+	members, err := trackedConvoyCloseOrder(store, convoy.ID)
+	if err != nil {
+		return CancellationPlan{}, err
+	}
+	return CancellationPlan{store: store, convoyID: convoy.ID, members: members}, nil
+}
+
+// Members gives the unfinished members in dependent-first close order.
+func (p CancellationPlan) Members() []string { return slices.Clone(p.members) }
+
+// Apply closes the selected work and then the convoy. If a close fails, a new
+// plan can resume cancellation from the work that remains open.
+func (p CancellationPlan) Apply() error {
+	metadata := map[string]string{
+		beadmeta.OutcomeMetadataKey: beadmeta.OutcomeSkipped,
+		"close_reason":              "canceled tracked convoy " + p.convoyID,
+	}
+	closer, conditional := beads.As[beads.AtomicConditionalCloser](p.store)
+	for _, id := range append(p.members, p.convoyID) {
+		if id == p.convoyID {
+			remaining, err := trackedConvoyCloseOrder(p.store, id)
+			if err != nil {
+				return err
+			}
+			if len(remaining) != 0 {
+				return fmt.Errorf("convoy %s gained open work during cancellation: %s", id, strings.Join(remaining, ", "))
+			}
+		}
+		b, err := p.store.Get(id)
+		if err != nil {
+			return fmt.Errorf("reading %s before close: %w", id, err)
+		}
+		if IsTerminalStatus(b.Status) {
+			continue
+		}
+		if conditional {
+			b, err = closer.CloseWithMetadataIfMatch(id, b.Revision, metadata)
+		} else {
+			_, err = p.store.CloseAll([]string{id}, metadata)
+			if err == nil {
+				b, err = p.store.Get(id)
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("closing %s: %w", id, err)
+		}
+		if b.Status != "closed" {
+			return fmt.Errorf("bead %s is still %s after close", id, b.Status)
+		}
+	}
+	return nil
+}
+
+// Plan the whole cancellation before closing anything. Edges from outside the
+// convoy would either cancel shared work or release another graph's dependency.
+func trackedConvoyCloseOrder(store beads.WorkStore, convoyID string) ([]string, error) {
+	members, err := cancellationMembers(store, convoyID)
+	if err != nil {
+		return nil, err
+	}
+	open := make(map[string]bool, len(members))
+	for _, b := range members {
+		if IsUnresolvedTrackedItem(b) {
+			return nil, fmt.Errorf("cannot resolve tracked bead %s", b.ID)
+		}
+		if IsTerminalStatus(b.Status) {
+			continue
+		}
+		if b.Type == "convoy" {
+			return nil, fmt.Errorf("tracked bead %s is a convoy; cancel it separately first", b.ID)
+		}
+		if class := coordclass.Classify(b); class != coordclass.ClassWork {
+			return nil, fmt.Errorf("tracked bead %s belongs to the %s class and cannot be canceled as convoy work", b.ID, class)
+		}
+		open[b.ID] = true
+	}
+	var order []string
+	visiting := make(map[string]bool, len(open))
+	planned := make(map[string]bool, len(open))
+	var visit func(string) error
+	visit = func(id string) error {
+		if visiting[id] {
+			return fmt.Errorf("dependency cycle at tracked bead %s", id)
+		}
+		if !open[id] {
+			return nil
+		}
+		visiting[id] = true
+		deps, err := store.DepList(id, "up")
+		if err != nil {
+			return fmt.Errorf("reading dependents of tracked bead %s: %w", id, err)
+		}
+		for _, dep := range deps {
+			if dep.IssueID == convoyID {
+				continue
+			}
+			tracks := dep.Type == TrackingDepType
+			if !tracks && !beads.IsReadyBlockingDependencyType(dep.Type) && dep.Type != "parent-child" {
+				continue
+			}
+			if !tracks {
+				if planned[dep.IssueID] {
+					continue
+				}
+				if open[dep.IssueID] {
+					if err := visit(dep.IssueID); err != nil {
+						return err
+					}
+					continue
+				}
+			}
+			other, err := store.Get(dep.IssueID)
+			if err != nil {
+				return fmt.Errorf("checking dependent %s of tracked bead %s: %w", dep.IssueID, id, err)
+			}
+			if IsTerminalStatus(other.Status) {
+				continue
+			}
+			if tracks {
+				return fmt.Errorf("tracked bead %s is shared with open convoy %s", id, other.ID)
+			}
+			return fmt.Errorf("tracked bead %s has an open dependent outside the convoy: %s", id, other.ID)
+		}
+		delete(visiting, id)
+		delete(open, id)
+		planned[id] = true
+		order = append(order, id)
+		return nil
+	}
+	for _, b := range members {
+		if err := visit(b.ID); err != nil {
+			return nil, err
+		}
+	}
+	return order, nil
+}
+
+// cancellationMembers inventories the convoy and its co-resident members.
 // When available, read raw edges: bd's per-ID dependency listing joins target
 // rows and drops any tracking edge whose member disappeared.
-func MembersForCancellation(store beads.WorkStore, convoyID string) ([]beads.Bead, error) {
+func cancellationMembers(store beads.WorkStore, convoyID string) ([]beads.Bead, error) {
 	reader := cancellationMembershipReader{WorkStore: store}
 	return membersFrom(reader, convoyID, true, store.Get)
 }

@@ -2157,13 +2157,11 @@ func cancelTrackedConvoy(store beads.WorkStore, convoy beads.Bead, apply, delete
 	if deleteBeads {
 		return fmt.Errorf("--delete is only supported for formula workflows; use --apply to cancel tracked convoy %s", convoy.ID)
 	}
-	if convoycore.IsSynthetic(convoy) {
-		return fmt.Errorf("convoy %s is managed by a formula workflow; select that workflow's root", convoy.ID)
-	}
-	ordered, err := trackedConvoyCloseOrder(store, convoy.ID)
+	plan, err := convoycore.PlanCancellation(store, convoy)
 	if err != nil {
 		return err
 	}
+	ordered := plan.Members()
 	fmt.Fprintf(stdout, "Convoy %s: %d unfinished members — close as skipped\n", convoy.ID, len(ordered)) //nolint:errcheck // best-effort stdout
 	for _, id := range ordered {
 		fmt.Fprintf(stdout, "  %s\n", id) //nolint:errcheck // best-effort stdout
@@ -2175,128 +2173,7 @@ func cancelTrackedConvoy(store beads.WorkStore, convoy beads.Bead, apply, delete
 		fmt.Fprintln(stdout, "Dry run. Use --apply to proceed.") //nolint:errcheck // best-effort stdout
 		return nil
 	}
-	metadata := map[string]string{
-		beadmeta.OutcomeMetadataKey: beadmeta.OutcomeSkipped,
-		"close_reason":              "canceled tracked convoy " + convoy.ID,
-	}
-	closer, conditional := beads.As[beads.AtomicConditionalCloser](store)
-	for _, id := range append(ordered, convoy.ID) {
-		if id == convoy.ID {
-			remaining, err := trackedConvoyCloseOrder(store, id)
-			if err != nil {
-				return err
-			}
-			if len(remaining) != 0 {
-				return fmt.Errorf("convoy %s gained open work during cancellation: %s", id, strings.Join(remaining, ", "))
-			}
-		}
-		b, err := store.Get(id)
-		if err != nil {
-			return fmt.Errorf("reading %s before close: %w", id, err)
-		}
-		if convoycore.IsTerminalStatus(b.Status) {
-			continue
-		}
-		if conditional {
-			b, err = closer.CloseWithMetadataIfMatch(id, b.Revision, metadata)
-		} else {
-			_, err = store.CloseAll([]string{id}, metadata)
-			if err == nil {
-				b, err = store.Get(id)
-			}
-		}
-		if err != nil {
-			return fmt.Errorf("closing %s: %w", id, err)
-		}
-		if b.Status != "closed" {
-			return fmt.Errorf("bead %s is still %s after close", id, b.Status)
-		}
-	}
-	return nil
-}
-
-// Plan the whole cancellation before closing anything. Edges from outside the
-// convoy would either cancel shared work or release another graph's dependency.
-func trackedConvoyCloseOrder(store beads.WorkStore, convoyID string) ([]string, error) {
-	members, err := convoycore.MembersForCancellation(store, convoyID)
-	if err != nil {
-		return nil, err
-	}
-	open := make(map[string]bool, len(members))
-	for _, b := range members {
-		if convoycore.IsUnresolvedTrackedItem(b) {
-			return nil, fmt.Errorf("cannot resolve tracked bead %s", b.ID)
-		}
-		if convoycore.IsTerminalStatus(b.Status) {
-			continue
-		}
-		if b.Type == "convoy" {
-			return nil, fmt.Errorf("tracked bead %s is a convoy; cancel it separately first", b.ID)
-		}
-		if class := coordclass.Classify(b); class != coordclass.ClassWork {
-			return nil, fmt.Errorf("tracked bead %s belongs to the %s class and cannot be canceled as convoy work", b.ID, class)
-		}
-		open[b.ID] = true
-	}
-	var order []string
-	visiting := make(map[string]bool, len(open))
-	planned := make(map[string]bool, len(open))
-	var visit func(string) error
-	visit = func(id string) error {
-		if visiting[id] {
-			return fmt.Errorf("dependency cycle at tracked bead %s", id)
-		}
-		if !open[id] {
-			return nil
-		}
-		visiting[id] = true
-		deps, err := store.DepList(id, "up")
-		if err != nil {
-			return fmt.Errorf("reading dependents of tracked bead %s: %w", id, err)
-		}
-		for _, dep := range deps {
-			if dep.IssueID == convoyID {
-				continue
-			}
-			tracks := dep.Type == convoycore.TrackingDepType
-			if !tracks && !beads.IsReadyBlockingDependencyType(dep.Type) && dep.Type != "parent-child" {
-				continue
-			}
-			if !tracks {
-				if planned[dep.IssueID] {
-					continue
-				}
-				if open[dep.IssueID] {
-					if err := visit(dep.IssueID); err != nil {
-						return err
-					}
-					continue
-				}
-			}
-			other, err := store.Get(dep.IssueID)
-			if err != nil {
-				return fmt.Errorf("checking dependent %s of tracked bead %s: %w", dep.IssueID, id, err)
-			}
-			if convoycore.IsTerminalStatus(other.Status) {
-				continue
-			}
-			if tracks {
-				return fmt.Errorf("tracked bead %s is shared with open convoy %s", id, other.ID)
-			}
-			return fmt.Errorf("tracked bead %s has an open dependent outside the convoy: %s", id, other.ID)
-		}
-		delete(visiting, id)
-		delete(open, id)
-		planned[id] = true
-		order = append(order, id)
-		return nil
-	}
-	for _, b := range members {
-		if err := visit(b.ID); err != nil {
-			return nil, err
-		}
-	}
-	return order, nil
+	return plan.Apply()
 }
 
 // sweepOrder is the match order a MUTATION runs in: the class binding first,
