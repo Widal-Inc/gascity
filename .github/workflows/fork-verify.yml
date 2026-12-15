@@ -7,6 +7,10 @@ on:
         description: Exact convoy cancellation commit to validate
         type: string
         required: true
+      focused_only:
+        description: Run only the focused Bazel job
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -37,13 +41,14 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p /tmp/bt
-          bazel test //cmd/gc:gc_test --test_sharding_strategy=disabled \
+          bazel test //cmd/gc:gc_test --jobs=1 --test_sharding_strategy=disabled \
             --test_filter='^(TestTrackedConvoyCancel(ClosesDependentsBeforeRunningWork|RefusesSharedOrUnresolvedWork)|TestWorkflowDeleteSweepsTheRelocatedTreeAndTheRetainedCopy|TestWorkflowDeleteRefusesToSweepPastABindingThatFaultsMidRead|TestFindWorkflowBeadsCloseOrderKeepsRootClosedLast)$' \
             --test_env=GO_TEST_WRAP_TESTV=1 --test_output=all 2>&1 | tee "$RUNNER_TEMP/convoy-tests.log"
           for name in TestTrackedConvoyCancelClosesDependentsBeforeRunningWork TestTrackedConvoyCancelRefusesSharedOrUnresolvedWork TestWorkflowDeleteSweepsTheRelocatedTreeAndTheRetainedCopy TestWorkflowDeleteRefusesToSweepPastABindingThatFaultsMidRead TestFindWorkflowBeadsCloseOrderKeepsRootClosedLast; do
             grep -F -- "--- PASS: $name (" "$RUNNER_TEMP/convoy-tests.log"
           done
   build:
+    if: ${{ !inputs.focused_only }}
     name: Release-line Linux binaries and CLI reference
     runs-on: ubuntu-24.04
     timeout-minutes: 45
