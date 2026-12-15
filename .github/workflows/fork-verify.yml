@@ -39,7 +39,7 @@ jobs:
           mkdir -p /tmp/bt
           bazel test //cmd/gc:gc_test --test_sharding_strategy=disabled \
             --test_filter='^(TestTrackedConvoyCancel(ClosesDependentsBeforeRunningWork|RefusesSharedOrUnresolvedWork)|TestWorkflowDeleteSweepsTheRelocatedTreeAndTheRetainedCopy|TestWorkflowDeleteRefusesToSweepPastABindingThatFaultsMidRead|TestFindWorkflowBeadsCloseOrderKeepsRootClosedLast)$' \
-            --test_env=GO_TEST_WRAP_TESTV=1 --test_output=all | tee "$RUNNER_TEMP/convoy-tests.log"
+            --test_env=GO_TEST_WRAP_TESTV=1 --test_output=all 2>&1 | tee "$RUNNER_TEMP/convoy-tests.log"
           for name in TestTrackedConvoyCancelClosesDependentsBeforeRunningWork TestTrackedConvoyCancelRefusesSharedOrUnresolvedWork TestWorkflowDeleteSweepsTheRelocatedTreeAndTheRetainedCopy TestWorkflowDeleteRefusesToSweepPastABindingThatFaultsMidRead TestFindWorkflowBeadsCloseOrderKeepsRootClosedLast; do
             grep -F -- "--- PASS: $name (" "$RUNNER_TEMP/convoy-tests.log"
           done
@@ -66,7 +66,7 @@ jobs:
           go version
           pkg-config --modversion icu-i18n
           GOTOOLCHAIN=local make build BUILD_DIR="$RUNNER_TEMP/gc-build"
-          "$RUNNER_TEMP/gc-build/gc" version | tee "$RUNNER_TEMP/gc-version.txt"
+          "$RUNNER_TEMP/gc-build/gc" version --long | tee "$RUNNER_TEMP/gc-version.txt"
           grep -F "$(git rev-parse --short HEAD)" "$RUNNER_TEMP/gc-version.txt"
           (cd "$RUNNER_TEMP/gc-build" && sha256sum gc gc-osc7501) | tee "$RUNNER_TEMP/gc-sha256.txt"
           "$RUNNER_TEMP/gc-build/gc" gen-doc
@@ -80,3 +80,5 @@ jobs:
             ${{ runner.temp }}/cli-reference.patch
           if-no-files-found: error
           retention-days: 14
+      - name: Verify generated CLI reference
+        run: test ! -s "$RUNNER_TEMP/cli-reference.patch"
