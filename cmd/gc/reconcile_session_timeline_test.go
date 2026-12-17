@@ -67,7 +67,8 @@ import (
 // TestSessionTimelineDifferential -update-golden` rewrites both goldens, and
 // the test then fails until timelineGoldenRulings admits the fixture's new
 // section, by digest, under a ruling (timelineRulingRefs, a "§12.2 row N",
-// or a merged fix, "fix #NNNN (mc-xxxx)").
+// a merged fix, "fix #NNNN (mc-xxxx)", or a fork's fix, "fork fix
+// (wgc-xxx)").
 
 var updateTimelineGolden = flag.Bool("update-golden", false, "rewrite the timeline differential's goldens from the copies' outcomes")
 
@@ -575,15 +576,23 @@ const timelineFingerprintV7 = "fix #8079 (mc-vg1pe): FingerprintVersion v7 moves
 // session.ClosePatch now writes beside closed_at on a close.
 const timelineUsageCloseMarker = "fix #6672 (ga-q8t65w): a close stamps the usage close marker the usage lane settles"
 
+// timelineControllerStartStamp admits the controller start stamp in legacy's
+// outcomes: each section moved by the controller_start_generation key
+// session.PreWakePatch now writes beside generation on a start.
+const timelineControllerStartStamp = "fork fix (wgc-11u): a controller's PreWake stamps controller_start_generation beside generation"
+
 // timelineRulingRefs are the rulings a later entry may name: the owner's
 // O-rulings (O7 itself admits no change), CONTRACT §12.2 rows in the form
-// "§12.2 row N" (timelineSection122), and a legacy behavior change a
-// reviewed, merged PR made on purpose, named with its bead as "fix #NNNN
-// (mc-xxxx)" or "fix #NNNN (ga-xxxx)" (timelineMergedFix).
+// "§12.2 row N" (timelineSection122), a legacy behavior change a reviewed,
+// merged PR made on purpose, named with its bead as "fix #NNNN (mc-xxxx)"
+// or "fix #NNNN (ga-xxxx)" (timelineMergedFix), and one a fork of Gas City
+// made on purpose, named with the fork's bead, which records its pull
+// request, as "fork fix (wgc-xxx)" (timelineForkFix).
 var (
 	timelineRulingRefs = []string{"O1", "O2", "O3", "O4", "O5", "O6", "O8", "O9", "O10"}
 	timelineSection122 = regexp.MustCompile(`§12\.2 row \d+\b`)
 	timelineMergedFix  = regexp.MustCompile(`\bfix #[1-9]\d* \((?:mc|ga)-[a-z0-9]{4,}\)`)
+	timelineForkFix    = regexp.MustCompile(`\bfork fix \(wgc-[a-z0-9]{3,}\)`)
 )
 
 // timelineGoldenRulings admit each fixture's golden section. A change to
@@ -594,14 +603,18 @@ var timelineGoldenRulings = []goldenRuling{
 	{"a cutover finds v5 hashes on a live seat", timelineFingerprintV7, "06e19a483895"},
 	{"a live drift on a seat", timelineGoldenBaseline, "e4f04b540c00"},
 	{"a live drift on a seat", timelineFingerprintV7, "7d171c9a7762"},
+	{"a live drift on a seat", timelineControllerStartStamp, "1d6905737d8a"},
 	{"an idle named session past its idle_timeout is stopped", timelineGoldenBaseline, "67930e13ed18"},
 	{"an idle named session holding assigned work defers until its streak is exhausted", timelineGoldenBaseline, "adade3317639"},
 	{"an idle named session holding assigned work defers until its streak is exhausted", timelineFingerprintV7, "04fb358751a7"},
+	{"an idle named session holding assigned work defers until its streak is exhausted", timelineControllerStartStamp, "26331e73f607"},
 	{"a crash 29s after wake", timelineGoldenBaseline, "55c4df6af9c5"},
 	{"a crash 29s after wake", timelineFingerprintV7, "1575b096e5cc"},
+	{"a crash 29s after wake", timelineControllerStartStamp, "fe7898475ba1"},
 	{"a crash 31s after wake", timelineGoldenBaseline, "b799cd2aa091"},
 	{"a crash 5m0s after wake", timelineGoldenBaseline, "21983abfeb7d"},
 	{"a crash 5m0s after wake", timelineFingerprintV7, "1923589a14c4"},
+	{"a crash 5m0s after wake", timelineControllerStartStamp, "66b7cc889229"},
 	{"a manual conversation crashes 29s after wake", timelineGoldenBaseline, "5d9d5e446127"},
 	{"a manual conversation crashes 31s after wake", timelineGoldenBaseline, "3fa7f34371d2"},
 	{"a manual conversation crashes 29s after wake", "fix #7470 (mc-k1yy6): a committed manual conversation keeps its key and hash through the wake failure (#7470)", "4f3610da3b6f"},
@@ -614,16 +627,21 @@ var timelineGoldenRulings = []goldenRuling{
 	{"a managed suspend drains, then wake", "fix #7417 (mc-esqo7)", "61f2ce80feb0"},
 	{"a managed suspend drains, then wake", "fix #7590 (mc-esqo7): the drain's sleep keeps suspended_at (the Sleep cell, NEW2-5)", "e6e0e6743019"},
 	{"a managed suspend drains, then wake", timelineFingerprintV7, "da6d33776ea5"},
+	{"a managed suspend drains, then wake", timelineControllerStartStamp, "5f4ba8d7e416"},
 	{"a manual create read between its two writes", timelineGoldenBaseline, "8c2d0f4552c4"},
 	{"a manual create read between its two writes", timelineFingerprintV7, "544ff5662fa5"},
+	{"a manual create read between its two writes", timelineControllerStartStamp, "a0f7eb3e5e5e"},
 	{"a provider swap stops the runtime", timelineGoldenBaseline, "68a5d9d9b0ef"},
 	{"a provider swap stops the runtime", timelineFingerprintV7, "86d87ce7afad"},
+	{"a provider swap stops the runtime", timelineControllerStartStamp, "3ea3273f3dcf"},
 	{"a quarantine, then a kill fence, expires", timelineGoldenBaseline, "e6f3872c765e"},
 	{"a quarantine, then a kill fence, expires", timelineFingerprintV7, "965f02c87800"},
+	{"a quarantine, then a kill fence, expires", timelineControllerStartStamp, "7c258574fd44"},
 	{"a reload turns idle sleep on for a detached row", timelineGoldenBaseline, "787037012e13"},
 	{"a waiter sleeps", timelineGoldenBaseline, "6b615dd20429"},
 	{"a waiter sleeps", "fix #7590 (mc-q6x43): the sleep keeps the wait's intent (D-J 3)", "064ac1bc84b8"},
 	{"a waiter sleeps", timelineFingerprintV7, "45ab826dd96e"},
+	{"a waiter sleeps", timelineControllerStartStamp, "95bd6d308c94"},
 	{"an idle on-demand named session sleeps", timelineGoldenBaseline, "2752bd8f4cc4"},
 	{"an unwanted row inside, then past, the wake grace", timelineGoldenBaseline, "c4d3c5eb08a0"},
 	{"an unwanted row inside, then past, the wake grace", timelineUsageCloseMarker, "0455d530d7e3"},
@@ -636,15 +654,19 @@ var timelineGoldenRulings = []goldenRuling{
 	{"attach, then detach, then idle", timelineGoldenBaseline, "a8a76fb85cf8"},
 	{"drift deferrals through time", timelineGoldenBaseline, "b7bf2d092994"},
 	{"drift deferrals through time", timelineFingerprintV7, "0a780490c9ee"},
+	{"drift deferrals through time", timelineControllerStartStamp, "a72aae69ef29"},
 	{"idle, then sleep, then the next pass", timelineGoldenBaseline, "df4154567a92"},
 	{"idle, then sleep, then the next pass", timelineFingerprintV7, "2cf94220b36f"},
+	{"idle, then sleep, then the next pass", timelineControllerStartStamp, "e10ea77fe55e"},
 	{"kill a seat holding a dep-blocked claim", timelineGoldenBaseline, "44f501ec9412"},
 	{"kill a seat holding a dep-blocked claim", timelineUsageCloseMarker, "f4d524d6e82d"},
 	{"kill a seat holding a ready claim", timelineGoldenBaseline, "a6a3283ef592"},
 	{"kill a seat holding a ready claim", timelineFingerprintV7, "56f71e57af9a"},
+	{"kill a seat holding a ready claim", timelineControllerStartStamp, "bad02abb3a48"},
 	{"suspend, then wake", timelineGoldenBaseline, "14a789f280e4"},
 	{"suspend, then wake", "fix #7417 (mc-esqo7)", "ff88e0c7b075"},
 	{"suspend, then wake", timelineFingerprintV7, "fc327803a54e"},
+	{"suspend, then wake", timelineControllerStartStamp, "d42533fed878"},
 }
 
 func goldenDigest(section string) string {
@@ -659,7 +681,7 @@ func namesRuling(ruling string) bool {
 			return true
 		}
 	}
-	return timelineSection122.MatchString(ruling) || timelineMergedFix.MatchString(ruling)
+	return timelineSection122.MatchString(ruling) || timelineMergedFix.MatchString(ruling) || timelineForkFix.MatchString(ruling)
 }
 
 // unruledGolden lists the sections no ruling admits and the rulings out of
@@ -677,7 +699,7 @@ func unruledGolden(sections map[string]string, rulings []goldenRuling) []string 
 		case first && r.ruling != timelineGoldenBaseline:
 			out = append(out, fmt.Sprintf("%q's first ruling %q is not the baseline", r.fixture, r.ruling))
 		case !first && (r.ruling == timelineGoldenBaseline || !namesRuling(r.ruling)):
-			out = append(out, fmt.Sprintf("ruling %q for %q names none of %v, a \"§12.2 row N\" nor a \"fix #NNNN (mc-xxxx)\"", r.ruling, r.fixture, timelineRulingRefs))
+			out = append(out, fmt.Sprintf("ruling %q for %q names none of %v, a \"§12.2 row N\", a \"fix #NNNN (mc-xxxx)\" nor a \"fork fix (wgc-xxx)\"", r.ruling, r.fixture, timelineRulingRefs))
 		}
 		inForce[r.fixture] = r
 	}
@@ -811,6 +833,9 @@ func TestTimelineGoldenNeedsARuling(t *testing.T) {
 		{"a fix with no bead", []goldenRuling{{"a", base, "000000000000"}, {"a", "fix #7417", da}, {"b", base, db}}, 1},
 		{"a fix with no PR number", []goldenRuling{{"a", base, "000000000000"}, {"a", "fix 7417 (mc-esqo7)", da}, {"b", base, db}}, 1},
 		{"a fix with a malformed bead", []goldenRuling{{"a", base, "000000000000"}, {"a", "fix #7417 (esqo7)", da}, {"b", base, db}}, 1},
+		{"a later fork fix supersedes", []goldenRuling{{"a", base, "000000000000"}, {"a", "fork fix (wgc-11u)", da}, {"b", base, db}}, 0},
+		{"a fork fix with no bead", []goldenRuling{{"a", base, "000000000000"}, {"a", "fork fix", da}, {"b", base, db}}, 1},
+		{"a fork fix naming another ledger's bead", []goldenRuling{{"a", base, "000000000000"}, {"a", "fork fix (xy-11u)", da}, {"b", base, db}}, 1},
 		{"a fix as the first entry", []goldenRuling{{"a", "fix #7417 (mc-esqo7)", da}, {"b", base, db}}, 1},
 		{"a later entry naming O7", []goldenRuling{{"a", base, "000000000000"}, {"a", "O7", da}, {"b", base, db}}, 1},
 		{"a later baseline", []goldenRuling{{"a", base, "000000000000"}, {"a", base, da}, {"b", base, db}}, 1},

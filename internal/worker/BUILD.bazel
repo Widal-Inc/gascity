@@ -156,6 +156,7 @@ go_test(
         "//internal/session",
         "//internal/session/sessiontest",
         "//internal/sessionlog",
+        "//internal/shellquote",
         "//internal/telemetry",
         "//internal/testenv",
         "//internal/transcriptmeta",

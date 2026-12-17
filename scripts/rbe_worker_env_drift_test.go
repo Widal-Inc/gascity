@@ -693,13 +693,13 @@ func TestRBEWorkerEnvCanaryWorkflow(t *testing.T) {
 // worker-env preflight before any remote bazel run. The lane job asks
 // before setup-bazel (no rbe-fork certificate for a run that would only
 // queue), counts as remote in exactly the modes setup-bazel attaches a
-// remote executor, and skips Bazel when the change moves the pin. Neither it
+// remote executor, and protects remote runs when the change moves the pin. Neither it
 // nor the coverage job (remote only, which asks too) measures its own host:
 // the worker-host job does (TestBazelWorkerHostFetchAlwaysRuns).
 func TestBazelMultiLaneWorkerEnvPreflight(t *testing.T) {
 	const (
-		skip      = "steps.worker-env.outputs.pin-moved != 'true'"
-		preflight = rbeWorkerEnvDrift + ` preflight "$RUNNER_TEMP/worker-env-base.bazel" "$RUNNER_TEMP/worker-env-changed"`
+		remoteGuard = "steps.worker-env.outputs.pin-moved != 'true'"
+		preflight   = rbeWorkerEnvDrift + ` preflight "$RUNNER_TEMP/worker-env-base.bazel" "$RUNNER_TEMP/worker-env-changed"`
 	)
 	bazelRun := regexp.MustCompile(`(?m)^\s*bazel ("\$\{args\[@\]\}"|coverage )`)
 	wf := parseWorkflow(t, bazelMultiLaneWorkflow)
@@ -725,8 +725,12 @@ func TestBazelMultiLaneWorkerEnvPreflight(t *testing.T) {
 					t.Errorf("%s preflight env %s = %q, want %q", id, k, pre.Env[k], v)
 				}
 			}
-			if setup.If != skip {
-				t.Errorf("%s setup-bazel if %q, want %q (no certificate or cache restore for a moved pin)", id, setup.If, skip)
+			guard := remoteGuard
+			if id == "lane" {
+				guard += " || (github.repository_id == '" + hostedForkID + "' && (needs.rbe.outputs.mode == 'local' || needs.rbe.outputs.mode == 'cache'))"
+			}
+			if setup.If != guard {
+				t.Errorf("%s setup-bazel if %q, want %q (no remote setup for a moved pin)", id, setup.If, guard)
 			}
 			bazelSteps := 0
 			for i, s := range job.Steps {
@@ -737,8 +741,8 @@ func TestBazelMultiLaneWorkerEnvPreflight(t *testing.T) {
 				if i < preAt {
 					t.Errorf("%s step %q runs bazel before the worker-env preflight", id, s.Name)
 				}
-				if s.If != skip {
-					t.Errorf("%s step %q if %q: a moved pin must skip it (%s)", id, s.Name, s.If, skip)
+				if s.If != guard {
+					t.Errorf("%s step %q if %q, want %q", id, s.Name, s.If, guard)
 				}
 			}
 			if bazelSteps == 0 {
@@ -948,5 +952,47 @@ func TestBazelLaneWorkerEnvStepStaleBase(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A selected local suite must reach the test command even when the worker
+// pin changes. Remote execution still requires a matching pool.
+func TestHostedForkMovedPin(t *testing.T) {
+	lane := parseWorkflow(t, bazelMultiLaneWorkflow).Jobs["lane"]
+	review := parseWorkflow(t, ".github/workflows/review-formulas.yml").Jobs["review-formulas-shard"]
+	_, setup := findStep(lane, func(s ghStep) bool { return s.ID == "bazel" })
+	_, test := findStep(lane, func(s ghStep) bool { return s.ID == "test" })
+	_, shard := findStep(review, runs("bazel test --config=ci --config=integration-review-formulas"))
+	if setup == nil || test == nil || shard == nil {
+		t.Fatal("missing Bazel setup, lane test or review command")
+	}
+	for _, repo := range []string{hostedForkID, "31337"} {
+		for _, mode := range []string{"local", "cache", "remote", "fork-ro", "fork-rw"} {
+			for _, moved := range []string{"true", "false"} {
+				ctx := map[string]string{
+					"github.repository_id": repo, "steps.worker-env.outputs.pin-moved": moved,
+					"needs.rbe.outputs.mode": mode, "needs.gate.outputs.mode": mode,
+				}
+				want := moved == "false" || (repo == hostedForkID && (mode == "local" || mode == "cache"))
+				for _, step := range []*ghStep{setup, test, shard} {
+					if evalGHIf(t, step.If, ctx) != want {
+						t.Errorf("%s with %v: want run=%t", step.Name, ctx, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestHostedForkMovedPinNotice checks the summary for locally executed suites.
+func TestHostedForkMovedPinNotice(t *testing.T) {
+	e := newDriftEnv(t, "current")
+	base, changed := filepath.Join(e.dir, "base"), filepath.Join(e.dir, "changed")
+	writeDriftFile(t, base, buildWithPin(sha256Pin("previous")))
+	writeDriftFile(t, changed, "platforms/BUILD.bazel\n")
+	e.extra = []string{"GITHUB_REPOSITORY_ID=" + hostedForkID, "MODE=local"}
+	out, err := e.run("preflight", base, changed)
+	if err != nil || !strings.Contains(out, "pin-moved=true") || !strings.Contains(e.read(e.summary), "executes locally") {
+		t.Errorf("local preflight: %v\n%s\n%s", err, out, e.read(e.summary))
 	}
 }

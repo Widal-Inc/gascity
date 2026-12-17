@@ -130,7 +130,7 @@ env:
 jobs:
   runner-policy:
     name: Runner policy
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ github.repository_id == '1447495258' && 'ubuntu-24.04' || 'blacksmith-2vcpu-ubuntu-2404' }}
     outputs:
       use_blacksmith: ${{ steps.policy.outputs.use_blacksmith }}
       reason: ${{ steps.policy.outputs.reason }}
@@ -140,7 +140,8 @@ jobs:
       runner_32vcpu: ${{ steps.policy.outputs.runner_32vcpu }}
       runner_macos: ${{ steps.policy.outputs.runner_macos }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - if: github.repository_id != '1447495258'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
       - name: Select runner backend
         id: policy
         env:
@@ -148,7 +149,15 @@ jobs:
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           FORCE_BLACKSMITH: ${{ inputs.force_blacksmith }}
         run: |
-          python3 .github/workflows/scripts/runner_policy.py
+          # The hosted fork selects fixed labels without executing PR code.
+          if [ "$GITHUB_REPOSITORY_ID" = 1447495258 ]; then
+            printf '%s\n' 'use_blacksmith=false' 'reason=GitHub-hosted fork' \
+              'runner_2vcpu=ubuntu-24.04' 'runner_8vcpu=ubuntu-24.04' \
+              'runner_16vcpu=ubuntu-24.04' 'runner_32vcpu=ubuntu-24.04' \
+              'runner_windows=windows-2025' 'runner_macos=macos-15' >> "$GITHUB_OUTPUT"
+          else
+            python3 .github/workflows/scripts/runner_policy.py
+          fi
 
   # Centralized tier-routing decision. This job always runs (no `if:`) so
   # every downstream job — including mac-regression-summary — can depend on
@@ -459,8 +468,8 @@ jobs:
               ./scripts/test-integration-shard packages-runtime-tmux-3-of-3
     env:
       ANTHROPIC_BASE_URL: https://ollama.com
-      ANTHROPIC_AUTH_TOKEN: ${{ secrets.OLLAMA_API_KEY }}
-      OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
+      ANTHROPIC_AUTH_TOKEN: ${{ github.repository_id != '1447495258' && secrets.OLLAMA_API_KEY || '' }}
+      OLLAMA_API_KEY: ${{ github.repository_id != '1447495258' && secrets.OLLAMA_API_KEY || '' }}
       ANTHROPIC_DEFAULT_HAIKU_MODEL: ${{ vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_HAIKU_MODEL || vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_MODEL }}
       ANTHROPIC_DEFAULT_SONNET_MODEL: ${{ vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_SONNET_MODEL || vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_MODEL }}
       ANTHROPIC_DEFAULT_OPUS_MODEL: ${{ vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_OPUS_MODEL || vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_MODEL }}
@@ -494,8 +503,8 @@ jobs:
     timeout-minutes: 60
     env:
       ANTHROPIC_BASE_URL: https://ollama.com
-      ANTHROPIC_AUTH_TOKEN: ${{ secrets.OLLAMA_API_KEY }}
-      OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
+      ANTHROPIC_AUTH_TOKEN: ${{ github.repository_id != '1447495258' && secrets.OLLAMA_API_KEY || '' }}
+      OLLAMA_API_KEY: ${{ github.repository_id != '1447495258' && secrets.OLLAMA_API_KEY || '' }}
       ANTHROPIC_DEFAULT_HAIKU_MODEL: ${{ vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_HAIKU_MODEL || vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_MODEL }}
       ANTHROPIC_DEFAULT_SONNET_MODEL: ${{ vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_SONNET_MODEL || vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_MODEL }}
       ANTHROPIC_DEFAULT_OPUS_MODEL: ${{ vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_OPUS_MODEL || vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_MODEL }}
@@ -557,8 +566,8 @@ jobs:
             command: ./scripts/test-integration-shard rest-full-8-of-8
     env:
       ANTHROPIC_BASE_URL: https://ollama.com
-      ANTHROPIC_AUTH_TOKEN: ${{ secrets.OLLAMA_API_KEY }}
-      OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
+      ANTHROPIC_AUTH_TOKEN: ${{ github.repository_id != '1447495258' && secrets.OLLAMA_API_KEY || '' }}
+      OLLAMA_API_KEY: ${{ github.repository_id != '1447495258' && secrets.OLLAMA_API_KEY || '' }}
       ANTHROPIC_DEFAULT_HAIKU_MODEL: ${{ vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_HAIKU_MODEL || vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_MODEL }}
       ANTHROPIC_DEFAULT_SONNET_MODEL: ${{ vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_SONNET_MODEL || vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_MODEL }}
       ANTHROPIC_DEFAULT_OPUS_MODEL: ${{ vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_OPUS_MODEL || vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_MODEL }}
@@ -593,8 +602,8 @@ jobs:
     timeout-minutes: 90
     env:
       ANTHROPIC_BASE_URL: https://ollama.com
-      ANTHROPIC_AUTH_TOKEN: ${{ secrets.OLLAMA_API_KEY }}
-      OLLAMA_API_KEY: ${{ secrets.OLLAMA_API_KEY }}
+      ANTHROPIC_AUTH_TOKEN: ${{ github.repository_id != '1447495258' && secrets.OLLAMA_API_KEY || '' }}
+      OLLAMA_API_KEY: ${{ github.repository_id != '1447495258' && secrets.OLLAMA_API_KEY || '' }}
       ANTHROPIC_DEFAULT_HAIKU_MODEL: ${{ vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_HAIKU_MODEL || vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_MODEL }}
       ANTHROPIC_DEFAULT_SONNET_MODEL: ${{ vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_SONNET_MODEL || vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_MODEL }}
       ANTHROPIC_DEFAULT_OPUS_MODEL: ${{ vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_OPUS_MODEL || vars.GC_WORKER_INFERENCE_CLAUDE_OLLAMA_MODEL }}

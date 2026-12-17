@@ -4,6 +4,17 @@
 and lifecycle operations. Callers outside `internal/session` reach sessions
 through `worker.Handle`, not through `session.Manager`.
 
+## Provider execution lifetime
+
+The builtin Codex CLI profile passes `--no-daemon` so its tool executor ends
+with the session's terminal. Keep this argument on fresh starts and generated
+resume commands. A detached background server can otherwise continue a retired
+turn in a directory already claimed by a replacement. Explicit `start_command`,
+`args`, or `resume_command` overrides own this lifetime choice; wrappers that replace a
+resume command must preserve `--no-daemon` themselves. Do not replace this
+provider setting with a sweep of every process inheriting the session's
+environment: shared build servers can inherit that same environment.
+
 ## Active migration: worker boundary
 
 Started `12a0a848` on Apr 17 2026, in progress. New code on affected paths
@@ -388,6 +399,34 @@ as the city's, which `gc events` refuses (`refuseLocalEventsOnWorkerSite`):
 
 Worker sites exist in production only once the sidecar is written (CN-2),
 which waits for CN-1b2.
+
+## A session in a box that is not a worker site
+
+An exec runtime can run each session in a box of its own whose `gc` works on
+a copy of the city's configuration, with no `.gc/control-plane.toml`, while
+the controller that started the session runs on another machine and the
+box's stores are the city's. To that `gc` the city looks local: no
+controller, supervisor or worker site answers (`cityUsesManagedReconciler`
+is false), and its pokes dial sockets nobody listens on.
+
+`gc session wait --sleep` accepts a wait that the session registers for
+itself there, its `GC_SESSION_ID` being the target's id, only while a
+controller started the incarnation that runs (`sessionWaitSleepAllowed`).
+The proof is on the session row, not in the box: a controller's start
+stamps the generation it starts (`controller_start_generation`, which
+`session.PreWakePatch` writes and no Manager start does), and
+`session.StartedByController` holds while that names the row's generation.
+That controller acts on the hold. `GC_SESSION_ID` alone proves nothing: in
+a city that is not registered and has no controller, `gc` starts sessions
+in its own process with the same identity environment, and nothing would
+act on their holds, so their self-waits are refused. So are those of a
+session the API started in its own process, or one a controller started
+before the stamp existed, until a controller's start runs it again. The
+accepted wait and
+its hold are written first, and a poke that then fails is a notice
+(`sessionWaitControllerElsewhereNotice`), as on a worker site. A `--sleep`
+wait for any other session still needs a managed controller where `gc`
+runs. Every refusal comes before anything is written (SESSION-START-029).
 
 ## Injected lookups
 
