@@ -59,11 +59,28 @@ var (
 	// At the former 30s cap each graph hop could wait up to ~30s, so a
 	// multi-step workflow accumulated minutes of pure wake latency (the bulk of
 	// the TestGraphWorkflowSuccessPath flake). 5s keeps the loop responsive
-	// across hops while still backing off from the 1s base; the cost is one
-	// serve loop polling every 5s rather than 30s when a city is fully idle.
+	// across hops while still backing off from the 1s base. This is the
+	// responsive-tier cap; once the loop has been continuously empty for
+	// workflowServeDeepIdleThreshold sweeps it relaxes further to
+	// workflowServeDeepIdleSleep (see below), so a fully idle city eventually
+	// polls every 30s rather than every 5s.
 	// (Complementary to the wake-debounce coalescing below, which only helps
 	// the event-arrival path; a raw-bd-write close publishes no event.)
 	workflowServeMaxIdleSleep = 5 * time.Second
+	// workflowServeDeepIdleSleep is the sleep cap once the loop has been
+	// continuously empty for workflowServeDeepIdleThreshold consecutive sweeps.
+	// Each control scan reads Ready on every store leg so it can honor
+	// blocked work outcomes. Reduce those reads during sustained idle time.
+	// A relevant event or a non-empty drain resets the responsive ladder.
+	// A raw bd write publishes no event and can wait up to 30s for pickup.
+	//
+	// Transient query failures also count as empty sweeps. Their
+	// SessionWorkQueryFailed events do not wake the loop, so a struggling
+	// store gets the same backoff until work or a relevant event arrives.
+	workflowServeDeepIdleSleep = 30 * time.Second
+	// workflowServeDeepIdleThreshold is the consecutive-empty-sweep count at
+	// which the deep-idle cap engages. ≤0 disables deep idle entirely.
+	workflowServeDeepIdleThreshold = 12
 	// workflowServeWakeDebounce is the coalescing window opened once the first
 	// relevant event wakes the --follow loop. Additional buffered events that
 	// arrive during the window are drained and folded into the same wake so a
@@ -101,10 +118,20 @@ var (
 // followSleepDuration returns the sleep interval the --follow loop should use
 // before its next drain, given how many consecutive idle sweeps have passed.
 // The idle sweep count doubles the base interval on each step, capped at
-// workflowServeMaxIdleSleep. Fixes gastownhall/gascity#1028.
+// workflowServeMaxIdleSleep. From workflowServeDeepIdleThreshold consecutive
+// idle sweeps on, it returns workflowServeDeepIdleSleep instead, or
+// workflowServeMaxIdleSleep when that is longer. Fixes gastownhall/gascity#1028.
 func followSleepDuration(idleSweeps int) time.Duration {
 	if idleSweeps <= 0 {
 		return workflowServeWakeSweepInterval
+	}
+	if workflowServeDeepIdleThreshold > 0 && idleSweeps >= workflowServeDeepIdleThreshold {
+		// Sustained emptiness: back off to the deep-idle cap (never below the
+		// responsive cap, in case a test or override inverts the two).
+		if workflowServeDeepIdleSleep > workflowServeMaxIdleSleep {
+			return workflowServeDeepIdleSleep
+		}
+		return workflowServeMaxIdleSleep
 	}
 	const maxShift = 30
 	shift := idleSweeps

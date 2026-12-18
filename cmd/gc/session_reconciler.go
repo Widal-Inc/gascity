@@ -939,11 +939,10 @@ func finalizeDrainAckStoppedSession(
 	if store == nil || info.ID == "" {
 		return drainAckFinalizeResult{}
 	}
-	// Every decision read comes off the typed Info; the whole-bead raw-by-design
-	// helpers (sessionHasOpenAssignedWorkForReachableStore,
-	// closeSeat, recordDrainAckAssignedWorkEvent)
-	// take Info too, and the one genuine post-mutation re-read is the front-door
-	// Get NDI witness below. Callers pass the coherent infoByID[id].
+	// Lifecycle projection uses the caller's coherent snapshot Info. Held-claim
+	// release has its own authoritative session read after runtime confirmation;
+	// a claim read alone cannot observe a hook's later work-start CAS. The close
+	// gate and the post-mutation front-door witness below keep their own reads.
 	name := strings.TrimSpace(info.SessionNameMetadata)
 	if template == "" {
 		template = normalizedSessionTemplateInfo(info, cfg)
@@ -973,6 +972,17 @@ func finalizeDrainAckStoppedSession(
 			SessionID: info.ID,
 			Payload:   api.SessionLifecyclePayloadJSON(info.ID, template, "drain acknowledged"),
 		})
+	}
+	// Every caller reaches here on a runtime it observed stopped. That is what
+	// the claims this seat's own drain-ack gave up were held for
+	// (gc.release_on_stop): they go back now, each with its move recorded on
+	// the bead, before the close gate reads what the seat still holds.
+	fresh, releaseOK, releaseErr := stoppedClaimReleaseInfo(beads.LiveFor(store), info)
+	if releaseErr != nil {
+		fmt.Fprintf(stderr, "session reconciler: reading held-claim release evidence for %s: %v\n", info.ID, releaseErr) //nolint:errcheck // failed evidence keeps the claims assigned
+	}
+	if releaseOK {
+		releaseHeldForStop(sw, fresh, clk.Now().UTC(), stderr)
 	}
 	hasAssignedWork, assignedErr := sessionHasOpenAssignedWorkForReachableStoreForCloseGate(sw, info)
 	if assignedErr != nil {
@@ -1388,7 +1398,7 @@ func allDependenciesAliveForTemplate(
 	cityName string,
 	store beads.Store,
 ) bool {
-	return allDependenciesAliveForTemplateWithClock(template, cfg, desiredState, sp, cityName, store, clock.Real{})
+	return allDependenciesAliveForTemplateWithClock(template, cfg, desiredState, sp, cityName, store, clock.Real{}, newDependencyProbePass(context.Background(), "", io.Discard))
 }
 
 func allDependenciesAliveForTemplateWithClock(
@@ -1399,6 +1409,7 @@ func allDependenciesAliveForTemplateWithClock(
 	cityName string,
 	store beads.Store,
 	clk clock.Clock,
+	pass *dependencyProbePass,
 ) bool {
 	cfgAgent := findAgentByTemplate(cfg, template)
 	if cfgAgent == nil || len(cfgAgent.DependsOn) == 0 {
@@ -1409,7 +1420,7 @@ func allDependenciesAliveForTemplateWithClock(
 		if depCfg == nil {
 			continue // dependency not in config — skip
 		}
-		if !dependencyTemplateAlive(dep, cfg, desiredState, sp, cityName, store, clk) {
+		if !dependencyTemplateAlive(dep, cfg, desiredState, sp, cityName, store, clk, pass) {
 			return false
 		}
 	}
@@ -1427,7 +1438,7 @@ func allDependenciesAlive(
 	cityName string,
 	store beads.Store,
 ) bool {
-	return allDependenciesAliveForTemplateWithClock(normalizedSessionTemplate(session, cfg), cfg, desiredState, sp, cityName, store, clock.Real{})
+	return allDependenciesAliveForTemplateWithClock(normalizedSessionTemplate(session, cfg), cfg, desiredState, sp, cityName, store, clock.Real{}, newDependencyProbePass(context.Background(), "", io.Discard))
 }
 
 // pendingCreateSessionStillLeasedInfo reports whether a session bead's pending

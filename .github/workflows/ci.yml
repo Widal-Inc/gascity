@@ -34,7 +34,7 @@ concurrency:
 jobs:
   runner-policy:
     name: Runner policy
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ github.repository_id == '1447495258' && 'ubuntu-24.04' || 'blacksmith-2vcpu-ubuntu-2404' }}
     outputs:
       use_blacksmith: ${{ steps.policy.outputs.use_blacksmith }}
       reason: ${{ steps.policy.outputs.reason }}
@@ -44,7 +44,8 @@ jobs:
       runner_32vcpu: ${{ steps.policy.outputs.runner_32vcpu }}
       runner_windows: ${{ steps.policy.outputs.runner_windows }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+      - if: github.repository_id != '1447495258'
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
       - name: Select runner backend
         id: policy
         env:
@@ -52,7 +53,15 @@ jobs:
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           FORCE_BLACKSMITH: ${{ inputs.force_blacksmith }}
         run: |
-          python3 .github/workflows/scripts/runner_policy.py
+          # The hosted fork selects fixed labels without executing PR code.
+          if [ "$GITHUB_REPOSITORY_ID" = 1447495258 ]; then
+            printf '%s\n' 'use_blacksmith=false' 'reason=GitHub-hosted fork' \
+              'runner_2vcpu=ubuntu-24.04' 'runner_8vcpu=ubuntu-24.04' \
+              'runner_16vcpu=ubuntu-24.04' 'runner_32vcpu=ubuntu-24.04' \
+              'runner_windows=windows-2025' 'runner_macos=macos-15' >> "$GITHUB_OUTPUT"
+          else
+            python3 .github/workflows/scripts/runner_policy.py
+          fi
 
   # Detect which paths changed to gate the path-scoped jobs below.
   changes:
@@ -140,13 +149,13 @@ jobs:
   # coverage` to Codecov). This workflow keeps only the gating jobs Bazel
   # cannot run:
   #   - credential-provider-windows: rbe-west has no Windows workers, so the
-  #     Windows process-tree tests run on a Blacksmith Windows runner;
+  #     Windows process-tree tests run on a native Windows runner;
   #   - pack-gate: live checks against the gascity-packs registry (the
   #     bundled pack's provenance pins and a registry smoke), not tests of
   #     this tree.
   #   - windows-lane, windows-lane-test: rbe-west builds for Linux only, so
   #     the GOOS=windows/darwin cross-compiles and the native Windows tests
-  #     run on Blacksmith runners.
+  #     run on Linux and Windows runners.
   # Check and CI / required keep their names for branch protection and the
   # main ruleset; both fan in exactly those gating jobs, and every job here
   # feeds CI / required. The advisory live probes of upstream code (contract

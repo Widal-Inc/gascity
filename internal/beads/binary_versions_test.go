@@ -248,3 +248,72 @@ func TestBdReadsStandardOTELEnvUnresolvableBinary(t *testing.T) {
 		t.Fatal("missing bd reported as reading the standard OTEL names")
 	}
 }
+
+func TestProbeBDListIncludesEphemeralCachesAndReprobes(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake binary uses a POSIX shebang")
+	}
+	dir := t.TempDir()
+	bin, probes := filepath.Join(dir, "bd"), filepath.Join(dir, "probes")
+	write := func(help string) {
+		t.Helper()
+		script := "#!/bin/sh\ntest \"$1 $2\" = 'list --help' || exit 2\necho probe >> '" + probes + "'\nprintf '%s\\n' '" + help + "'\n"
+		if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("  --include-infra Include infrastructure")
+	for range 2 {
+		if got, err := ProbeBDListIncludesEphemeral(bin); err != nil || got {
+			t.Fatalf("legacy help = %t, %v", got, err)
+		}
+	}
+	write("  --include-ephemeral Include ephemeral rows")
+	for range 2 {
+		if got, err := ProbeBDListIncludesEphemeral(bin); err != nil || !got {
+			t.Fatalf("upgraded help = %t, %v", got, err)
+		}
+	}
+	if got := versionProbeCount(t, probes); got != 2 {
+		t.Fatalf("probes = %d, want one per binary", got)
+	}
+}
+
+func TestProbeBDListWithholdsMigrationConsent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake binary uses a POSIX shebang")
+	}
+	for _, key := range BDMigrateConsentEnvKeys {
+		t.Setenv(key, "true")
+	}
+	bin := filepath.Join(t.TempDir(), "bd")
+	script := `#!/bin/sh
+test -z "${BD_ALLOW_MIGRATE+x}${BD_ALLOW_REMOTE_MIGRATE+x}" || exit 1
+echo '  --include-ephemeral Include ephemeral rows'
+`
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ProbeBDListIncludesEphemeral(bin); err != nil || !got {
+		t.Fatalf("list probe = %t, %v, want support without migration consent", got, err)
+	}
+}
+
+func TestProbeBDListIncludesEphemeralReturnsFailures(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake binary uses a POSIX shebang")
+	}
+	dir := t.TempDir()
+	bin, probes := filepath.Join(dir, "bd"), filepath.Join(dir, "probes")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho probe >> '"+probes+"'\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if got, err := ProbeBDListIncludesEphemeral(bin); err == nil || got {
+			t.Fatalf("failed help = %t, %v; want a reported error", got, err)
+		}
+	}
+	if got := versionProbeCount(t, probes); got != 2 {
+		t.Fatalf("probes = %d, want failures retried", got)
+	}
+}

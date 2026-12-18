@@ -1,5 +1,26 @@
 # scripts — change guide
 
+## Workladder property coverage survives scheduling changes
+
+The three ladder invariant simulations cover the same fixed seed space through
+eight top-level test partitions each. Keep `sequenceParts`, their wrappers,
+`heavy_tests.txt` and the Bazel shard layout together: every partition must run
+exactly once in the unit target. The workladder scheduling guards check those
+bindings and keep heavy tests apart. Its CPU reservation must also match the
+simulation worker ceiling, so local compilation and other shards do not share
+CPUs the simulation already uses. Preserve the seed counts, assertions and
+300-second timeout when changing this layout.
+
+## Codex setup must accept the builtin arguments
+
+The Codex setup pin is tested at 0.174.0. Keep it compatible with the builtin
+profile's `--no-daemon` launch, generated resume and exec forms. Setup runs
+auth-free parser checks for all three after installation and for a binary
+already on PATH, including version overrides. Preserve the check before an
+existing-binary early return; accepting an incompatible CLI breaks every worker
+start. An incompatible install is reported with an explicit upgrade command,
+rather than silently removing the lifetime-protection flag.
+
 ## Hermetic Git test config is mirrored
 
 `Makefile`'s `TEST_ENV` and the nested `env -i` wrappers in
@@ -81,3 +102,17 @@ lines only; a new integration-only test file costs one sorted record line.
 The shard rule is `i % shard_total == shard_index - 1` in
 `scripts/test-go-test-shard` (`TestRuntimeTmuxIntegrationShardUsesCheckedManifestOnLinux`
 restates it and runs each shard through the real script).
+
+## Hosted fork runner policy
+
+The pinned fork selects GitHub-hosted labels by the workflow repository ID,
+including for external PRs and reusable calls. Its policy step must work
+without executing a checked-out file. Keep the checkouts that feed the
+advisory and Kind path filters. Use Ubuntu 24.04 for the pinned ICU runtime
+and native Windows and macOS images for their respective checks. Keep
+runner variables and model credentials out of the fork's routing and jobs.
+Other repositories retain their existing policy.
+
+Worker pins constrain remote execution. In the hosted fork a moved pin must
+still allow local Bazel setup and the selected suites, including an opted-in
+review shard. Keep remote preflight failures and the coverage guard intact.

@@ -1,9 +1,17 @@
 package builtin
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
+
+func TestBuiltinCodexKeepsExecutionInTheSession(t *testing.T) {
+	spec := BuiltinProviders()["codex"]
+	if !slices.Contains(spec.Args, "--no-daemon") {
+		t.Fatalf("Codex args = %v; need --no-daemon so retiring its terminal also retires its tool executor", spec.Args)
+	}
+}
 
 func TestBuiltinProvidersAndOrder(t *testing.T) {
 	providers := BuiltinProviders()

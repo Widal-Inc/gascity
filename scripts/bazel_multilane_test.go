@@ -694,9 +694,9 @@ func TestBazelMultiLaneWorkflowShape(t *testing.T) {
 	// lane's client-side loading and analysis is CPU-bound (ga-vnycm2.8:
 	// 23-34 s on 4 vCPU, 15-19 s on 8), and every other mode executes here,
 	// or may (a fork lane's fallback to the read-only cache). A fork
-	// repository's own CI has no Blacksmith: ubuntu-latest
+	// repository's own CI uses a GitHub-hosted Ubuntu runner
 	// (TestBazelForkRepositoryFromEventContext).
-	if want := "${{ github.repository_owner_id != '" + gastownhallOwnerID + "' && 'ubuntu-latest' || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}"; lane.RunsOn != want {
+	if want := "${{ github.repository_id == '" + hostedForkID + "' && 'ubuntu-24.04' || github.repository_owner_id != '" + gastownhallOwnerID + "' && 'ubuntu-latest' || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}"; lane.RunsOn != want {
 		t.Errorf("lane runs-on = %q, want %q", lane.RunsOn, want)
 	}
 
@@ -1251,6 +1251,12 @@ var forkRepoEventCases = []struct {
 		mode:   "remote", rfMode: "remote",
 	},
 	{
+		name: "external PR into the hosted fork", upstream: false,
+		github: map[string]any{"event_name": "pull_request", "repository": "example/gascity", "repository_owner": "example", "repository_id": hostedForkID, "repository_owner_id": "31337", "actor": "someone", "ref": "refs/pull/12/merge"},
+		event:  `{"action": "opened", "number": 6969, "pull_request": {"number": 6969, "user": {"login": "someone"}, "head": {"ref": "fix", "repo": {"full_name": "someone/gascity", "fork": true}}, "base": {"ref": "release/test", "repo": {"full_name": "example/gascity", "fork": true}}}, "repository": {"full_name": "example/gascity", "fork": true, "default_branch": "main", "owner": {"login": "example", "id": 31337}}}`,
+		mode:   "local", rfMode: "local",
+	},
+	{
 		name: "PR within a fork", upstream: false,
 		github: map[string]any{"event_name": "pull_request", "repository": "someone/gascity", "repository_owner": "someone", "repository_owner_id": "31337", "actor": "someone", "ref": "refs/pull/12/merge"},
 		event:  `{"action": "opened", "number": 6969, "pull_request": {"number": 6969, "user": {"login": "someone"}, "head": {"ref": "fix", "repo": {"full_name": "someone/gascity", "fork": true}}, "base": {"ref": "main", "repo": {"full_name": "someone/gascity", "fork": true}}}, "repository": {"full_name": "someone/gascity", "fork": true, "default_branch": "main", "owner": {"login": "someone", "id": 31337}}}`,
@@ -1273,7 +1279,7 @@ var forkRepoEventCases = []struct {
 // whatever its owner's name, and gastownhall's own runs stay upstream after
 // an org rename (the owner's id decides). Upstream, every job runs on
 // Blacksmith; in a fork (no Blacksmith), every job that can run in mode
-// local runs on ubuntu-latest, or it would queue for a day and never start.
+// local runs on GitHub-hosted Ubuntu, or it would queue for a day and never start.
 func TestBazelForkRepositoryFromEventContext(t *testing.T) {
 	wf := readMultiLaneWorkflow(t)
 	decide := multiLaneRBEStep(t, wf, "decide")
@@ -1330,8 +1336,12 @@ func TestBazelForkRepositoryFromEventContext(t *testing.T) {
 				if c.upstream && !strings.HasPrefix(got, "blacksmith-") {
 					t.Errorf("%s: job %s (lane %s) runs-on %q, want a Blacksmith label upstream", c.name, id, lane, got)
 				}
-				if !c.upstream && got != "ubuntu-latest" {
-					t.Errorf("%s: job %s (lane %s) runs-on %q in mode %s, want ubuntu-latest (no Blacksmith in a fork)", c.name, id, lane, got, mode)
+				want := "ubuntu-latest"
+				if c.github["repository_id"] == hostedForkID {
+					want = "ubuntu-24.04"
+				}
+				if !c.upstream && got != want {
+					t.Errorf("%s: job %s (lane %s) runs-on %q in mode %s, want %s", c.name, id, lane, got, mode, want)
 				}
 			}
 		}
@@ -1435,6 +1445,22 @@ func TestBazelMultiLaneCoverageUploadsToCodecov(t *testing.T) {
 	}
 	if n != 1 {
 		t.Errorf("coverage job has %d Codecov uploads, want 1", n)
+	}
+}
+
+// TestBazelMultiLaneCoverageRunsOnEightVCPU: the coverage job's Bazel client
+// gets 8 vCPU, as the unit lane that runs the same //... graph does. No other
+// job builds the coverage configuration, so the first nightly after a Go SDK
+// or worker-env bump re-executes the whole graph remotely, and a remote
+// client admits one remote action build or input upload per processor at a
+// time (Bazel's --experimental_throttle_remote_action_building). On 2 vCPU
+// that cold run needed about 100 minutes and was canceled at the job's
+// 90-minute budget after every such bump, 2026-10-09 to 2026-12-15, while the
+// farm's workers sat idle (ga-8pswprou).
+func TestBazelMultiLaneCoverageRunsOnEightVCPU(t *testing.T) {
+	wf := readMultiLaneWorkflow(t)
+	if got, want := wf.Jobs["coverage"].RunsOn, "blacksmith-8vcpu-ubuntu-2404"; got != want {
+		t.Errorf("coverage runs-on = %q, want %q: a cold-cache coverage run on a smaller client outlasts the job's budget", got, want)
 	}
 }
 
@@ -1926,6 +1952,7 @@ func TestForkRepositoryCINeverReadsRBECache(t *testing.T) {
 // rest is adversarial (the first setup-bazel failed, so a fallback would run
 // if its condition let it).
 var forkLocalCtx = map[string]string{
+	"github.repository_id":               hostedForkID,
 	"needs.rbe.outputs.mode":             "local",
 	"needs.rbe.outputs.tier":             "",
 	"needs.rbe.outputs.rrc":              "off",

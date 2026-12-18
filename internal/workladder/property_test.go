@@ -30,25 +30,68 @@ func forEachSequence(t *testing.T, check func(seed uint64) error) {
 	forEachN(t, sequences(), check)
 }
 
+const sequenceParts = 8
+
+func forEachPartition(t *testing.T, n, part int, check func(seed uint64) error) {
+	t.Helper()
+	if part < 0 || part >= sequenceParts {
+		t.Fatalf("partition %d outside [0,%d)", part, sequenceParts)
+	}
+	forEachRange(t, n*part/sequenceParts, n*(part+1)/sequenceParts, check)
+}
+
+func TestSequencePartitionsCoverEverySeedOnce(t *testing.T) {
+	for _, n := range []int{0, 1, 3, 17, 10_000, 100_000} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			seen := make([]atomic.Int32, n)
+			for part := range sequenceParts {
+				var count atomic.Int32
+				forEachPartition(t, n, part, func(seed uint64) error {
+					if seed >= uint64(n) {
+						return fmt.Errorf("seed %d outside [0,%d)", seed, n)
+					}
+					seen[seed].Add(1)
+					count.Add(1)
+					return nil
+				})
+				if got := int(count.Load()); got < n/sequenceParts || got > (n+sequenceParts-1)/sequenceParts {
+					t.Fatalf("partition %d visited %d of %d seeds: partitions must be balanced", part, got, n)
+				}
+			}
+			for seed := range seen {
+				if got := seen[seed].Load(); got != 1 {
+					t.Fatalf("seed %d visited %d times, want exactly once", seed, got)
+				}
+			}
+		})
+	}
+}
+
 // forEachN runs check on seeds 0..n-1 as forEachSequence does.
 func forEachN(t *testing.T, n int, check func(seed uint64) error) {
 	t.Helper()
+	forEachRange(t, 0, n, check)
+}
+
+// forEachRange preserves the original seed in checks and failure reports.
+func forEachRange(t *testing.T, first, last int, check func(seed uint64) error) {
+	t.Helper()
 	workers := min(runtime.GOMAXPROCS(0), 8)
-	errs := make([]error, n)
+	errs := make([]error, last-first)
 	var wg sync.WaitGroup
 	for w := range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for seq := w; seq < n; seq += workers {
-				errs[seq] = check(uint64(seq))
+			for seq := first + w; seq < last; seq += workers {
+				errs[seq-first] = check(uint64(seq))
 			}
 		}()
 	}
 	wg.Wait()
 	for seq, err := range errs {
 		if err != nil {
-			t.Fatalf("sequence %d: %v", seq, err)
+			t.Fatalf("sequence %d: %v", first+seq, err)
 		}
 	}
 }
@@ -238,8 +281,36 @@ func entryOf(r Record, k ClaimKey) (Entry, bool) {
 	return Entry{}, false
 }
 
-func TestLadderInvariants(t *testing.T) {
-	forEachSequence(t, runSequence)
+func TestLadderInvariantsPart0(t *testing.T) {
+	forEachPartition(t, sequences(), 0, runSequence)
+}
+
+func TestLadderInvariantsPart1(t *testing.T) {
+	forEachPartition(t, sequences(), 1, runSequence)
+}
+
+func TestLadderInvariantsPart2(t *testing.T) {
+	forEachPartition(t, sequences(), 2, runSequence)
+}
+
+func TestLadderInvariantsPart3(t *testing.T) {
+	forEachPartition(t, sequences(), 3, runSequence)
+}
+
+func TestLadderInvariantsPart4(t *testing.T) {
+	forEachPartition(t, sequences(), 4, runSequence)
+}
+
+func TestLadderInvariantsPart5(t *testing.T) {
+	forEachPartition(t, sequences(), 5, runSequence)
+}
+
+func TestLadderInvariantsPart6(t *testing.T) {
+	forEachPartition(t, sequences(), 6, runSequence)
+}
+
+func TestLadderInvariantsPart7(t *testing.T) {
+	forEachPartition(t, sequences(), 7, runSequence)
 }
 
 func runSequence(seed uint64) error { return newSim(seed).run() }

@@ -51,7 +51,7 @@ jobs:
   # pull request is path-routed, and the summary classifies that skip.
   route:
     name: Route kind smoke
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ github.repository_id == '1447495258' && 'ubuntu-24.04' || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: 5
     outputs:
       runner_2vcpu: ${{ steps.policy.outputs.runner_2vcpu }}
@@ -69,7 +69,15 @@ jobs:
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           FORCE_BLACKSMITH: 'false'
         run: |
-          python3 .github/workflows/scripts/runner_policy.py
+          # The hosted fork selects fixed labels without executing PR code.
+          if [ "$GITHUB_REPOSITORY_ID" = 1447495258 ]; then
+            printf '%s\n' 'use_blacksmith=false' 'reason=GitHub-hosted fork' \
+              'runner_2vcpu=ubuntu-24.04' 'runner_8vcpu=ubuntu-24.04' \
+              'runner_16vcpu=ubuntu-24.04' 'runner_32vcpu=ubuntu-24.04' \
+              'runner_windows=windows-2025' 'runner_macos=macos-15' >> "$GITHUB_OUTPUT"
+          else
+            python3 .github/workflows/scripts/runner_policy.py
+          fi
       # token: '' detects a pull request's changes with git, as ci.yml does.
       - uses: dorny/paths-filter@fbd0ab8f3e69293af611ebaee6363fc25e6d187d # v4.0.1
         id: filter
@@ -140,7 +148,7 @@ jobs:
     name: kind smoke summary
     needs: [route, smoke]
     if: ${{ always() }}
-    runs-on: ${{ needs.route.outputs.runner_2vcpu || 'ubuntu-latest' }}
+    runs-on: ${{ needs.route.outputs.runner_2vcpu || github.repository_id == '1447495258' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     timeout-minutes: 10
     env:
       ROUTE_RESULT: ${{ needs.route.result }}

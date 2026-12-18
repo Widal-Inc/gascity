@@ -49,7 +49,7 @@ jobs:
   # filter so a cross-cutting change runs both).
   route:
     name: Route advisory probes
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ github.repository_id == '1447495258' && 'ubuntu-24.04' || 'blacksmith-2vcpu-ubuntu-2404' }}
     outputs:
       runner_8vcpu: ${{ steps.policy.outputs.runner_8vcpu }}
       runner_32vcpu: ${{ steps.policy.outputs.runner_32vcpu }}
@@ -64,7 +64,15 @@ jobs:
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           FORCE_BLACKSMITH: ${{ inputs.force_blacksmith }}
         run: |
-          python3 .github/workflows/scripts/runner_policy.py
+          # The hosted fork selects fixed labels without executing PR code.
+          if [ "$GITHUB_REPOSITORY_ID" = 1447495258 ]; then
+            printf '%s\n' 'use_blacksmith=false' 'reason=GitHub-hosted fork' \
+              'runner_2vcpu=ubuntu-24.04' 'runner_8vcpu=ubuntu-24.04' \
+              'runner_16vcpu=ubuntu-24.04' 'runner_32vcpu=ubuntu-24.04' \
+              'runner_windows=windows-2025' 'runner_macos=macos-15' >> "$GITHUB_OUTPUT"
+          else
+            python3 .github/workflows/scripts/runner_policy.py
+          fi
       # As in ci.yml, token: '' detects a pull request's changes with git
       # instead of the pulls/files API on the repository's shared
       # installation rate limit. ci.yml's merge_group base and ref are left

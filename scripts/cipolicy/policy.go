@@ -407,7 +407,9 @@ const (
 	// Windows evidence, release-mode and Windows-only-list bumps; none alters another.
 	// F1: one named herdr prompt-suffix test in the existing native Windows job,
 	// retaining its verbose output and exit status in windows-native.log.
-	expectedCIExecutionHash     = "6ab2e94864d73d99224acfdfff38fcd87fae6b4a169ebe8bf0ddf136986ff325"
+	// The hosted fork selects fixed labels inline. Only the policy bootstrap
+	// runner, its checkout condition and selection script change.
+	expectedCIExecutionHash     = "48f28e547173661586b781f02bcde611c6106413e186507831f99a501311614b"
 	expectedNightlyTriggersHash = "0a4400a09ac567e90adf8be1232eef1f14e36efd8dba3e143aa6e36f5b7a36f5"
 	// Nightly: reviewed delta Beads v1.3.0-rc.2 -> v1.3.0, then (round3 review,
 	// completeness) one new job, beads-proxied-perf: ubuntu-latest,
