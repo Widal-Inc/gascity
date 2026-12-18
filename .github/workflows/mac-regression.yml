@@ -330,6 +330,9 @@ jobs:
     timeout-minutes: ${{ (inputs.go_test_count || '1') == '1' && 20 || 90 }}
     strategy:
       fail-fast: false
+      # On hosted smoke PRs, request one shard alongside quality, unit and
+      # acceptance. Keep all twelve shards and the full tier's parallelism.
+      max-parallel: ${{ github.repository_id == '1447495258' && github.event_name == 'pull_request' && needs.gate.outputs.run_full == 'false' && 1 || 12 }}
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:

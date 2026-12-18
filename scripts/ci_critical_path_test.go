@@ -41,8 +41,9 @@ type ciCriticalPathJob struct {
 }
 
 type ciCriticalPathJobStrategy struct {
-	FailFast *bool                   `yaml:"fail-fast"`
-	Matrix   ciCriticalPathJobMatrix `yaml:"matrix"`
+	MaxParallel string                  `yaml:"max-parallel"`
+	FailFast    *bool                   `yaml:"fail-fast"`
+	Matrix      ciCriticalPathJobMatrix `yaml:"matrix"`
 }
 
 type ciCriticalPathJobMatrix struct {
@@ -1086,6 +1087,33 @@ func TestHostedForkRunnerPolicy(t *testing.T) {
 				t.Errorf("other repository bootstrap runs on %q", got)
 			}
 		})
+	}
+}
+
+// TestHostedForkMacSmokeParallelism bounds runner requests without shrinking the suite.
+func TestHostedForkMacSmokeParallelism(t *testing.T) {
+	job := readCriticalPathWorkflow(t, "mac-regression.yml").Jobs["mac-cmd-gc-process"]
+	strategy := job.Strategy
+	if strategy.FailFast == nil || *strategy.FailFast {
+		t.Fatal("a failed process shard must not cancel its peers")
+	}
+	if !slices.Equal(strategy.Matrix.Shard, []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}) {
+		t.Fatalf("unexpected process shards: %v", strategy.Matrix.Shard)
+	}
+	for _, tc := range []struct{ repo, event, full, want string }{
+		{hostedForkID, "pull_request", "false", "1"},
+		{hostedForkID, "pull_request", "true", "12"},
+		{hostedForkID, "workflow_dispatch", "false", "12"},
+		{"31337", "pull_request", "false", "12"},
+	} {
+		ctx := map[string]string{
+			"github.repository_id":        tc.repo,
+			"github.event_name":           tc.event,
+			"needs.gate.outputs.run_full": tc.full,
+		}
+		if got := interpolateGH(t, strategy.MaxParallel, ctx); got != tc.want {
+			t.Errorf("max-parallel for %v = %q, want %s", ctx, got, tc.want)
+		}
 	}
 }
 

@@ -31,6 +31,13 @@ func fileDACL(t *testing.T, path string) string {
 
 func pathDACL(t *testing.T, path string, directory bool) string {
 	t.Helper()
+	return pathDACLWithGrant(t, path, directory, "")
+}
+
+// When a grant is required, check its numeric SID independently of how
+// Windows spells the trustee in SDDL.
+func pathDACLWithGrant(t *testing.T, path string, directory bool, sid string) string {
+	t.Helper()
 	handle, err := openPrivatePath(path, directory, readControl|fileReadAttributes)
 	if err != nil {
 		t.Fatalf("opening %q to read its DACL: %v", path, err)
@@ -39,6 +46,18 @@ func pathDACL(t *testing.T, path string, directory bool) string {
 	dacl, err := handleDACLString(handle)
 	if err != nil {
 		t.Fatalf("reading DACL of %q: %v", path, err)
+	}
+	if sid != "" {
+		security, err := readHandleSecurity(handle)
+		if err != nil {
+			t.Fatalf("reading grants on %q: %v", path, err)
+		}
+		for _, grant := range security.allows {
+			if grant.sid == sid {
+				return dacl
+			}
+		}
+		t.Fatalf("DACL %q on %q has no grant for SID %s", dacl, path, sid)
 	}
 	return dacl
 }
@@ -56,8 +75,9 @@ func currentSID(t *testing.T) string {
 // protected (so nothing is inherited from the parent), it carries exactly one
 // access-allowed ACE, that ACE grants full access to the owner and to nobody
 // else, and there are no deny ACEs hiding in it.
-func assertOwnerOnly(t *testing.T, label, dacl, sid string, directory bool) {
+func assertOwnerOnly(t *testing.T, label, path, sid string, directory bool) {
 	t.Helper()
+	dacl := pathDACLWithGrant(t, path, directory, sid)
 	if !strings.HasPrefix(dacl, "D:P") {
 		t.Fatalf("%s DACL %q is not protected; access granted on an ancestor would still apply here", label, dacl)
 	}
@@ -66,9 +86,6 @@ func assertOwnerOnly(t *testing.T, label, dacl, sid string, directory bool) {
 	}
 	if strings.Contains(dacl, "(D;") {
 		t.Fatalf("%s DACL %q contains a deny ACE", label, dacl)
-	}
-	if !strings.Contains(dacl, sid) {
-		t.Fatalf("%s DACL %q does not name the owner SID %s", label, dacl, sid)
 	}
 	// Anything other than the owner's SID in an ACE is another trustee.
 	for _, wellKnown := range []string{"WD", "BA", "SY", "BU", "AU", "IU", "WR"} {
@@ -107,8 +124,9 @@ func aceFlags(t *testing.T, dacl string) string {
 // protected -- protection describes an explicitly set descriptor, and a child
 // that carried it would not be inheriting at all -- so what matters here is
 // that exactly one ACE arrived and it grants the owner and nobody else.
-func assertInheritedOwnerOnly(t *testing.T, label, dacl, sid string) {
+func assertInheritedOwnerOnly(t *testing.T, label, path, sid string, directory bool) {
 	t.Helper()
+	dacl := pathDACLWithGrant(t, path, directory, sid)
 	if !strings.Contains(dacl, "AI") {
 		t.Fatalf("%s DACL %q is not marked auto-inherited; it did not come from the private parent", label, dacl)
 	}
@@ -117,9 +135,6 @@ func assertInheritedOwnerOnly(t *testing.T, label, dacl, sid string) {
 	}
 	if strings.Contains(dacl, "(D;") {
 		t.Fatalf("%s DACL %q contains a deny ACE", label, dacl)
-	}
-	if !strings.Contains(dacl, sid) {
-		t.Fatalf("%s DACL %q does not name the owner SID %s", label, dacl, sid)
 	}
 	for _, wellKnown := range []string{"WD", "BA", "SY", "BU", "AU", "IU", "WR"} {
 		if strings.Contains(dacl, ";"+wellKnown+")") {
@@ -137,7 +152,7 @@ func TestEnsurePrivateDirProducesAProtectedOwnerOnlyDACL(t *testing.T) {
 	if err := EnsurePrivateDir(dir); err != nil {
 		t.Fatalf("EnsurePrivateDir: %v", err)
 	}
-	assertOwnerOnly(t, "private directory", dirDACL(t, dir), sid, true)
+	assertOwnerOnly(t, "private directory", dir, sid, true)
 }
 
 // TestEnsurePrivateDirAppliesToEveryCreatedAncestor pins that an intermediate
@@ -151,7 +166,7 @@ func TestEnsurePrivateDirAppliesToEveryCreatedAncestor(t *testing.T) {
 		t.Fatalf("EnsurePrivateDir: %v", err)
 	}
 	for _, dir := range []string{filepath.Join(root, "a"), filepath.Join(root, "a", "b"), leaf} {
-		assertOwnerOnly(t, "created ancestor "+dir, dirDACL(t, dir), sid, true)
+		assertOwnerOnly(t, "created ancestor "+dir, dir, sid, true)
 	}
 }
 
@@ -170,13 +185,13 @@ func TestPrivateDirChildInheritsOwnerOnlyAccess(t *testing.T) {
 	if err := os.WriteFile(child, []byte("inherited"), 0o600); err != nil {
 		t.Fatalf("WriteFile in private dir: %v", err)
 	}
-	assertInheritedOwnerOnly(t, "inherited child file", fileDACL(t, child), sid)
+	assertInheritedOwnerOnly(t, "inherited child file", child, sid, false)
 
 	childDir := filepath.Join(dir, "sub")
 	if err := os.Mkdir(childDir, 0o700); err != nil {
 		t.Fatalf("Mkdir in private dir: %v", err)
 	}
-	assertInheritedOwnerOnly(t, "inherited child directory", dirDACL(t, childDir), sid)
+	assertInheritedOwnerOnly(t, "inherited child directory", childDir, sid, true)
 }
 
 // TestEnsurePrivateDirTightensAPreExistingWideDirectory covers adoption: an
@@ -197,7 +212,7 @@ func TestEnsurePrivateDirTightensAPreExistingWideDirectory(t *testing.T) {
 	if err := EnsurePrivateDir(dir); err != nil {
 		t.Fatalf("EnsurePrivateDir on an existing wide dir must tighten, not fail: %v", err)
 	}
-	assertOwnerOnly(t, "tightened directory", dirDACL(t, dir), sid, true)
+	assertOwnerOnly(t, "tightened directory", dir, sid, true)
 }
 
 // TestEnsurePrivateDirLeavesAnOwnerOnlyDirectoryAlone covers the repeat call.
@@ -230,7 +245,7 @@ func TestEnsurePrivateDirLeavesAnOwnerOnlyDirectoryAlone(t *testing.T) {
 	if len(applied) != 0 {
 		t.Fatalf("EnsurePrivateDir rewrote the DACL of %v, which was already owner-only", applied)
 	}
-	assertOwnerOnly(t, "unchanged directory", dirDACL(t, root), sid, true)
+	assertOwnerOnly(t, "unchanged directory", root, sid, true)
 
 	grantEveryone(t, root, "(OI)(CI)F")
 	if err := EnsurePrivateDir(root); err != nil {
@@ -239,7 +254,7 @@ func TestEnsurePrivateDirLeavesAnOwnerOnlyDirectoryAlone(t *testing.T) {
 	if len(applied) != 1 || applied[0] != root {
 		t.Fatalf("DACL applied to %v, want exactly the widened %q", applied, root)
 	}
-	assertOwnerOnly(t, "re-tightened directory", dirDACL(t, root), sid, true)
+	assertOwnerOnly(t, "re-tightened directory", root, sid, true)
 }
 
 // TestEnsurePrivateDirNeverReportsAWideDirectoryAtThePathSecured is the leaf
@@ -281,7 +296,7 @@ func TestEnsurePrivateDirNeverReportsAWideDirectoryAtThePathSecured(t *testing.T
 		}
 		return
 	}
-	assertOwnerOnly(t, "the directory at the path EnsurePrivateDir secured", dirDACL(t, dir), sid, true)
+	assertOwnerOnly(t, "the directory at the path EnsurePrivateDir secured", dir, sid, true)
 }
 
 // TestEnsurePrivateDirRefusesWhileAnotherHandleCanRenameIt is the handle a
@@ -319,7 +334,7 @@ func TestEnsurePrivateDirRefusesWhileAnotherHandleCanRenameIt(t *testing.T) {
 	if err := EnsurePrivateDir(dir); err != nil {
 		t.Fatalf("EnsurePrivateDir once that handle was closed: %v", err)
 	}
-	assertOwnerOnly(t, "confirmed directory", dirDACL(t, dir), sid, true)
+	assertOwnerOnly(t, "confirmed directory", dir, sid, true)
 }
 
 func TestVerifyPathStillNamesTellsTwoDirectoriesApart(t *testing.T) {
@@ -496,7 +511,7 @@ func TestWritePrivateFileProducesAProtectedOwnerOnlyDACL(t *testing.T) {
 	if string(data) != "tok-1" {
 		t.Fatalf("ReadFile = %q, want %q", data, "tok-1")
 	}
-	assertOwnerOnly(t, "private file", fileDACL(t, path), sid, false)
+	assertOwnerOnly(t, "private file", path, sid, false)
 }
 
 // TestPrivateFileIsOwnerOnlyBeforeAnySecretIsWritten is the ordering
@@ -528,7 +543,7 @@ func TestPrivateFileIsOwnerOnlyBeforeAnySecretIsWritten(t *testing.T) {
 	if info.Size() != 0 {
 		t.Fatalf("temp file already holds %d bytes; the DACL check below would not prove the ordering", info.Size())
 	}
-	assertOwnerOnly(t, "unwritten private temp file", fileDACL(t, tmp), sid, false)
+	assertOwnerOnly(t, "unwritten private temp file", tmp, sid, false)
 }
 
 // TestWritePrivateFileNarrowsAPreExistingWideFile pins that an existing
@@ -547,7 +562,7 @@ func TestWritePrivateFileNarrowsAPreExistingWideFile(t *testing.T) {
 	if err := WritePrivateFile(path, []byte("tok-2")); err != nil {
 		t.Fatalf("WritePrivateFile: %v", err)
 	}
-	assertOwnerOnly(t, "narrowed private file", fileDACL(t, path), sid, false)
+	assertOwnerOnly(t, "narrowed private file", path, sid, false)
 }
 
 // openWithDeleteSharing opens path for reading with full sharing, including
@@ -765,7 +780,7 @@ func TestWritePrivateFileDoesNotValidateAncestors(t *testing.T) {
 	if _, err := os.Stat(landed); err != nil {
 		t.Fatalf("the secret did not land in the redirected directory as expected: %v", err)
 	}
-	assertOwnerOnly(t, "secret written through a junction", fileDACL(t, landed), sid, false)
+	assertOwnerOnly(t, "secret written through a junction", landed, sid, false)
 }
 
 // TestOwnerOnlySDDLShapes pins the descriptor text the rest of this file
