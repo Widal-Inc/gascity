@@ -22,6 +22,7 @@ import (
 
 const (
 	claudeKind             = "claude"
+	codexKind              = "codex"
 	metaAgentKind          = "GC_HERDR_AGENT_KIND"
 	claudeStartupPromptKey = "startup-prompt.md"
 	claudeNudgePrefix      = "nudge-"
@@ -47,16 +48,22 @@ func (p *Provider) writeMessageFile(name, key, text string) (string, error) {
 // sidecar but a crash does not, and a stale claude marker would turn the next
 // non-Claude life's multi-line nudges into file pointers. For a Claude launch
 // it records the kind and moves multi-line startup text into a file, which the
-// launch appends to the system prompt and the returned kickoff names.
+// launch appends to the system prompt and the returned kickoff names. A Codex
+// launch gets the same file and kickoff, without the system-prompt argument
+// (Codex has none): a role prompt of tens of kilobytes typed into Codex's
+// composer takes minutes to arrive, far past gc's claim-stall deadline, so
+// the typed first turn must stay one line for Codex as well.
 func (p *Provider) prepareStartupTurn(name string, spec *launchSpec, startupText string) (string, error) {
 	if err := p.RemoveMeta(name, metaAgentKind); err != nil {
 		fmt.Fprintf(os.Stderr, "herdr: clearing prior-life agent kind for %q failed: %v\n", name, err) //nolint:errcheck // best-effort diagnostic
 	}
-	if spec.Kind != claudeKind {
+	if spec.Kind != claudeKind && spec.Kind != codexKind {
 		return startupText, nil
 	}
-	if err := p.SetMeta(name, metaAgentKind, claudeKind); err != nil {
-		return "", fmt.Errorf("herdr: record agent kind for %q: %w", name, err)
+	if spec.Kind == claudeKind {
+		if err := p.SetMeta(name, metaAgentKind, claudeKind); err != nil {
+			return "", fmt.Errorf("herdr: record agent kind for %q: %w", name, err)
+		}
 	}
 	if !isMultiline(startupText) {
 		return startupText, nil
@@ -65,14 +72,16 @@ func (p *Provider) prepareStartupTurn(name string, spec *launchSpec, startupText
 	if err != nil {
 		return "", fmt.Errorf("herdr: write startup prompt for %q: %w", name, err)
 	}
-	spec.Args = append(spec.Args, "--append-system-prompt-file", path)
-	return claudeStartupKickoff(startupText, path), nil
+	if spec.Kind == claudeKind {
+		spec.Args = append(spec.Args, "--append-system-prompt-file", path)
+	}
+	return startupKickoff(startupText, path), nil
 }
 
-// claudeStartupKickoff is the typed first turn of a session whose startup text
-// went to the file at path. It keeps the beacon line, which is what makes the
+// startupKickoff is the typed first turn of a session whose startup text went
+// to the file at path. It keeps the beacon line, which is what makes the
 // session findable in Claude Code's /resume picker.
-func claudeStartupKickoff(startupText, path string) string {
+func startupKickoff(startupText, path string) string {
 	kickoff := "Your Gas City instructions for this session are in " + path + ". Read that file and follow it now, starting with the first action it names."
 	first, _, _ := strings.Cut(startupText, "\n")
 	if strings.HasPrefix(first, "[") && strings.Contains(first, " • ") {

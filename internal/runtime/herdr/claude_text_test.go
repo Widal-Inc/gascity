@@ -20,7 +20,12 @@ import (
 // and named by a one-line kickoff keeping the beacon; the kickoff must name the
 // file because a resumed Claude keeps the system prompt of the life it
 // resumes. A multi-line nudge goes to a file named by one line. A one-line
-// nudge, and any text for another agent kind, is delivered as it is.
+// nudge, and any text for another agent kind, is delivered as it is. A Codex
+// session gets the same startup file and one-line kickoff, minus the
+// system-prompt argument: Codex takes typed text in at about 100 bytes a second,
+// so a prompt of tens of kilobytes typed into its composer outlasts gc's
+// claim-stall deadline and no Codex worker could ever claim. Its nudges still
+// go as typed.
 func TestClaudeSessionsNeverReceiveMultilinePastes(t *testing.T) {
 	const (
 		name   = "gastown__worker"
@@ -41,8 +46,11 @@ func TestClaudeSessionsNeverReceiveMultilinePastes(t *testing.T) {
 		// herdr's `--` ahead of the system-prompt file, and lead is the
 		// beacon the kickoff keeps.
 		claude bool
-		args   string
-		lead   string
+		// codex sessions get the startup file and kickoff, but no
+		// system-prompt argument, and their nudges are delivered as they are.
+		codex bool
+		args  string
+		lead  string
 	}{
 		{
 			name:    "fresh claude launch",
@@ -70,14 +78,29 @@ func TestClaudeSessionsNeverReceiveMultilinePastes(t *testing.T) {
 		},
 		{
 			name:    "codex launch",
-			cfg:     runtime.Config{Command: "codex", PromptSuffix: shellquote.Quote(primed)},
-			startup: primed,
+			cfg:     runtime.Config{Command: "codex", PromptSuffix: shellquote.Quote(primed), Nudge: claim},
+			startup: primed + "\n\n" + claim,
+			codex:   true,
+			lead:    beacon + " ",
 		},
 		{
 			name:      "codex after a crashed claude life",
 			cfg:       runtime.Config{Command: "codex", PromptSuffix: shellquote.Quote(primed)},
 			priorKind: claudeKind,
 			startup:   primed,
+			codex:     true,
+			lead:      beacon + " ",
+		},
+		{
+			name:    "codex prime without a beacon",
+			cfg:     runtime.Config{Command: "codex", PromptSuffix: shellquote.Quote(role)},
+			startup: role,
+			codex:   true,
+		},
+		{
+			name:    "gemini launch",
+			cfg:     runtime.Config{Command: "gemini", PromptSuffix: shellquote.Quote(primed)},
+			startup: primed,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -100,8 +123,24 @@ func TestClaudeSessionsNeverReceiveMultilinePastes(t *testing.T) {
 			if !strings.Contains(calls, "agent prompt %5 You have mail.\n") {
 				t.Fatalf("one-line nudge was not delivered as it is:\n%s", calls)
 			}
+			path := filepath.Join(p.metaDir, sanitize(name), claudeStartupPromptKey)
+			kickoff := tc.lead + "Your Gas City instructions for this session are in " + path + ". Read that file and follow it now, starting with the first action it names."
+			if tc.codex {
+				if strings.Contains(calls, "--append-system-prompt-file") || strings.Contains(calls, "Run the claim block first.") {
+					t.Fatalf("codex got a system-prompt argument or its startup text in its pane:\n%s", calls)
+				}
+				if !regexp.MustCompile(`(?m)^agent prompt %5 ` + regexp.QuoteMeta(kickoff) + ` --wait `).MatchString(calls) {
+					t.Fatalf("codex first turn is not the one-line kickoff naming the startup file:\n%s", calls)
+				}
+				if b, err := os.ReadFile(path); err != nil || string(b) != tc.startup {
+					t.Fatalf("codex startup file = %q, %v; want %q", b, err, tc.startup)
+				}
+				if kind, err := p.GetMeta(name, metaAgentKind); err != nil || kind != "" {
+					t.Fatalf("codex life left agent kind %q (%v); only Claude's nudges become file pointers", kind, err)
+				}
+			}
 			if !tc.claude {
-				if strings.Contains(calls, "--append-system-prompt-file") || !strings.Contains(calls, "agent prompt %5 "+tc.startup+" --wait") {
+				if !tc.codex && (strings.Contains(calls, "--append-system-prompt-file") || !strings.Contains(calls, "agent prompt %5 "+tc.startup+" --wait")) {
 					t.Fatalf("%s startup text was not delivered as it is:\n%s", tc.cfg.Command, calls)
 				}
 				if !strings.Contains(calls, "agent prompt %5 "+nudge+"\n") {
@@ -112,14 +151,12 @@ func TestClaudeSessionsNeverReceiveMultilinePastes(t *testing.T) {
 			if strings.Contains(calls, "\n\n") {
 				t.Fatalf("multi-line text reached the Claude pane:\n%s", calls)
 			}
-			path := filepath.Join(p.metaDir, sanitize(name), claudeStartupPromptKey)
 			if !regexp.MustCompile(`(?m)^agent start \S+ --kind claude .* -- ` + regexp.QuoteMeta(tc.args+"--append-system-prompt-file "+path) + `$`).MatchString(calls) {
 				t.Fatalf("claude was not launched with the startup text as a system-prompt file %s:\n%s", path, calls)
 			}
 			if b, err := os.ReadFile(path); err != nil || string(b) != tc.startup {
 				t.Fatalf("startup file = %q, %v; want %q", b, err, tc.startup)
 			}
-			kickoff := tc.lead + "Your Gas City instructions for this session are in " + path + ". Read that file and follow it now, starting with the first action it names."
 			if !regexp.MustCompile(`(?m)^agent prompt %5 ` + regexp.QuoteMeta(kickoff) + ` --wait `).MatchString(calls) {
 				t.Fatalf("first turn is not the one-line kickoff naming the startup file:\n%s", calls)
 			}
