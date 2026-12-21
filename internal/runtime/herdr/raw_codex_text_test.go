@@ -2,6 +2,7 @@ package herdr
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -173,5 +174,92 @@ func TestRawCodexWrapperFirstTurnWaitsForTheDetectedAgent(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A live wrapper may never be detected by herdr. The readiness wait must
+// leave enough of Start's deadline for setup and the raw pane fallback.
+func TestRawCodexWrapperUndetectedWithStartupDeadline(t *testing.T) {
+	for _, acceptDialogs := range []bool{true, false} {
+		t.Run(strconv.FormatBool(acceptDialogs), func(t *testing.T) {
+			p, state := newFakeHerdrProvider(t)
+			listenHerdrSocket(t, p)
+			setState(t, state, "ready_prompt")
+			// Use the production detection bound; the shorter parent deadline
+			// is the input under test.
+			p.agentDetectTimeout = 0
+			p.agentDetectPoll = 0
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			const name = "gastown__worker"
+			cfg := runtime.Config{
+				Command:              "/opt/city/scripts/codex-session.sh",
+				ProviderName:         "codex",
+				Nudge:                "do work",
+				AcceptStartupDialogs: &acceptDialogs,
+				SessionSetup:         []string{"echo session_setup >> " + shellquote.Quote(filepath.Join(state, "calls.log"))},
+			}
+			if err := p.Start(ctx, name, cfg); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			calls := fakeCalls(t, state)
+			poll := strings.LastIndex(calls, "agent get %5")
+			setup := strings.Index(calls, "session_setup\n")
+			paste := strings.Index(calls, "pane run %5 do work\n")
+			enter := strings.Index(calls, "pane send-keys %5 Enter\n")
+			if poll < 0 || setup <= poll || paste <= setup || enter <= paste {
+				t.Fatalf("expected detection, setup, fallback paste and Enter in order:\n%s", calls)
+			}
+			if ctx.Err() != nil {
+				t.Fatalf("Start consumed its entire deadline: %v", ctx.Err())
+			}
+			if v, err := p.GetMeta(name, metaStartupUnconfirmed); err != nil || v != "" {
+				t.Fatalf("fallback delivery recorded an unconfirmed marker: %q (%v)", v, err)
+			}
+		})
+	}
+}
+
+func TestRawCodexWrapperCanceledWhileWaitingForDetection(t *testing.T) {
+	p, state := newFakeHerdrProvider(t)
+	listenHerdrSocket(t, p)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p.agentDetectTimeout = 0
+	onVerbInFlight(t, state, "agent_get_pane_entered", cancel)
+	cfg := runtime.Config{Command: "/opt/city/scripts/codex-session.sh", ProviderName: "codex", Nudge: "do work"}
+	if err := p.Start(ctx, "gastown__worker", cfg); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Start = %v, want context.Canceled", err)
+	}
+	if calls := fakeCalls(t, state); !strings.Contains(calls, "agent get %5") || strings.Contains(calls, "agent prompt") || strings.Contains(calls, "pane run %5 do work") {
+		t.Fatalf("cancellation must stop the startup turn after detection begins:\n%s", calls)
+	}
+}
+
+func TestRawCodexWrapperDetectionEndsOnLateDialog(t *testing.T) {
+	p, state := newFakeHerdrProvider(t)
+	listenHerdrSocket(t, p)
+	setState(t, state, "ready_prompt")
+	setState(t, state, "trust_on_detection")
+	if err := os.WriteFile(filepath.Join(state, "detect_after_polls"), []byte("2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	p.agentDetectTimeout = 0
+	cfg := runtime.Config{Command: "/opt/city/scripts/codex-session.sh", ProviderName: "codex", ProcessNames: []string{"codex"}, Nudge: "do work"}
+	if err := p.Start(startDeadlineCtx(t), "gastown__worker", cfg); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	calls := fakeCalls(t, state)
+	detect := strings.Index(calls, "agent get %5")
+	enter := strings.Index(calls, "pane send-keys %5 enter")
+	prompt := strings.Index(calls, "agent prompt %5 do work")
+	if detect < 0 || enter <= detect || prompt <= enter {
+		t.Fatalf("the late dialog must be accepted after detection and before the first turn:\n%s", calls)
+	}
+	if polls := strings.Count(calls[:enter], "agent get %5\n"); polls != 3 {
+		t.Fatalf("detection must stop on the third poll, when the agent reports blocked, got %d polls:\n%s", polls, calls)
+	}
+	if _, err := os.Stat(filepath.Join(state, "prompted")); err != nil {
+		t.Fatalf("herdr did not confirm native prompt delivery: %v\n%s", err, calls)
 	}
 }

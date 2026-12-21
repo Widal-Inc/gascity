@@ -83,6 +83,10 @@ prompt_error() {
 }
 case "$1_$2" in
 agent_get)
+  if [ "$3" = "%5" ] && [ -p "$STATE/agent_get_pane_entered" ]; then
+    printf x > "$STATE/agent_get_pane_entered"
+    read -r held < "$STATE/agent_get_pane_entered"
+  fi
   # A wrapped agent is initially undetected, then detected but still booting.
   if [ -e "$STATE/detect_after_polls" ] && [ "$3" = "%5" ]; then
     left=$(cat "$STATE/detect_after_polls")
@@ -90,6 +94,7 @@ agent_get)
       echo $((left - 1)) > "$STATE/detect_after_polls"
     else
       : > "$STATE/registered"
+      if [ -e "$STATE/trust_on_detection" ]; then : > "$STATE/trust_dialog"; fi
     fi
   fi
   if [ ! -e "$STATE/registered" ]; then

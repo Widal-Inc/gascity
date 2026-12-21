@@ -341,6 +341,9 @@ func (p *Provider) launchOrchestration(ctx context.Context, name string, cfg run
 		// waitForStartupReadiness).
 		if launch.awaitAgent {
 			idleOutcome = p.waitForDetectedAgent(ctx, launch.paneID, p.detectTimeout())
+			if ctx.Err() != nil {
+				return p.ignoreDeadlineIfLaunchAlive(ctx, name, launch, startupText, idleOutcome)
+			}
 		} else {
 			idleOutcome = p.waitForStartupReadiness(ctx, name, startupNudgeIdleTimeout)
 		}
@@ -409,7 +412,7 @@ func (p *Provider) launchOrchestration(ctx context.Context, name string, cfg run
 // ctx, or a deadline on a session that is gone or could not be checked, fails
 // Start.
 func (p *Provider) ignoreDeadlineIfLaunchAlive(ctx context.Context, name string, launch launchedPane, startupText string, idleOutcome idleWaitOutcome) error {
-	stageErr := fmt.Errorf("accepting startup dialogs after readiness: %w", ctx.Err())
+	stageErr := fmt.Errorf("startup readiness or subsequent dialog pass: %w", ctx.Err())
 	if !errors.Is(stageErr, context.DeadlineExceeded) {
 		return fmt.Errorf("herdr: start %q: %w", name, stageErr)
 	}
