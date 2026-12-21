@@ -52,12 +52,15 @@ func (p *Provider) writeMessageFile(name, key, text string) (string, error) {
 // launch gets the same file and kickoff, without the system-prompt argument
 // (Codex has none): a role prompt of tens of kilobytes typed into Codex's
 // composer takes minutes to arrive, far past gc's claim-stall deadline, so
-// the typed first turn must stay one line for Codex as well.
-func (p *Provider) prepareStartupTurn(name string, spec *launchSpec, startupText string) (string, error) {
+// the typed first turn must stay one line for Codex as well. A Codex session
+// is recognized by its command's executable or, when the command is a wrapper
+// script launched Raw (a per-session CODEX_HOME, say), by the launch family of
+// its provider (cfg.ProviderName).
+func (p *Provider) prepareStartupTurn(name string, spec *launchSpec, providerFamily, startupText string) (string, error) {
 	if err := p.RemoveMeta(name, metaAgentKind); err != nil {
 		fmt.Fprintf(os.Stderr, "herdr: clearing prior-life agent kind for %q failed: %v\n", name, err) //nolint:errcheck // best-effort diagnostic
 	}
-	if spec.Kind != claudeKind && spec.Kind != codexKind {
+	if spec.Kind != claudeKind && !isCodexLaunch(*spec, providerFamily) {
 		return startupText, nil
 	}
 	if spec.Kind == claudeKind {
@@ -76,6 +79,16 @@ func (p *Provider) prepareStartupTurn(name string, spec *launchSpec, startupText
 		spec.Args = append(spec.Args, "--append-system-prompt-file", path)
 	}
 	return startupKickoff(startupText, path), nil
+}
+
+// isCodexLaunch reports whether the launch runs Codex: a kind launch of codex,
+// or a Raw launch whose provider's launch family is codex, so a wrapper around
+// the codex executable is still Codex.
+func isCodexLaunch(spec launchSpec, providerFamily string) bool {
+	if spec.Kind != "" {
+		return spec.Kind == codexKind
+	}
+	return spec.Raw != "" && strings.TrimSpace(providerFamily) == codexKind
 }
 
 // startupKickoff is the typed first turn of a session whose startup text went
