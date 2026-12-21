@@ -88,6 +88,9 @@ agent_get)
     read -r held < "$STATE/agent_get_pane_entered"
   fi
   # A wrapped agent is initially undetected, then detected but still booting.
+  if [ "$3" = "%5" ] && [ -e "$STATE/blank_on_detection" ]; then
+    rm -f "$STATE/ready_prompt"
+  fi
   if [ -e "$STATE/detect_after_polls" ] && [ "$3" = "%5" ]; then
     left=$(cat "$STATE/detect_after_polls")
     if [ "$left" -gt 0 ]; then

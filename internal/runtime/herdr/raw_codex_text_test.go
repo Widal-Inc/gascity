@@ -180,23 +180,43 @@ func TestRawCodexWrapperFirstTurnWaitsForTheDetectedAgent(t *testing.T) {
 // A live wrapper may never be detected by herdr. The readiness wait must
 // leave enough of Start's deadline for setup and the raw pane fallback.
 func TestRawCodexWrapperUndetectedWithStartupDeadline(t *testing.T) {
-	for _, acceptDialogs := range []bool{true, false} {
-		t.Run(strconv.FormatBool(acceptDialogs), func(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		acceptDialogs bool
+		deadline      time.Duration
+		blankOnDetect bool
+		realSettle    bool
+		skipDetection bool
+	}{
+		{name: "ready dialog pass", acceptDialogs: true, deadline: 10 * time.Second},
+		{name: "dialogs disabled", deadline: 10 * time.Second},
+		{name: "full dialog polling budget", acceptDialogs: true, deadline: 12 * time.Second, blankOnDetect: true, realSettle: true},
+		{name: "short deadline with real paste settle", deadline: 2 * time.Second, realSettle: true, skipDetection: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			p, state := newFakeHerdrProvider(t)
 			listenHerdrSocket(t, p)
 			setState(t, state, "ready_prompt")
+			if tc.blankOnDetect {
+				// The first dialog pass sees a ready prompt. Once detection starts,
+				// the pane is blank and the second pass needs its full poll budget.
+				setState(t, state, "blank_on_detection")
+			}
+			if tc.realSettle {
+				p.c.settleDelay = submitSettleDelay
+			}
 			// Use the production detection bound; the shorter parent deadline
 			// is the input under test.
 			p.agentDetectTimeout = 0
 			p.agentDetectPoll = 0
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), tc.deadline)
 			defer cancel()
 			const name = "gastown__worker"
 			cfg := runtime.Config{
 				Command:              "/opt/city/scripts/codex-session.sh",
 				ProviderName:         "codex",
 				Nudge:                "do work",
-				AcceptStartupDialogs: &acceptDialogs,
+				AcceptStartupDialogs: &tc.acceptDialogs,
 				SessionSetup:         []string{"echo session_setup >> " + shellquote.Quote(filepath.Join(state, "calls.log"))},
 			}
 			if err := p.Start(ctx, name, cfg); err != nil {
@@ -207,8 +227,18 @@ func TestRawCodexWrapperUndetectedWithStartupDeadline(t *testing.T) {
 			setup := strings.Index(calls, "session_setup\n")
 			paste := strings.Index(calls, "pane run %5 do work\n")
 			enter := strings.Index(calls, "pane send-keys %5 Enter\n")
-			if poll < 0 || setup <= poll || paste <= setup || enter <= paste {
-				t.Fatalf("expected detection, setup, fallback paste and Enter in order:\n%s", calls)
+			if setup < 0 || paste <= setup || enter <= paste {
+				t.Fatalf("expected setup, fallback paste and Enter in order:\n%s", calls)
+			}
+			if tc.skipDetection {
+				if poll >= 0 {
+					t.Fatalf("the short deadline must be reserved for fallback delivery:\n%s", calls)
+				}
+			} else if poll < 0 || setup <= poll {
+				t.Fatalf("expected detection before setup:\n%s", calls)
+			}
+			if tc.blankOnDetect && strings.Count(calls[poll:setup], "pane read %5") < 10 {
+				t.Fatalf("the second dialog pass did not poll the blank pane:\n%s", calls)
 			}
 			if ctx.Err() != nil {
 				t.Fatalf("Start consumed its entire deadline: %v", ctx.Err())

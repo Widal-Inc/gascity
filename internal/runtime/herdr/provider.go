@@ -340,7 +340,17 @@ func (p *Provider) launchOrchestration(ctx context.Context, name string, cfg run
 		// before the pass below or the first turn's verdict ran (see
 		// waitForStartupReadiness).
 		if launch.awaitAgent {
-			idleOutcome = p.waitForDetectedAgent(ctx, launch.paneID, p.detectTimeout())
+			// Preserve the known downstream waits plus time for herdr requests.
+			// A relative reserve alone can leave less than a single dialog poll
+			// budget or the raw fallback's mandatory paste settle.
+			reserve := time.Second
+			if acceptDialogs {
+				reserve += runtime.StartupDialogTimeout()
+			}
+			if startupText != "" {
+				reserve += p.c.settleDelay
+			}
+			idleOutcome = p.waitForDetectedAgent(ctx, launch.paneID, p.detectTimeout(), reserve)
 			if ctx.Err() != nil {
 				return p.ignoreDeadlineIfLaunchAlive(ctx, name, launch, startupText, idleOutcome)
 			}

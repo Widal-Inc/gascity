@@ -91,13 +91,17 @@ const defaultDetectPollInterval = 500 * time.Millisecond
 // immediately while the wrapper is still booting the TUI. Sending the first
 // turn then can leave its text in the composer with the submit key swallowed.
 // Poll the launched pane until herdr detects an idle/done agent or one blocked
-// on a startup dialog. With a bounded parent, reserve at least half its
-// remaining time for the second dialog pass, session setup and delivery. The
-// default detection bound alone equals the controller's entire startup
-// timeout, so waiting that long could strand a live undetected wrapper.
-func (p *Provider) waitForDetectedAgent(ctx context.Context, paneID string, timeout time.Duration) idleWaitOutcome {
+// on a startup dialog. With a bounded parent, keep at least reserve (or half
+// the remaining time, if greater) for the second dialog pass, session setup
+// and delivery. If that leaves no time for detection, proceed directly to
+// those existing startup steps.
+func (p *Provider) waitForDetectedAgent(ctx context.Context, paneID string, timeout, reserve time.Duration) idleWaitOutcome {
 	if deadline, ok := ctx.Deadline(); ok {
-		timeout = min(timeout, time.Until(deadline)/2)
+		remaining := time.Until(deadline)
+		timeout = min(timeout, remaining-max(remaining/2, reserve))
+	}
+	if timeout <= 0 {
+		return idleWaitTimeout
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
