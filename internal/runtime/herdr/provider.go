@@ -39,6 +39,12 @@ type Provider struct {
 	// act is the tracker-backed activity source behind GetLastActivity /
 	// CanReportActivity (#4217); started lazily on first GetLastActivity.
 	act activityTracker
+	// agentDetectTimeout bounds waitForDetectedAgent; zero means
+	// startupNudgeIdleTimeout.
+	agentDetectTimeout time.Duration
+	// agentDetectPoll is waitForDetectedAgent's poll interval; zero means
+	// defaultDetectPollInterval.
+	agentDetectPoll time.Duration
 }
 
 // defaultSetupTimeout mirrors the tmux provider's [session] setup_timeout
@@ -203,7 +209,8 @@ func (p *Provider) start(ctx context.Context, name string, cfg runtime.Config) e
 	if adopted || info.PaneID == "" {
 		return nil
 	}
-	return p.launchOrchestration(ctx, name, cfg, launchedPane{paneID: info.PaneID, workDir: workDir, mode: mode}, startupText)
+	awaitAgent := spec.Raw != "" && isCodexLaunch(spec, cfg.ProviderName)
+	return p.launchOrchestration(ctx, name, cfg, launchedPane{paneID: info.PaneID, workDir: workDir, mode: mode, awaitAgent: awaitAgent}, startupText)
 }
 
 // launchCommand runs the session's command in its placed pane and returns
@@ -265,6 +272,9 @@ type launchedPane struct {
 	paneID  string
 	workDir string // the launch's effective working directory
 	mode    string // bindModeAgent for a kind launch, else bindModeShell
+	// awaitAgent is set for a Raw Codex launch behind a wrapper script, where
+	// herdr detects the agent on its pane without registering a name.
+	awaitAgent bool
 }
 
 // launchOrchestration runs Start's post-launch steps on a freshly launched
@@ -329,7 +339,11 @@ func (p *Provider) launchOrchestration(ctx context.Context, name string, cfg run
 		// is the limit that applies, and waiting out the dialog would end Start
 		// before the pass below or the first turn's verdict ran (see
 		// waitForStartupReadiness).
-		idleOutcome = p.waitForStartupReadiness(ctx, name, startupNudgeIdleTimeout)
+		if launch.awaitAgent {
+			idleOutcome = p.waitForDetectedAgent(ctx, launch.paneID, p.detectTimeout())
+		} else {
+			idleOutcome = p.waitForStartupReadiness(ctx, name, startupNudgeIdleTimeout)
+		}
 	}
 	// Some CLIs surface trust or permissions dialogs only after their initial
 	// ready screen, and the pass above stops at the first prompt it sees or the
@@ -530,6 +544,14 @@ func startupPrimeText(cfg runtime.Config) string {
 		return parts[0]
 	}
 	return cfg.PromptSuffix
+}
+
+// detectTimeout is the bound on waiting for herdr to detect a wrapped agent.
+func (p *Provider) detectTimeout() time.Duration {
+	if p.agentDetectTimeout > 0 {
+		return p.agentDetectTimeout
+	}
+	return startupNudgeIdleTimeout
 }
 
 // startupNudgeIdleTimeout bounds how long Start waits for a freshly-spawned

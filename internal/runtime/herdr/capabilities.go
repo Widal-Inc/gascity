@@ -82,6 +82,45 @@ func (p *Provider) waitForStartupReadiness(ctx context.Context, name string, tim
 	return matchedStatusOutcome(res)
 }
 
+// defaultDetectPollInterval is how often waitForDetectedAgent asks herdr
+// whether it has detected an agent in a pane yet.
+const defaultDetectPollInterval = 500 * time.Millisecond
+
+// waitForDetectedAgent is the readiness wait for a wrapper-launched Codex
+// session. Raw launches have no registered name, so a wait by name can return
+// immediately while the wrapper is still booting the TUI. Sending the first
+// turn then can leave its text in the composer with the submit key swallowed.
+// Poll the launched pane until herdr detects an idle/done agent or one blocked
+// on a startup dialog.
+func (p *Provider) waitForDetectedAgent(ctx context.Context, paneID string, timeout time.Duration) idleWaitOutcome {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	interval := p.agentDetectPoll
+	if interval <= 0 {
+		interval = defaultDetectPollInterval
+	}
+	tick := time.NewTicker(interval)
+	defer tick.Stop()
+	for {
+		// A pane with no detected agent yet, and a read that fails, both read as
+		// not ready: the bound ends the wait, and the delivery that follows
+		// reports its own verdict.
+		if a, ok, err := p.agentOnPane(ctx, paneID); err == nil && ok {
+			switch normalizeAgentState(a.AgentStatus) {
+			case agentStateIdle, "done":
+				return idleWaitReached
+			case agentStateBlocked:
+				return idleWaitBlocked
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return idleWaitTimeout
+		case <-tick.C:
+		}
+	}
+}
+
 // waitForAgentStatus runs `agent wait --until <status>…`. Once herdr reads the
 // agent in one of those states it returns herdr's reply and idleWaitReached;
 // every other verdict comes with the herdr failure behind it. herdr's timeout

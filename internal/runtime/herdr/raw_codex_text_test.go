@@ -5,8 +5,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/runtime"
 	"github.com/gastownhall/gascity/internal/shellquote"
@@ -87,6 +89,88 @@ func TestRawCodexWrapperSessionsGetTheStartupFile(t *testing.T) {
 			}
 			if kind, err := p.GetMeta(name, metaAgentKind); err != nil || kind != "" {
 				t.Fatalf("codex wrapper life left agent kind %q (%v); only Claude's nudges become file pointers", kind, err)
+			}
+		})
+	}
+}
+
+// A wrapper script can delay Codex's boot. The first turn must wait for the
+// detected agent to be ready, or its submit key can be swallowed.
+func TestRawCodexWrapperFirstTurnWaitsForTheDetectedAgent(t *testing.T) {
+	const name = "gastown__worker"
+	multiline := "# GC Role Worker\n\nRun the claim block first."
+	for _, tc := range []struct {
+		name string
+		cfg  runtime.Config
+		// detectAfter is how many reads of the pane answer "no agent" before
+		// herdr detects one; zero leaves the pane without a detected agent.
+		detectAfter int
+		readyAfter  int
+		wantWait    bool
+	}{
+		{
+			name:        "codex wrapper whose agent herdr detects late",
+			cfg:         runtime.Config{Command: "/opt/city/scripts/codex-session.sh --no-daemon", ProviderName: "codex", Nudge: multiline},
+			detectAfter: 3,
+			readyAfter:  2,
+			wantWait:    true,
+		},
+		{
+			name:     "codex wrapper whose agent herdr never detects",
+			cfg:      runtime.Config{Command: "/opt/city/scripts/codex-session.sh", ProviderName: "codex", Nudge: multiline},
+			wantWait: true,
+		},
+		{
+			name: "wrapper of another family is not waited on",
+			cfg:  runtime.Config{Command: "/opt/city/scripts/other-session.sh", ProviderName: "gemini", Nudge: multiline},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, state := newFakeHerdrProvider(t)
+			listenHerdrSocket(t, p)
+			if tc.detectAfter > 0 {
+				p.agentDetectTimeout = 2 * time.Second
+				if err := os.WriteFile(filepath.Join(state, "detect_after_polls"), []byte(strconv.Itoa(tc.detectAfter)), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(state, "ready_after_polls"), []byte(strconv.Itoa(tc.readyAfter)), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := p.Start(context.Background(), name, tc.cfg); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			calls := fakeCalls(t, state)
+			prompted, pollsBefore := false, 0
+			for _, line := range strings.Split(calls, "\n") {
+				if strings.HasPrefix(line, "agent prompt %5 ") {
+					prompted = true
+					break
+				}
+				if line == "agent get %5" {
+					pollsBefore++
+				}
+			}
+			if !prompted {
+				t.Fatalf("the first turn was never delivered:\n%s", calls)
+			}
+			if !tc.wantWait {
+				if pollsBefore != 0 {
+					t.Fatalf("a wrapper of another family was polled for a detected agent %d times", pollsBefore)
+				}
+				return
+			}
+			if tc.detectAfter > 0 && pollsBefore <= tc.detectAfter+tc.readyAfter {
+				t.Fatalf("the first turn went out after %d reads of the pane; the detected agent becomes ready on read %d:\n%s",
+					pollsBefore, tc.detectAfter+tc.readyAfter+1, calls)
+			}
+			if pollsBefore == 0 {
+				t.Fatalf("the first turn did not wait for herdr to detect the wrapped agent:\n%s", calls)
+			}
+			if tc.detectAfter > 0 {
+				if _, err := os.Stat(filepath.Join(state, "prompted")); err != nil {
+					t.Fatalf("herdr did not confirm native prompt delivery: %v\n%s", err, calls)
+				}
 			}
 		})
 	}

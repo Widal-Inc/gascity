@@ -83,8 +83,21 @@ prompt_error() {
 }
 case "$1_$2" in
 agent_get)
+  # A wrapped agent is initially undetected, then detected but still booting.
+  if [ -e "$STATE/detect_after_polls" ] && [ "$3" = "%5" ]; then
+    left=$(cat "$STATE/detect_after_polls")
+    if [ "$left" -gt 0 ]; then
+      echo $((left - 1)) > "$STATE/detect_after_polls"
+    else
+      : > "$STATE/registered"
+    fi
+  fi
   if [ ! -e "$STATE/registered" ]; then
     printf '%s' '{"error":{"code":"agent_not_found","message":"agent target not found"}}'
+  elif [ -e "$STATE/ready_after_polls" ] && [ "$(cat "$STATE/ready_after_polls")" -gt 0 ]; then
+    left=$(cat "$STATE/ready_after_polls")
+    echo $((left - 1)) > "$STATE/ready_after_polls"
+    printf '%s' '{"result":{"agent":{"pane_id":"%5","agent_status":"unknown"}}}'
   elif [ -e "$STATE/agent_blocked" ] || blocked; then
     printf '%s' '{"result":{"agent":{"name":"'"$3"'","pane_id":"%5","tab_id":"t1","workspace_id":"w1","agent_status":"blocked"}}}'
   else
@@ -267,6 +280,11 @@ esac
 	// would be per-test wall-clock the resource census cannot see (it counts
 	// only time.Sleep written directly in a _test.go).
 	p.c.settleDelay = time.Millisecond
+	// A wrapped Raw launch waits for herdr to detect its agent. The fake
+	// registers none for a Raw launch unless a test scripts one
+	// (detect_after_polls), so keep the wait short for the ones that do not.
+	p.agentDetectTimeout = 300 * time.Millisecond
+	p.agentDetectPoll = 10 * time.Millisecond
 	return p, state
 }
 
