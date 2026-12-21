@@ -5,6 +5,10 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 # gazelle:prefix github.com/gastownhall/gascity
 # gazelle:build_tags integration
+# Polecat slot roots hold other beads' checkouts under worktrees/ (and the
+# tooling's own under .worktrees/); a generator run here must not rewrite them.
+# gazelle:exclude worktrees
+# gazelle:exclude .worktrees
 
 # internal/config has two libraries sharing one importpath (hand-written bounded
 # experiment). All dependents must use the full :config closure.

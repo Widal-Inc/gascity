@@ -156,6 +156,13 @@ git add -A && git commit -m "build: sync"   # the CI gate checks this
 
 The CI gate `BUILD files in sync` fails if you forget.
 
+A checkout may hold other checkouts under `worktrees/` (a polecat slot root
+holds one per bead) or `.worktrees/`. Both are in `.bazelignore` and excluded
+from gazelle (`# gazelle:exclude` in the root `BUILD.bazel`), and the
+`tools/bazel/*.py` generators skip them, so `make bazel-sync` and
+`bazel ... //...` run in the outer checkout never rewrite or build the nested
+ones. A new tree-walking generator must skip those two names as well.
+
 ## Declaring the repo files a test reads
 
 A test that reads repository files (a guard that scans source, a pack

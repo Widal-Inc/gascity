@@ -38,7 +38,7 @@ BEGIN = "# --- integration_packages (managed by tools/bazel/integration_suite.py
 END = "# --- end integration_packages ---"
 # Lanes of their own (bazel.yml: integration, acceptance).
 OWN_LANES = ("test/integration", "test/acceptance")
-SKIP_DIRS = {".git", ".claude", ".worktrees", "node_modules", "third_party", ".gc", ".beads",
+SKIP_DIRS = {".git", ".claude", ".worktrees", "worktrees", "node_modules", "third_party", ".gc", ".beads",
              "testdata", "engdocs", "frontend", "bin"}
 
 GO_BUILD_RE = re.compile(r"^//go:build (?P<expr>.+)$", re.MULTILINE)

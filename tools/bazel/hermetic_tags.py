@@ -26,7 +26,7 @@ import tomllib
 LEDGER = "test/bazel-hermeticity.toml"
 # Keep in sync with ManagedTags in internal/testpolicy/bazelhermetic/ledger.go.
 MANAGED_TAGS = {"external", "no-cache", "no-remote-cache", "no-remote-exec", "requires-network"}
-SKIP_DIRS = {".git", ".claude", ".worktrees", "node_modules", "third_party", ".gc", ".beads"}
+SKIP_DIRS = {".git", ".claude", ".worktrees", "worktrees", "node_modules", "third_party", ".gc", ".beads"}
 
 GO_TEST_RE = re.compile(r"^go_test\(\n.*?^\)\n", re.DOTALL | re.MULTILINE)
 TAGS_RE = re.compile(r"^    tags = \[(?P<body>[^\]]*)\],\n", re.MULTILINE)
