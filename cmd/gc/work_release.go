@@ -285,6 +285,9 @@ type ReleaseOpts struct {
 	// stop (gc.released_from, gc.released_at). The orphan (pool) write, which
 	// no such release uses, does not carry it.
 	Record map[string]string
+	// RequireRevision applies to a pool route-away release that bypasses an
+	// open holder. It must fence metadata changes as well as assignment changes.
+	RequireRevision bool
 }
 
 // ReleaseOutcome is what a release did with each claim.
@@ -408,7 +411,7 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 			out.Held = append(out.Held, c)
 			continue
 		}
-		switch kept, err := releaseServed(c, workAssignmentForStore(beads.WorkStore{Store: c.store}).withRecord(opts.Record), p, fallback); {
+		switch kept, err := releaseServed(c, workAssignmentForStore(beads.WorkStore{Store: c.store}).withRecord(opts.Record), p, fallback, opts.RequireRevision); {
 		case kept != "":
 			keep(c, kept)
 		case err != nil:
@@ -431,8 +434,8 @@ func releaseListed(claims []seatWorkHit, why releaseWhy, seat releaseSeat, cfg *
 // into the claim's next assignment, where once its socket is gone it holds
 // the work for good. A wa that carries a record (workAssignment.withRecord)
 // writes it with a release outside the pool.
-func releaseServed(c seatWorkHit, wa workAssignment, p releasePolicy, fallback string) (string, error) {
-	if p.pool && !liveWorkAssignmentStillReleasable(c.store, c.bead.ID, c.bead.Status, strings.TrimSpace(c.bead.Assignee)) {
+func releaseServed(c seatWorkHit, wa workAssignment, p releasePolicy, fallback string, requireRevision bool) (string, error) {
+	if p.pool && !liveWorkAssignmentStillReleasable(c.store, c.bead) {
 		return keptMoved, nil
 	}
 	if p.detached {
@@ -442,7 +445,7 @@ func releaseServed(c seatWorkHit, wa workAssignment, p releasePolicy, fallback s
 	}
 	clearDetached := strings.TrimSpace(c.bead.Metadata[detachedProbeMetadataKey]) != ""
 	if p.pool {
-		if !releaseOrphanedPoolAssignment(c.store, c.bead, clearDetached) {
+		if !releaseOrphanedPoolAssignment(c.store, c.bead, clearDetached, requireRevision) {
 			return keptMoved, nil
 		}
 		return "", nil

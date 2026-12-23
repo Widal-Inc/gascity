@@ -4455,6 +4455,7 @@ func (cr *CityRuntime) controlDispatcherTick(ctx context.Context) {
 		cfgNames,
 		filteredCfg,
 		clock.Real{},
+		cr.rec,
 		cr.stderr,
 		true,
 		sessionBeads,
@@ -4654,7 +4655,7 @@ func (cr *CityRuntime) syncBeadsAndUpdateIndex(sw *SeatWork, desiredState map[st
 	store := cr.sessionsBeadStore()
 	cfgNames := configuredSessionNamesWithSnapshot(cr.cfg, cr.cityName, sessionBeads)
 	_, updated := syncSessionBeadsWithSnapshotAndRigStores(
-		cr.cityPath, store, sw, desiredState, cr.sp, cfgNames, cr.cfg, clock.Real{}, cr.stderr, cr.sessionDrains != nil, sessionBeads, recordPhase,
+		cr.cityPath, store, sw, desiredState, cr.sp, cfgNames, cr.cfg, clock.Real{}, cr.rec, cr.stderr, cr.sessionDrains != nil, sessionBeads, recordPhase,
 	)
 	return updated
 }
@@ -5537,7 +5538,7 @@ func (cr *CityRuntime) shutdown() {
 // bounded parallel) decides, and a probe that fails keeps the name (unknown
 // is not absent; the stop reports it as unknown). That holds only where the
 // provider reports a failed probe (runtime.LivenessObserverWithError); on
-// one that does not (ssh, herdr), or an exec pack that is not v2-ready
+// one that does not, or an exec pack that is not v2-ready
 // (whose error-bearing read is its bool read with a nil error), a failed
 // probe reads as not running, and the row is passed over like a stopped
 // one. A session recorded creating is skipped: it is its start's to finish

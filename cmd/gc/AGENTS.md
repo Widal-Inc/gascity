@@ -19,3 +19,15 @@ that fresh row, never the stop plan's snapshot. Both paths share the live eviden
 check; a fresh claim read cannot replace a fresh session row. The
 execution-stalled fallback leaves marked claims to this release path, including
 claims it keeps.
+
+The orphan sweep's route-away exception preserves a claim marked for release
+at its actual open holder's stop. Store-scoped ownership still determines
+whether the mark belongs to the claim's holder. Recheck the marker in the
+existing live assignee-scoped work list before the release write, so a mark
+changed after the census defers release to a fresh sweep.
+
+A route-away release bypassing a live owner requires a same-row revision CAS.
+Use the census revision, or validate the authoritative row and use its revision
+when the list has none. Keep the claim if the revision is unavailable, the
+write is unsupported, or the row changed. The status/assignee-only release
+paths remain available for actual dead or confirmed stopped owners.

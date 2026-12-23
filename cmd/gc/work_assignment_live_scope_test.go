@@ -54,7 +54,7 @@ func newScopeSpyStore(t *testing.T, status, assignee string) (*scopeSpyStore, be
 func TestLiveWorkAssignmentAssigneeMatches_ScopesTheListToTheAssignee(t *testing.T) {
 	store, b := newScopeSpyStore(t, "open", "worker-a")
 
-	ok, err := liveWorkAssignmentAssigneeMatches(store, b.ID, "open", "  worker-a ")
+	ok, err := liveWorkAssignmentAssigneeMatches(store, b.ID, "open", "  worker-a ", "")
 	if err != nil || !ok {
 		t.Fatalf("liveWorkAssignmentAssigneeMatches = (%v, %v), want (true, nil)", ok, err)
 	}
@@ -73,7 +73,7 @@ func TestLiveWorkAssignmentAssigneeMatches_ScopesTheListToTheAssignee(t *testing
 func TestLiveWorkAssignmentAssigneeMatches_EmptyAssigneeMeansNoFilter(t *testing.T) {
 	store, b := newScopeSpyStore(t, "open", "")
 
-	ok, err := liveWorkAssignmentAssigneeMatches(store, b.ID, "open", "  ")
+	ok, err := liveWorkAssignmentAssigneeMatches(store, b.ID, "open", "  ", "")
 	if err != nil || !ok {
 		t.Fatalf("liveWorkAssignmentAssigneeMatches = (%v, %v), want (true, nil)", ok, err)
 	}
@@ -176,7 +176,7 @@ func TestLiveWorkAssignmentAssigneeMatches_ResultSemantics(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			store, id := tt.store(t)
-			got, err := liveWorkAssignmentAssigneeMatches(store, id, tt.status, tt.assignee)
+			got, err := liveWorkAssignmentAssigneeMatches(store, id, tt.status, tt.assignee, "")
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) || !strings.Contains(err.Error(), "dolt down") {
 					t.Fatalf("err = %v, want it to wrap %q around the list error", err, tt.wantErr)
@@ -372,7 +372,7 @@ func TestLiveWorkAssignmentAssigneeMatches_DropsRawNonOpenRows(t *testing.T) {
 			fake := &fakeScopedBdCLI{t: t, rows: []fakeBdRaw{tt.row}}
 			store := beads.NewBdStore("/city", fake.run)
 
-			got, err := liveWorkAssignmentAssigneeMatches(store, id, "open", owner)
+			got, err := liveWorkAssignmentAssigneeMatches(store, id, "open", owner, "")
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
@@ -409,7 +409,7 @@ func TestLiveWorkAssignmentAssigneeMatches_ReadsTheWispTier(t *testing.T) {
 			fake := &fakeScopedBdCLI{t: t, rows: tt.rows}
 			store := beads.NewBdStore("/city", fake.run)
 
-			got, err := liveWorkAssignmentAssigneeMatches(store, id, "open", owner)
+			got, err := liveWorkAssignmentAssigneeMatches(store, id, "open", owner, "")
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}

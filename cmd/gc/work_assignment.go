@@ -492,8 +492,9 @@ func releaseWorkAssignmentIfCurrent(store beads.Store, item beads.Bead) (release
 }
 
 // liveWorkAssignmentAssigneeMatches reports whether a WORK bead still carries the
-// (status, assignee) pair a caller's earlier snapshot recorded. The pool path in
-// pool_session_name.go uses it as its pre-write staleness check; the work path
+// status, assignee and release-on-stop marker a caller's earlier snapshot
+// recorded. The pool path in pool_session_name.go uses it as its pre-write
+// staleness check; the work path
 // here fences its writes instead (releaseAssignmentFenced).
 //
 // It uses a LIVE list query, not Get, and that choice is load-bearing: the
@@ -519,12 +520,15 @@ func releaseWorkAssignmentIfCurrent(store beads.Store, item beads.Bead) (release
 // moved in_progress→open) the snapshot's decision is no longer safe. A bead
 // absent from the live result no longer holds that status, so it is not current
 // and not an error.
+// A changed release-on-stop marker invalidates the prior release decision,
+// including on stores that cannot fence a metadata change by revision. The next
+// sweep judges the new marker against the claim's actual owner.
 //
 // A read failure returns the error rather than a verdict. Writing on an
 // unverified snapshot can destroy a live worker's claim, and reporting the write
 // as done when the read failed would let a caller close a session bead whose work
 // is still assigned to it.
-func liveWorkAssignmentAssigneeMatches(store beads.Store, id, expectedStatus, expectedAssignee string) (bool, error) {
+func liveWorkAssignmentAssigneeMatches(store beads.Store, id, expectedStatus, expectedAssignee, expectedReleaseOnStop string) (bool, error) {
 	id = strings.TrimSpace(id)
 	expectedStatus = strings.TrimSpace(expectedStatus)
 	if store == nil || id == "" || expectedStatus == "" {
@@ -543,7 +547,8 @@ func liveWorkAssignmentAssigneeMatches(store beads.Store, id, expectedStatus, ex
 		if wb.ID != id {
 			continue
 		}
-		return strings.TrimSpace(wb.Assignee) == strings.TrimSpace(expectedAssignee), nil
+		return strings.TrimSpace(wb.Assignee) == strings.TrimSpace(expectedAssignee) &&
+			strings.TrimSpace(wb.Metadata[beadmeta.ReleaseOnStopMetadataKey]) == strings.TrimSpace(expectedReleaseOnStop), nil
 	}
 	return false, nil
 }

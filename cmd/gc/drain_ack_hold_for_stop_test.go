@@ -356,6 +356,83 @@ func TestDrainingSeatKeepsItsClaimUntilItsRuntimeHasStopped(t *testing.T) {
 	}
 }
 
+func TestDrainingRoutedAwayClaimWaitsForConfirmedStop(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		markAt         string
+		assignmentOnly bool
+	}{
+		{name: "marked before sweep", markAt: "initial"},
+		{name: "ack after final list", markAt: "after-list"},
+		{name: "ack before CAS", markAt: "before-CAS"},
+		{name: "assignment-only ack before CAS", markAt: "before-CAS", assignmentOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newHeldClaimEnv(t, runtime.ProfileExec)
+			const target = "target"
+			e.cfg = servingCity(heldClaimTemplate, target)
+			work := e.claim("routed while draining")
+			ack := func() {
+				t.Helper()
+				if refusal := e.ack(); refusal != "" {
+					t.Fatalf("the ack was refused: %s", refusal)
+				}
+			}
+			store := &stopMarkRaceStore{listWithoutRevisionStore: &listWithoutRevisionStore{MemStore: e.store.(*beads.MemStore)}}
+			store.DisableConditionalWrites = tc.assignmentOnly
+			e.store = store
+			if tc.markAt == "initial" {
+				ack()
+			}
+			if err := e.store.Update(work.ID, beads.UpdateOpts{Metadata: map[string]string{
+				beadmeta.RoutedToMetadataKey: target,
+				beadmeta.RoutedAtMetadataKey: e.now.Add(-time.Hour).UTC().Format(time.RFC3339),
+			}}); err != nil {
+				t.Fatal(err)
+			}
+			if !e.fake.IsRunning(e.name) {
+				t.Fatal("fixture runtime must still be live")
+			}
+			held := e.bead(work.ID)
+			// Exercise the same revisionless census that a BdStore list returns.
+			held.Revision = 0
+			switch tc.markAt {
+			case "after-list":
+				store.afterLiveList = ack
+			case "before-CAS":
+				store.beforeRelease = ack
+			}
+			if released := releaseOrphanedPoolAssignments(e.store, beads.SessionStore{Store: e.store}, e.cfg, e.cityPath,
+				[]sessionpkg.Info{e.info()}, []beads.Bead{held}, []beads.Store{e.store}, []string{""}, nil, nil, nil, nil); len(released) != 0 {
+				t.Fatalf("the sweep released %v from a live draining source", released)
+			}
+			if store.afterLiveList != nil || store.beforeRelease != nil {
+				t.Fatal("fixture did not deliver the drain-ack at the requested interleaving")
+			}
+			e.stillHeldBySeat(work, "after route-away sweep")
+			got := e.bead(work.ID)
+			if got.Metadata[beadmeta.ReleaseOnStopMetadataKey] != e.seat.ID {
+				t.Fatal("the sweep cleared the stop mark")
+			}
+			if _, servable := demandServableForTemplates(e.cfg, got, map[string]struct{}{target: {}}); servable {
+				t.Fatal("the target pool received demand before the stop")
+			}
+			if err := e.fake.Stop(e.name); err != nil {
+				t.Fatal(err)
+			}
+			e.clk.Time = e.now.Add(time.Hour)
+			e.tick()
+			got = e.bead(work.ID)
+			if got.Status != "open" || got.Assignee != "" || got.Metadata[beadmeta.ReleaseOnStopMetadataKey] != "" || got.Metadata[beadmeta.ReleasedFromMetadataKey] != e.seat.ID {
+				t.Fatalf("confirmed stop did not release and record the claim: %+v", got)
+			}
+			if _, servable := demandServableForTemplates(e.cfg, got, map[string]struct{}{target: {}}); !servable {
+				t.Fatal("the target pool received no demand after the stop")
+			}
+		})
+	}
+}
+
 // The finalize releases what the ack held, and only that: work the seat holds
 // without the mark stays on the stopped seat, as before, and so does a held
 // claim the seat's started records name since the ack.
