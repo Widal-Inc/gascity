@@ -977,11 +977,10 @@ func TestBazelLaneWorkerEnvStepStaleBase(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			step, setup, suite := step, setup, suite
-			modeKey, wantCall := "needs.rbe.outputs.mode", "test //fixture:required "
+			modeKey := "needs.rbe.outputs.mode"
 			if tc.review {
 				step, setup, suite = *reviewPre, reviewSetup, reviewSuite
 				modeKey = "needs.gate.outputs.mode"
-				wantCall = "test --config=ci --config=integration-review-formulas --keep_going //test/integration:integration_test"
 			}
 			dir := checkout(tc.onto, tc.head)
 			e.setIssues()
@@ -1045,19 +1044,39 @@ func TestBazelLaneWorkerEnvStepStaleBase(t *testing.T) {
 			}
 			// Run the workflow's suite shell with a recording Bazel stand-in.
 			// Both a successful suite and a failing required suite must execute.
-			calls := filepath.Join(dir, ".tmp", "bazel-calls")
-			writeExecutable(t, filepath.Join(dir, ".tmp", "bazel"), "#!/bin/sh\nprintf '%s\\n' \"$*\" >>\"$BAZEL_CALLS\"\nexit \"$BAZEL_EXIT\"\n")
+			// Exercise the partition command's negative-pattern separator too:
+			// transport flags must be command options, before that separator.
+			fixtureCmd := "test --config=ci --keep_going -- //fixture:required -//fixture:excluded"
+			runnerTemp := stepEnv["RUNNER_TEMP"]
+			wantArgs := []string{
+				"test",
+				"--profile=" + runnerTemp + "/bazel-profile.json",
+				"--build_event_json_file=" + runnerTemp + "/bazel-bep.json",
+				"--execution_log_compact_file=" + runnerTemp + "/bazel-exec.log.zst",
+				"--experimental_build_event_upload_strategy=local",
+				"--config=ci", "--keep_going", "--", "//fixture:required", "-//fixture:excluded",
+			}
+			if tc.review {
+				wantArgs = []string{"test", "--config=ci", "--config=integration-review-formulas", "--keep_going", "//test/integration:integration_test"}
+			}
+			// Record argument boundaries, with an empty record ending each call.
+			// Separate logs for each exit status catch missing or extra calls.
+			writeExecutable(t, filepath.Join(runnerTemp, "bazel"), "#!/bin/sh\nprintf '%s\\0' \"$@\" '' >>\"$BAZEL_CALLS\"\nexit \"$BAZEL_EXIT\"\n")
 			for _, rc := range []int{0, 7} {
+				calls := filepath.Join(runnerTemp, "bazel-calls-"+strconv.Itoa(rc))
 				cmd := exec.Command("bash", "-e", "-c", suite.Run)
 				cmd.Dir = dir
 				cmd.Env = []string{
-					"PATH=" + dir + "/.tmp:" + os.Getenv("PATH"), "CMD=test //fixture:required", "MODE=" + tc.mode,
-					"LANE=unit", "EVIDENCE_ONLY=false", "RUNNER_TEMP=" + dir + "/.tmp",
+					"PATH=" + runnerTemp + string(os.PathListSeparator) + os.Getenv("PATH"), "CMD=" + fixtureCmd, "MODE=" + tc.mode,
+					"LANE=unit", "EVIDENCE_ONLY=false", "RUNNER_TEMP=" + runnerTemp,
 					"GITHUB_STEP_SUMMARY=" + stepEnv["GITHUB_STEP_SUMMARY"], "BAZEL_CALLS=" + calls, "BAZEL_EXIT=" + strconv.Itoa(rc),
 				}
 				out, err := cmd.CombinedOutput()
 				if (rc == 0 && err != nil) || (rc != 0 && (err == nil || cmd.ProcessState.ExitCode() != rc)) {
 					t.Fatalf("suite error %v, want exit %d\n%s", err, rc, out)
+				}
+				if got := e.read(calls); got != strings.Join(wantArgs, "\x00")+"\x00\x00" {
+					t.Fatalf("Bazel args for exit %d = %q, want one invocation of %q", rc, strings.Split(got, "\x00"), wantArgs)
 				}
 				if tc.review {
 					result := "success"
@@ -1070,9 +1089,6 @@ func TestBazelLaneWorkerEnvStepStaleBase(t *testing.T) {
 						t.Fatalf("review finalizer error %v for suite exit %d\n%s", err, rc, out)
 					}
 				}
-			}
-			if got := strings.Count(e.read(calls), wantCall); got != 2 {
-				t.Fatalf("Bazel invoked %d times, want 2", got)
 			}
 		})
 	}
