@@ -62,6 +62,17 @@ sh_test(
     ],
 )
 
+# Fork-local unit coverage checks include build targets and validation aspects.
+py_test(
+    name = "unit_partition_test",
+    srcs = [
+        ".github/workflows/scripts/test_unit_partition.py",
+        ".github/workflows/scripts/unit_partition.py",
+    ],
+    imports = [".github/workflows/scripts"],
+    main = ".github/workflows/scripts/test_unit_partition.py",
+)
+
 # Unit tests of the CI runner-selection and suite-coverage helpers the
 # workflows run (formerly `make test-ci-policy`'s Python half).
 py_test(

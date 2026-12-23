@@ -820,6 +820,7 @@ func TestBazelMultiLaneLaneList(t *testing.T) {
 		"MODE":               "${{ steps.decide.outputs.mode }}",
 		"FRESH":              "${{ inputs.fresh-test-results }}",
 		"SPLIT_STRICT_PATHS": "${{ steps.splitpaths.outputs.touched }}",
+		"FORK_REPO":          "${{ github.repository_owner_id != '" + gastownhallOwnerID + "' }}",
 	}
 	if step.If != "" || !reflect.DeepEqual(step.Env, wantEnv) {
 		t.Errorf("Lanes step: if %q, env %v; want it unconditional with env %v", step.If, step.Env, wantEnv)
@@ -899,7 +900,7 @@ func TestBazelMultiLaneLaneList(t *testing.T) {
 
 // multiLaneLaneNames: every lane any (event, mode) starts.
 func multiLaneLaneNames() []string {
-	var names []string
+	names := []string{"unit-rest"}
 	for _, event := range multiLaneEvents {
 		for _, mode := range multiLaneModes {
 			for _, lane := range wantMultiLanes(event, mode) {
@@ -985,6 +986,64 @@ func TestBazelMultiLaneWorkflowShape(t *testing.T) {
 	}
 }
 
+// TestBazelForkUnitPartitions runs the fork-local planner and required gate
+// together. An aggregate matrix success cannot substitute for either result.
+func TestBazelForkUnitPartitions(t *testing.T) {
+	wf := readMultiLaneWorkflow(t)
+	plan := multiLaneRBEStep(t, wf, "lanes")
+	gate := multiLaneGateEvaluate(t, wf)
+	for _, name := range []string{"unit_digest", "rest_digest"} {
+		if wf.Jobs["lane"].Outputs[name] != "${{ steps.partition.outputs."+name+" }}" {
+			t.Fatalf("missing partition output %s", name)
+		}
+	}
+	for _, event := range []string{"pull_request", "schedule"} {
+		fresh := strconv.FormatBool(event == "schedule")
+		raw, _, out, err := multiLaneLanesFull(t, "export FORK_REPO=true\n"+plan.Run, event, "local", fresh, "")
+		if err != nil {
+			t.Fatalf("fork plan: %v\n%s", err, out)
+		}
+		flags := "test --config=ci --keep_going"
+		if fresh == "true" {
+			flags += " --config=fresh"
+		}
+		var lanes []map[string]any
+		if err := json.Unmarshal([]byte(raw), &lanes); err != nil || len(lanes) < 5 {
+			t.Fatalf("fork lanes %s: %v", raw, err)
+		}
+		want := []map[string]any{
+			{"lane": "unit", "cmd": flags + " -- //cmd/..."},
+			{"lane": "unit-rest", "cmd": flags + " -- //... -//cmd/..."},
+		}
+		if !reflect.DeepEqual(lanes[:2], want) {
+			t.Fatalf("fork unit commands %v, want %v", lanes[:2], want)
+		}
+		digest := strings.Repeat("a", 64)
+		check := func(list []map[string]any, unit, rest string, pass bool) {
+			t.Helper()
+			data, err := json.Marshal(list)
+			if err != nil {
+				t.Fatal(err)
+			}
+			output, err := runWorkflowStepScript(t, t.TempDir(), gate, map[string]string{
+				"EVENT": event, "MODE": "local", "FORK_REPO": "true", "FRESH": fresh,
+				"RBE": "success", "LANES": "success", "SYNC": "success", "WORKER_HOST": "success",
+				"LANE_LIST": string(data), "UNIT_DIGEST": unit, "REST_DIGEST": rest,
+			})
+			if (err == nil) != pass {
+				t.Errorf("fork gate for %s: want pass %v, got %v\n%s", data, pass, err, output)
+			}
+		}
+		check(lanes, digest, digest, true)
+		check(lanes, "", digest, false)
+		check(lanes, digest, strings.Repeat("b", 64), false)
+		check(lanes[1:], digest, digest, false)
+		check(append(slices.Clone(lanes), lanes[1]), digest, digest, false)
+		lanes[1]["evidence-only"] = true
+		check(lanes, digest, digest, false)
+	}
+}
+
 // multiLaneGateEvaluate returns the gate job's Evaluate script, after
 // checking it runs always() over rbe, lane, sync-check and worker-host (S3a)
 // with the env the cases below set.
@@ -999,6 +1058,10 @@ func multiLaneGateEvaluate(t *testing.T, wf multiLaneWorkflow) string {
 			continue
 		}
 		for k, v := range map[string]string{
+			"FORK_REPO":   multiLaneRBEStep(t, wf, "lanes").Env["FORK_REPO"],
+			"FRESH":       "${{ inputs.fresh-test-results }}",
+			"UNIT_DIGEST": "${{ needs.lane.outputs.unit_digest }}",
+			"REST_DIGEST": "${{ needs.lane.outputs.rest_digest }}",
 			"LANE_LIST":   "${{ needs.rbe.outputs.lanes }}",
 			"RBE":         "${{ needs.rbe.result }}",
 			"LANES":       "${{ needs.lane.result }}",

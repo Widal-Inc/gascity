@@ -3,7 +3,7 @@
 # client (4-8 vCPU) that checks out, merges the PR head
 # onto the run's base commit (.github/actions/fresh-merge), attaches rbe-west
 # with .github/actions/setup-bazel (a byte copy of beads' composite: modes
-# remote, fork-ro, fork-rw, cache, local) and runs one bazel command with
+# remote, fork-ro, fork-rw, cache, local) and runs the lane command with
 # --config=ci. The rbe job decides the mode once per run; for fork and
 # Dependabot PRs rbe-west's mint decides.
 #
@@ -23,6 +23,9 @@
 #   - the rbe job's lane list (event and mode) decides which lanes start;
 #     every mode starts unit and acceptance, so the gate never passes a run
 #     that tested nothing (an empty lane list fails it);
+#   - fork-local unit jobs split //... at //cmd/... and each compare
+#     their configured targets and test results with a full analysis.
+#     The gate requires both jobs to report the same reference digest.
 #   - integration-packages runs every package's `//go:build integration`
 #     tests and GC_FAST_UNIT=0 process tests outside //test/integration
 #     (//test:integration_packages, tools/bazel/integration_suite.py) and
@@ -322,6 +325,7 @@ jobs:
           MODE: ${{ steps.decide.outputs.mode }}
           FRESH: ${{ inputs.fresh-test-results }}
           SPLIT_STRICT_PATHS: ${{ steps.splitpaths.outputs.touched }}
+          FORK_REPO: ${{ github.repository_owner_id != '255961667' }}
         run: |
           set -euo pipefail
           case "$MODE" in remote|fork-ro|fork-rw|cache|local) ;; *) echo "::error::mode '$MODE'"; exit 1 ;; esac
@@ -374,7 +378,15 @@ jobs:
           # fork pool too (mode fork-ro, instance oss-fork, loopback only):
           # `gc init` no longer clones gascity-packs (#7005), and no
           # integration_packages target needs the network.
-          lanes="$unit,$acceptance,$packages,$smoke"
+          # Fork-local execution only. Keep all default target patterns, including
+          # non-test build actions. Dependencies may be built in both jobs.
+          if [ "${FORK_REPO:-false}/$MODE" = true/local ]; then
+            unit='{"lane":"unit","cmd":"test --config=ci --keep_going'"$fresh"' -- //cmd/..."}'
+            rest='{"lane":"unit-rest","cmd":"test --config=ci --keep_going'"$fresh"' -- //... -//cmd/..."}'
+            lanes="$unit,$rest,$acceptance,$packages,$smoke"
+          else
+            lanes="$unit,$acceptance,$packages,$smoke"
+          fi
           # Dispatches and the nightly schedule only (rbe-ci-cost-latency-
           # study.md recommendation 5): evidence-only until G3, so paying its
           # wall time on every push to main bought nothing; bazel-nightly.yml
@@ -478,8 +490,11 @@ jobs:
     permissions:
       contents: read
       issues: read # worker-env drift issues (tools/rbe/worker-env-drift)
+    outputs:
+      unit_digest: ${{ steps.partition.outputs.unit_digest }}
+      rest_digest: ${{ steps.partition.outputs.rest_digest }}
     strategy:
-      max-parallel: ${{ github.repository_owner_id != '255961667' && vars.CI_RUNNER != '' && 2 || 256 }}
+      max-parallel: ${{ github.repository_owner_id != '255961667' && (needs.rbe.outputs.mode == 'local' || vars.CI_RUNNER != '') && 2 || 256 }}
       fail-fast: false
       # Entries {lane, cmd, evidence-only?} from the rbe job's Lanes step.
       matrix:
@@ -713,17 +728,27 @@ jobs:
           read -r -a args <<<"$CMD"
           rc=0
           start=$(date +%s)
-          bazel "${args[@]}" \
+          # Transport flags must precede the -- that introduces negative patterns.
+          args=("${args[0]}" \
             --profile="$RUNNER_TEMP/bazel-profile.json" \
             --build_event_json_file="$RUNNER_TEMP/bazel-bep.json" \
             --execution_log_compact_file="$RUNNER_TEMP/bazel-exec.log.zst" \
-            --experimental_build_event_upload_strategy=local || rc=$?
+            --experimental_build_event_upload_strategy=local "${args[@]:1}")
+          bazel "${args[@]}" || rc=$?
           echo "bazel / $LANE: exit $rc, $(( $(date +%s) - start ))s wall, mode $MODE" | tee -a "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ] && [ "$EVIDENCE_ONLY" = true ]; then
             echo "::warning title=$LANE is evidence-only::bazel exited $rc; not gating (integration until G3)"
             exit 0
           fi
           exit "$rc"
+
+      - name: Verify unit partition against the full wildcard
+        id: partition
+        if: github.repository_owner_id != '255961667' && needs.rbe.outputs.mode == 'local' && (matrix.lane == 'unit' || matrix.lane == 'unit-rest') && steps.test.outcome == 'success'
+        env:
+          LANE: ${{ matrix.lane }}
+          FRESH: ${{ inputs.fresh-test-results }}
+        run: python3 .github/workflows/scripts/unit_partition.py
 
       # The split-strict lane's own verdicts, kept apart from its test
       # failures: every shard's test.log ends with a RATCHET and a TESTS line
@@ -1276,6 +1301,7 @@ jobs:
           go run ./scripts/bazel-bep-summary.go --context "$context/$MODE" --allow-missing \
             --json-out "$dir/summary.json" \
             unit="$dir/bazel-bep-unit-$ATTEMPT/bazel-bep.json" \
+            unit-rest="$dir/bazel-bep-unit-rest-$ATTEMPT/bazel-bep.json" \
             acceptance="$dir/bazel-bep-acceptance-$ATTEMPT/bazel-bep.json" \
             integration-packages="$dir/bazel-bep-integration-packages-$ATTEMPT/bazel-bep.json" \
             integration-smoke="$dir/bazel-bep-integration-smoke-$ATTEMPT/bazel-bep.json" \
@@ -1293,6 +1319,7 @@ jobs:
           dir="$RUNNER_TEMP/bazel-bep"
           go run ./scripts/shard-budget.go \
             "$dir/bazel-bep-unit-${{ github.run_attempt }}/bazel-bep.json" \
+            "$dir/bazel-bep-unit-rest-${{ github.run_attempt }}/bazel-bep.json" \
             "$dir/bazel-bep-acceptance-${{ github.run_attempt }}/bazel-bep.json" \
             "$dir/bazel-bep-integration-packages-${{ github.run_attempt }}/bazel-bep.json" \
             "$dir/bazel-bep-integration-smoke-${{ github.run_attempt }}/bazel-bep.json" \
@@ -1693,6 +1720,10 @@ jobs:
           LANES: ${{ needs.lane.result }}
           SYNC: ${{ needs.sync-check.result }}
           WORKER_HOST: ${{ needs.worker-host.result }}
+          FORK_REPO: ${{ github.repository_owner_id != '255961667' }}
+          FRESH: ${{ inputs.fresh-test-results }}
+          UNIT_DIGEST: ${{ needs.lane.outputs.unit_digest }}
+          REST_DIGEST: ${{ needs.lane.outputs.rest_digest }}
         run: |
           echo "event=$EVENT mode=$MODE rbe=$RBE lanes=$LANES sync=$SYNC worker-host=$WORKER_HOST"
           [ "$RBE" = success ] || exit 1
@@ -1701,5 +1732,28 @@ jobs:
           if [ -z "$LANE_LIST" ] || [ "$LANE_LIST" = '[]' ]; then
             echo "::error title=bazel ran no lanes::mode $MODE started no lane for this $EVENT run; nothing was tested"
             exit 1
+          fi
+          if [ "${FORK_REPO:-false}/$MODE" = true/local ]; then
+            # An absent, repeated, filtered, or evidence-only required partition
+            # must fail even if the remaining matrix jobs succeeded.
+            python3 - <<'PYGATE' || exit 1
+          import json, os, re
+          digest = os.environ["UNIT_DIGEST"]
+          if not re.fullmatch("[0-9a-f]{64}", digest) or digest != os.environ["REST_DIGEST"]:
+              raise SystemExit("missing or conflicting unit coverage evidence")
+          fresh = " --config=fresh" if os.environ.get("FRESH") == "true" else ""
+          realtime = " //test/acceptance:acceptance_realtime_tests" if fresh else ""
+          expected = [
+              {"lane": "unit", "cmd": "test --config=ci --keep_going" + fresh + " -- //cmd/..."},
+              {"lane": "unit-rest", "cmd": "test --config=ci --keep_going" + fresh + " -- //... -//cmd/..."},
+              {"lane": "acceptance", "cmd": "test --config=ci --config=acceptance --keep_going //test/acceptance:acceptance_test //test/acceptance:acceptance_solo_tests" + realtime + fresh},
+              {"lane": "integration-packages", "cmd": "test --config=ci --config=integration-packages --keep_going //test:integration_packages" + fresh},
+              {"lane": "integration-smoke", "cmd": "test --config=ci --config=integration --keep_going //test/integration:integration_smoke_test" + fresh},
+          ]
+          if os.environ["EVENT"] in ("workflow_dispatch", "schedule"):
+              expected.append({"lane": "integration", "cmd": "test --config=ci --config=integration --keep_going //test/integration:integration_test" + fresh, "evidence-only": True})
+          if json.loads(os.environ["LANE_LIST"]) != expected:
+              raise SystemExit("fork-local lane coverage differs from required partition plan")
+          PYGATE
           fi
           [ "$LANES" = success ]
