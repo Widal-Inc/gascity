@@ -657,8 +657,9 @@ func TestRBEWorkerEnvCanaryWorkflow(t *testing.T) {
 		t.Errorf("permissions %v, want contents: read", wf.Permissions)
 	}
 	measure := wf.Jobs["measure"]
-	if measure.RunsOn != "blacksmith-2vcpu-ubuntu-2404" || len(measure.Permissions) != 0 {
-		t.Errorf("measure runs-on %q permissions %v, want blacksmith-2vcpu-ubuntu-2404 and no extra permission", measure.RunsOn, measure.Permissions)
+	wantMeasureRunsOn := "${{ github.repository_owner_id == '" + gastownhallOwnerID + "' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}"
+	if measure.RunsOn != wantMeasureRunsOn || len(measure.Permissions) != 0 {
+		t.Errorf("measure runs-on %q permissions %v, want %q and no extra permission", measure.RunsOn, measure.Permissions, wantMeasureRunsOn)
 	}
 	fetchAt, fetch := findStep(measure, func(s ghStep) bool { return s.Uses == "./.github/actions/rbe-worker" })
 	if fetch == nil {
