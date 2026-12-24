@@ -2215,7 +2215,7 @@ func (cr *CityRuntime) runOrderTrackingSweepWatchdog(cfg *config.City, now time.
 	}
 	cr.orderSweepWatchdogLast = now
 
-	stores, _, closeOpened, storeErr := cr.orderTrackingSweepStores(cfg)
+	stores, _, closeOpened, storeErr := cr.orderTrackingSweepStores(cfg, nil)
 	defer closeOpened()
 	if len(stores) == 0 {
 		if storeErr != nil && cr.stderr != nil {
@@ -2325,18 +2325,26 @@ func (cr *CityRuntime) runOrderTrackingRetentionWatchdog(cfg *config.City, now t
 	}
 	cr.orderTrackingRetentionWatchdogLast = now
 
+	// Each store is judged by its own scope's backup, not every scope's: a
+	// stale or missing backup stops the bulk delete in that scope's store only.
+	// Judging all of them let a suspended rig, which is not backed up and whose
+	// last sync only ages, stop the pruning of every other store.
+	//
 	// The cityPath guard is a test affordance: real controllers always set it,
 	// so the backup-age check below always runs in production.
+	var scopeSafe func(execStoreTarget) bool
 	if cr.cityPath != "" {
-		if safe, reason := doctor.BulkDeleteSafe(cr.cityPath, cfg, bulkDeleteMaxAge(cfg), now); !safe {
-			if cr.stderr != nil {
+		maxAge := bulkDeleteMaxAge(cfg)
+		scopeSafe = func(target execStoreTarget) bool {
+			safe, reason := doctor.BulkDeleteSafe(cr.cityPath, target.ScopeRoot, maxAge, now)
+			if !safe && cr.stderr != nil {
 				fmt.Fprintf(cr.stderr, "%s: order-tracking retention watchdog: skipping bulk delete — %s\n", cr.logPrefix, reason) //nolint:errcheck // best-effort stderr
 			}
-			return
+			return safe
 		}
 	}
 
-	stores, _, closeOpened, storeErr := cr.orderTrackingSweepStores(cfg)
+	stores, _, closeOpened, storeErr := cr.orderTrackingSweepStores(cfg, scopeSafe)
 	defer closeOpened()
 	if len(stores) == 0 {
 		if storeErr != nil && cr.stderr != nil {
@@ -2458,8 +2466,27 @@ func (cr *CityRuntime) runNudgeMailSweepWatchdog(cfg *config.City, now time.Time
 	}
 }
 
-func (cr *CityRuntime) orderTrackingSweepStores(cfg *config.City) ([]beads.Store, []orderTrackingSweepTarget, func(), error) { //nolint:unparam // targets slice returned for callers that need sweep scope metadata; current call sites discard it
+// orderTrackingSweepStores opens the stores the order-tracking watchdogs sweep,
+// limited to the scopes scopeAllowed accepts; nil accepts every scope. A scope
+// it refuses is not opened and its store is not returned. The orders binding
+// serves every scope and has no scope of its own, so it follows the city scope:
+// it is returned only when the city scope is allowed.
+func (cr *CityRuntime) orderTrackingSweepStores(cfg *config.City, scopeAllowed func(execStoreTarget) bool) ([]beads.Store, []orderTrackingSweepTarget, func(), error) { //nolint:unparam // targets slice returned for callers that need sweep scope metadata; current call sites discard it
 	targets := withoutRelicFreeRigSweepTargets(cr.storageRoutes, orderTrackingSweepTargetsForConfig(cr.cityPath, cfg))
+	ordersBindingAllowed := true
+	if scopeAllowed != nil {
+		allowed := targets[:0:0]
+		for _, sweepTarget := range targets {
+			ok := scopeAllowed(sweepTarget.target)
+			if sweepTarget.target.ScopeKind == "city" {
+				ordersBindingAllowed = ok
+			}
+			if ok {
+				allowed = append(allowed, sweepTarget)
+			}
+		}
+		targets = allowed
+	}
 	rigStores := cr.rigBeadStores()
 	var freshlyOpened []beads.Store
 	stores, err := orderTrackingSweepStoresFromTargets(targets, func(sweepTarget orderTrackingSweepTarget) (beads.Store, error) {
@@ -2486,7 +2513,9 @@ func (cr *CityRuntime) orderTrackingSweepStores(cfg *config.City) ([]beads.Store
 	// no watchdog able to see it. The binding comes from the routes this process
 	// opened at boot, never a second resolution, so nothing here is closed by
 	// closeOpened — the runtime owns that handle for its whole life.
-	stores = appendOrdersSweepStore(stores, cr.relocatedOrdersStore(cfg))
+	if ordersBindingAllowed {
+		stores = appendOrdersSweepStore(stores, cr.relocatedOrdersStore(cfg))
+	}
 	closeOpened := func() {
 		for _, s := range freshlyOpened {
 			_ = closeBeadStoreHandle(s) //nolint:errcheck // best-effort

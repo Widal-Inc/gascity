@@ -153,19 +153,27 @@ func (c *BdBackupFreshnessCheck) freshnessScanTargets() []bdBackupFreshnessTarge
 	return targets
 }
 
-// BulkDeleteSafe reports whether it is safe to perform a bulk bead deletion
-// given the current backup freshness across all managed scopes. It returns
-// safe=false and a human-readable reason as soon as one managed scope's ACTIVE
-// backup pipeline is not demonstrably current.
+// BulkDeleteSafe reports whether it is safe to perform a bulk bead deletion in
+// the store of one scope, given that scope's backup freshness. It returns
+// safe=false and a human-readable reason when the scope's ACTIVE backup
+// pipeline is not demonstrably current.
 //
-// Which pipeline is "active" per scope, and therefore which state file decides
-// freshness, is scanBackupFreshness's judgement — this gate deliberately does
-// not re-derive it, so the gate and BdBackupFreshnessCheck can never disagree
-// about whether a scope is protected. Concretely that means a scope with a
-// registered Dolt destination is judged on its Dolt sync state (including the
-// registered-but-never-synced case, which is unsafe), a scope that never
-// migrated is judged on the legacy embedded-store state, and only a fresh sync
-// of that scope in the city's managed destination waives a legacy verdict.
+// The gate judges only the scope it is asked about. A caller that deletes from
+// several stores asks once per store, so a stale or missing backup of one rig
+// stops only that rig's deletion. Judging every managed scope for every delete
+// let one rig that is not backed up at all (a suspended rig, which
+// mol-dog-backup skips on purpose, so its last sync only ages) block the
+// deletion in every other store, the city's own included.
+//
+// Which pipeline is "active" for the scope, and therefore which state file
+// decides freshness, is scanBackupFreshness's judgement — this gate
+// deliberately does not re-derive it, so the gate and BdBackupFreshnessCheck can
+// never disagree about whether a scope is protected. Concretely that means a
+// scope with a registered Dolt destination is judged on its Dolt sync state
+// (including the registered-but-never-synced case, which is unsafe), a scope
+// that never migrated is judged on the legacy embedded-store state, and only a
+// fresh sync of that scope in the city's managed destination waives a legacy
+// verdict.
 //
 // The gate is fail-closed on doubt: an unreadable, unparseable, or
 // timestamp-less state file blocks the deletion rather than being ignored,
@@ -178,20 +186,16 @@ func (c *BdBackupFreshnessCheck) freshnessScanTargets() []bdBackupFreshnessTarge
 // legacy file holds.
 //
 // maxAge is used as given and is not clamped, so a non-positive value reads
-// every scope as stale and blocks every deletion.
-func BulkDeleteSafe(cityPath string, cfg *config.City, maxAge time.Duration, now time.Time) (bool, string) {
-	check := NewBdBackupFreshnessCheckForConfig(cityPath, cfg, nil)
-	if cfg == nil {
-		// No config in hand: discover scopes from disk, the same fallback the
-		// check uses when city.toml fails to load. Silently narrowing to the
-		// city root here would leave every rig unscanned and fail this gate
-		// OPEN — the one direction a delete gate must never fail.
-		check = NewBdBackupFreshnessCheckForScopeRoots(cityPath, managedDoltScopeRoots(cityPath), maxAge, nil)
+// the scope as stale and blocks the deletion.
+func BulkDeleteSafe(cityPath, scopeRoot string, maxAge time.Duration, now time.Time) (bool, string) {
+	scopeRoot = filepath.Clean(strings.TrimSpace(scopeRoot))
+	target := bdBackupFreshnessTarget{
+		Label:     bdBackupScopeLabel(cityPath, scopeRoot),
+		ScopeRoot: scopeRoot,
+		BeadsDir:  filepath.Join(scopeRoot, ".beads"),
 	}
-	for _, target := range check.freshnessScanTargets() {
-		if finding, ok := scanBackupFreshness(cityPath, target, now, maxAge); ok {
-			return false, finding
-		}
+	if finding, ok := scanBackupFreshness(cityPath, target, now, maxAge); ok {
+		return false, finding
 	}
 	return true, ""
 }
@@ -246,7 +250,7 @@ func BulkDeleteSafe(cityPath string, cfg *config.City, maxAge time.Duration, now
 // registration step, or when bd failed to save the registration. Its database
 // is being synced while its legacy file stays frozen, so it reads as the same
 // unclearable warning and, because BulkDeleteSafe shares this function, blocks
-// order-tracking retention on a city whose backup is current.
+// order-tracking retention in a store whose backup is current.
 //
 // The managed destination may therefore withdraw a legacy finding, and do
 // nothing else. It never raises a finding of its own: when it is stale, absent,
