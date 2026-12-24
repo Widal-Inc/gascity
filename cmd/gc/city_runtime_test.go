@@ -8301,6 +8301,123 @@ func TestOrderTrackingRetentionWatchdog_PrunesWhenBackupFresh(t *testing.T) {
 	}
 }
 
+// retentionWatchdogScopes builds a city scratch dir and a rig scratch dir, each
+// with a legacy backup_state.json of the given age, and one store per scope
+// holding minClosedOrderTrackingRetained+2 prunable beads. The rig is named
+// "website" and is suspended when rigSuspended is set.
+func retentionWatchdogScopes(t *testing.T, now time.Time, cityBackupAge, rigBackupAge time.Duration, rigSuspended bool) (cr *CityRuntime, cityStore, rigStore beads.Store, stderr *bytes.Buffer) {
+	t.Helper()
+	writeBackup := func(scope string, age time.Duration) {
+		dir := filepath.Join(scope, ".beads", "backup")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("MkdirAll(%s): %v", dir, err)
+		}
+		state := fmt.Sprintf(`{"timestamp":%q}`, now.Add(-age).Format(time.RFC3339))
+		if err := os.WriteFile(filepath.Join(dir, "backup_state.json"), []byte(state), 0o644); err != nil {
+			t.Fatalf("write backup_state.json: %v", err)
+		}
+	}
+	seed := func(prefix string) beads.Store {
+		items := make([]beads.Bead, 0, minClosedOrderTrackingRetained+2)
+		for i := range minClosedOrderTrackingRetained + 2 {
+			items = append(items, beads.Bead{
+				ID:        fmt.Sprintf("%s-%02d", prefix, i),
+				Title:     "order:" + prefix,
+				Status:    "closed",
+				Type:      "task",
+				CreatedAt: now.Add(-8*24*time.Hour + time.Duration(i)*time.Minute),
+				Labels:    []string{"order-run:" + prefix, labelOrderTracking},
+				Ephemeral: true,
+			})
+		}
+		return beads.NewMemStoreFrom(100, items, nil)
+	}
+
+	cityDir := t.TempDir()
+	rigDir := t.TempDir()
+	writeBackup(cityDir, cityBackupAge)
+	writeBackup(rigDir, rigBackupAge)
+	cityStore, rigStore = seed("city"), seed("rig")
+	stderr = &bytes.Buffer{}
+	cr = &CityRuntime{
+		cityName: "test-city",
+		cityPath: cityDir,
+		cfg: &config.City{
+			Workspace: config.Workspace{Name: "test-city"},
+			Rigs:      []config.Rig{{Name: "website", Path: rigDir, Prefix: "wb", SuspendedOnStart: rigSuspended}},
+		},
+		standaloneCityStore: cityStore,
+		standaloneRigStores: map[string]beads.Store{"website": rigStore},
+		stdout:              io.Discard,
+		stderr:              stderr,
+		logPrefix:           "gc test",
+	}
+	return cr, cityStore, rigStore, stderr
+}
+
+// requireRetentionPruned fails unless the two oldest beads of the store seeded
+// under prefix are gone (pruned = true) or every bead is still there.
+func requireRetentionPruned(t *testing.T, store beads.Store, prefix string, pruned bool) {
+	t.Helper()
+	for i := range minClosedOrderTrackingRetained + 2 {
+		id := fmt.Sprintf("%s-%02d", prefix, i)
+		_, err := store.Get(id)
+		if pruned && i < 2 {
+			if !errors.Is(err, beads.ErrNotFound) {
+				t.Fatalf("Get(%s) err = %v, want ErrNotFound (should be pruned)", id, err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s should be preserved: %v", id, err)
+		}
+	}
+}
+
+// A suspended rig is not backed up, so its last sync only ages. That must not
+// stop the retention of a store whose own backup is current.
+func TestOrderTrackingRetentionWatchdog_SuspendedRigStaleBackupDoesNotBlockCity(t *testing.T) {
+	now := time.Date(2026, 6, 7, 12, 0, 0, 0, time.UTC)
+	cr, cityStore, rigStore, stderr := retentionWatchdogScopes(t, now, time.Hour, 201*time.Hour, true)
+
+	cr.runOrderTrackingRetentionWatchdog(cr.cfg, now)
+
+	requireRetentionPruned(t, cityStore, "city", true)
+	// A suspended rig's store is not swept at all.
+	requireRetentionPruned(t, rigStore, "rig", false)
+	if got := stderr.String(); strings.Contains(got, "skipping bulk delete") {
+		t.Fatalf("stderr = %q, want no skip: the suspended rig is not swept, so its backup is not judged", got)
+	}
+}
+
+// A stale backup stops the bulk delete in its own store only.
+func TestOrderTrackingRetentionWatchdog_StaleRigBackupBlocksOnlyThatRig(t *testing.T) {
+	now := time.Date(2026, 6, 7, 12, 0, 0, 0, time.UTC)
+	cr, cityStore, rigStore, stderr := retentionWatchdogScopes(t, now, time.Hour, 48*time.Hour, false)
+
+	cr.runOrderTrackingRetentionWatchdog(cr.cfg, now)
+
+	requireRetentionPruned(t, cityStore, "city", true)
+	requireRetentionPruned(t, rigStore, "rig", false)
+	got := stderr.String()
+	if !strings.Contains(got, "skipping bulk delete") || !strings.Contains(got, "scope ") {
+		t.Fatalf("stderr = %q, want a skip naming the rig's scope", got)
+	}
+}
+
+func TestOrderTrackingRetentionWatchdog_StaleCityBackupBlocksOnlyTheCity(t *testing.T) {
+	now := time.Date(2026, 6, 7, 12, 0, 0, 0, time.UTC)
+	cr, cityStore, rigStore, stderr := retentionWatchdogScopes(t, now, 48*time.Hour, time.Hour, false)
+
+	cr.runOrderTrackingRetentionWatchdog(cr.cfg, now)
+
+	requireRetentionPruned(t, cityStore, "city", false)
+	requireRetentionPruned(t, rigStore, "rig", true)
+	if got := stderr.String(); !strings.Contains(got, "skipping bulk delete — city:") {
+		t.Fatalf("stderr = %q, want a skip naming the city scope", got)
+	}
+}
+
 func TestWarnIfClosedOrderTrackingBacklogLarge_SilentAtThreshold(t *testing.T) {
 	// 100 closed beads: at the threshold, no warning (fires only when > 100).
 	seed := make([]beads.Bead, 100)

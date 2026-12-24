@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gastownhall/gascity/internal/config"
 	"github.com/gastownhall/gascity/internal/fsys"
 )
 
@@ -19,50 +18,56 @@ func TestBulkDeleteSafe(t *testing.T) {
 	now := time.Date(2026, 6, 25, 12, 0, 0, 0, time.UTC)
 	maxAge := 24 * time.Hour
 
-	t.Run("all scopes fresh → safe", func(t *testing.T) {
-		scope1 := t.TempDir()
-		scope2 := t.TempDir()
-		writeBackupStateForFreshness(t, scope1, now.Add(-1*time.Hour).Format(time.RFC3339))
-		writeBackupStateForFreshness(t, scope2, now.Add(-2*time.Hour).Format(time.RFC3339))
-		cfg := &config.City{Rigs: []config.Rig{
-			{Path: scope1},
-			{Path: scope2},
-		}}
-		safe, reason := BulkDeleteSafe(scope1, cfg, maxAge, now)
+	t.Run("fresh scope → safe", func(t *testing.T) {
+		scope := t.TempDir()
+		writeBackupStateForFreshness(t, scope, now.Add(-1*time.Hour).Format(time.RFC3339))
+		safe, reason := BulkDeleteSafe(scope, scope, maxAge, now)
 		if !safe {
-			t.Fatalf("all fresh: want safe=true, got safe=false, reason=%q", reason)
+			t.Fatalf("fresh: want safe=true, got safe=false, reason=%q", reason)
 		}
 		if reason != "" {
-			t.Fatalf("all fresh: want empty reason, got %q", reason)
+			t.Fatalf("fresh: want empty reason, got %q", reason)
 		}
 	})
 
-	t.Run("one stale scope → unsafe, reason contains scope label", func(t *testing.T) {
-		fresh := t.TempDir()
-		stale := t.TempDir()
-		writeBackupStateForFreshness(t, fresh, now.Add(-1*time.Hour).Format(time.RFC3339))
+	t.Run("stale scope → unsafe, reason names the scope", func(t *testing.T) {
+		city := t.TempDir()
+		stale := filepath.Join(city, "rigs", "stale")
 		writeBackupStateForFreshness(t, stale, now.Add(-48*time.Hour).Format(time.RFC3339))
-		cfg := &config.City{Rigs: []config.Rig{
-			{Path: fresh},
-			{Path: stale},
-		}}
-		safe, reason := BulkDeleteSafe(fresh, cfg, maxAge, now)
+		safe, reason := BulkDeleteSafe(city, stale, maxAge, now)
 		if safe {
 			t.Fatalf("stale scope: want safe=false, got safe=true")
 		}
-		if !strings.Contains(reason, stale) {
-			t.Fatalf("stale scope: reason should name the stale scope %q, got %q", stale, reason)
+		if !strings.Contains(reason, "scope rigs/stale") {
+			t.Fatalf("stale scope: reason should name the stale scope, got %q", reason)
 		}
 	})
 
-	t.Run("no backup_state.json in any scope → safe (unconfigured is not this check's job)", func(t *testing.T) {
-		scope1 := t.TempDir()
-		scope2 := t.TempDir()
-		cfg := &config.City{Rigs: []config.Rig{
-			{Path: scope1},
-			{Path: scope2},
-		}}
-		safe, reason := BulkDeleteSafe(scope1, cfg, maxAge, now)
+	// The gate judges only the scope it is asked about: a stale backup in one
+	// scope must not make a scope whose own backup is current unsafe. This is
+	// what lets a suspended rig, which is not backed up, age without blocking
+	// the retention of every other store.
+	t.Run("a stale sibling scope does not make a fresh scope unsafe", func(t *testing.T) {
+		city := t.TempDir()
+		fresh := filepath.Join(city, "rigs", "fresh")
+		stale := filepath.Join(city, "rigs", "stale")
+		writeBackupStateForFreshness(t, city, now.Add(-1*time.Hour).Format(time.RFC3339))
+		writeBackupStateForFreshness(t, fresh, now.Add(-2*time.Hour).Format(time.RFC3339))
+		writeBackupStateForFreshness(t, stale, now.Add(-200*time.Hour).Format(time.RFC3339))
+
+		for _, scope := range []string{city, fresh} {
+			if safe, reason := BulkDeleteSafe(city, scope, maxAge, now); !safe {
+				t.Errorf("scope %s: want safe despite the stale sibling, got reason=%q", scope, reason)
+			}
+		}
+		if safe, _ := BulkDeleteSafe(city, stale, maxAge, now); safe {
+			t.Errorf("stale scope: want unsafe")
+		}
+	})
+
+	t.Run("no backup_state.json in the scope → safe (unconfigured is not this check's job)", func(t *testing.T) {
+		scope := t.TempDir()
+		safe, reason := BulkDeleteSafe(scope, scope, maxAge, now)
 		if !safe {
 			t.Fatalf("no backup config: want safe=true, got safe=false, reason=%q", reason)
 		}
@@ -74,8 +79,7 @@ func TestBulkDeleteSafe(t *testing.T) {
 	t.Run("migrated scope with a never-synced dolt backup → unsafe", func(t *testing.T) {
 		scope := t.TempDir()
 		writeDoltBackupRegistration(t, scope) // no dolt-backup-state.json
-		cfg := &config.City{Rigs: []config.Rig{{Path: scope}}}
-		safe, reason := BulkDeleteSafe(scope, cfg, maxAge, now)
+		safe, reason := BulkDeleteSafe(scope, scope, maxAge, now)
 		if safe {
 			t.Fatalf("never-synced dolt backup: want safe=false, got safe=true")
 		}
@@ -84,26 +88,11 @@ func TestBulkDeleteSafe(t *testing.T) {
 		}
 	})
 
-	// With no config in hand the gate must discover scopes from disk. Narrowing
-	// to the city root would leave the rig unscanned and return safe=true —
-	// failing this gate OPEN on a destructive operation.
-	t.Run("nil config still scans rigs discovered on disk", func(t *testing.T) {
-		city := t.TempDir()
-		rig := filepath.Join(city, "rigs", "alpha")
-		if err := os.MkdirAll(filepath.Join(rig, ".beads"), 0o755); err != nil {
-			t.Fatalf("mkdir rig .beads: %v", err)
-		}
-		if err := os.WriteFile(filepath.Join(rig, ".beads", "metadata.json"), []byte(`{}`), 0o644); err != nil {
-			t.Fatalf("write metadata.json: %v", err)
-		}
-		writeBackupStateForFreshness(t, rig, now.Add(-48*time.Hour).Format(time.RFC3339))
-
-		safe, reason := BulkDeleteSafe(city, nil, maxAge, now)
-		if safe {
-			t.Fatalf("nil config with a stale rig: want safe=false, got safe=true")
-		}
-		if !strings.Contains(reason, "ago") {
-			t.Fatalf("reason should describe the stale age, got %q", reason)
+	t.Run("a non-positive maxAge reads the scope as stale", func(t *testing.T) {
+		scope := t.TempDir()
+		writeBackupStateForFreshness(t, scope, now.Add(-time.Minute).Format(time.RFC3339))
+		if safe, _ := BulkDeleteSafe(scope, scope, 0, now); safe {
+			t.Fatalf("maxAge 0: want unsafe")
 		}
 	})
 }
@@ -592,8 +581,7 @@ func TestBackupFreshnessManagedDestination(t *testing.T) {
 			}
 
 			r := NewBdBackupFreshnessCheckForScopeRoots(cityPath, []string{scope}, maxAge, func() time.Time { return now }).Run(nil)
-			cfg := &config.City{Rigs: []config.Rig{{Name: "alpha", Path: scope}}}
-			safe, reason := BulkDeleteSafe(cityPath, cfg, maxAge, now)
+			safe, reason := BulkDeleteSafe(cityPath, scope, maxAge, now)
 
 			if tc.want == "" {
 				if r.Status != StatusOK {
