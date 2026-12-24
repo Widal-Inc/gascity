@@ -33,7 +33,19 @@ allowBuilds:
 # reach of any override. Drop the npm pin once openclaw pins npm >= 12.2.1.
 # @openclaw/imessage bundles its own zod 4.6.5 (bundleDependencies), which no
 # override can reach.
+# cross-spawn 7.1.1 fixes the Windows injection advisories GHSA-ghv9-86vm-4v8m,
+# GHSA-m6qr-m48x-3xhh and GHSA-w3gc-668g-rf8f (openclaw's tree resolves 7.0.6);
+# ws 8.23.4 fixes GHSA-37g9-w4hg-h9qr (8.22.0). Drop each once the tree resolves
+# a fixed release by itself.
+# tar 7.5.24 is a patch bump for the copy openclaw installs, and fixes one of the
+# 22 advisories on 7.5.22. The other 21 need tar 8, a major with a changed API
+# that openclaw and npm import; they are accepted, dated and explained, in
+# .github/security-scan-allowlist.toml. npm 12.2.1 bundles its own 7.5.22, which
+# no override reaches.
 overrides:
   npm: 12.2.1
   undici: 8.12.4
   zod: 4.6.7
+  cross-spawn: 7.1.1
+  ws: 8.23.4
+  tar: 7.5.24
