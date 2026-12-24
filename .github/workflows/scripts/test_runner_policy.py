@@ -71,6 +71,34 @@ class RunnerPolicyTests(unittest.TestCase):
         self.assertEqual(runners["runner_macos"], "blacksmith-6vcpu-macos-15")
         self.assertEqual(runners["runner_windows"], "blacksmith-4vcpu-windows-2025")
 
+    def test_repository_outside_the_upstream_organisation_uses_github_hosted(self) -> None:
+        for event in ("pull_request", "push", "merge_group", "schedule"):
+            use_blacksmith, reason, runners = runner_policy.select_runners(
+                event,
+                "someone",
+                set(),
+                force_blacksmith=True,
+                owner_id="123456",
+            )
+
+            self.assertFalse(use_blacksmith)
+            self.assertIn("no Blacksmith", reason)
+            for name in ("runner_2vcpu", "runner_8vcpu", "runner_16vcpu", "runner_32vcpu"):
+                self.assertEqual(runners[name], "ubuntu-24.04")
+            self.assertEqual(runners["runner_macos"], "macos-15")
+            self.assertEqual(runners["runner_windows"], "windows-latest")
+
+    def test_upstream_owner_id_keeps_blacksmith(self) -> None:
+        use_blacksmith, _, runners = runner_policy.select_runners(
+            "pull_request",
+            "someone",
+            set(),
+            owner_id=runner_policy.UPSTREAM_OWNER_ID,
+        )
+
+        self.assertTrue(use_blacksmith)
+        self.assertEqual(runners["runner_2vcpu"], "blacksmith-2vcpu-ubuntu-2404")
+
 
 if __name__ == "__main__":
     unittest.main()

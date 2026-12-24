@@ -654,7 +654,14 @@ endpoints, credentials, timeouts, download and parallelism policy.
   fork, or a PR within it: `github.repository_owner` is not `gastownhall`)
   runs in mode `local`, executing on the runner without rbe-cache, so it
   never spends the farm's anonymous-cache budget; your PRs into gascity are
-  unaffected.
+  unaffected. Every Linux job of such a fork runs on the GitHub-hosted
+  `ubuntu-24.04` image, because a fork has no Blacksmith runners and a job
+  that asks for one waits for ever (workflows write
+  `github.repository_owner_id == '255961667' && 'blacksmith-…' || 'ubuntu-24.04'`;
+  `runner_policy.py` reads `GITHUB_REPOSITORY_OWNER_ID` the same way). The
+  image is pinned rather than `ubuntu-latest`, which moves to releases whose
+  libxml2 the pinned LLVM linker cannot load. Upstream's own runs are
+  unchanged.
 
 **Pre-push.** `.githooks/pre-push` runs the suite through
 `.githooks/lib/push-suite.sh` when a push changes Go sources. Mode by
