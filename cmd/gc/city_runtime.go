@@ -3677,14 +3677,21 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 	// healed-then-closed session under its post-heal/closed state) — MORE accurate
 	// than a store reload, which excludes closed history.
 	cr.recordReconcileTraceResults(trace, sessionBeads.OpenInfos(), recordPhase)
-	// Post-reconcile session snapshot feeds the wait-nudge dispatch; read it from
-	// the typed session store (controller-parity fix, identity today).
-	dispatchSessionBeads, err := loadSessionBeadSnapshot(sessStore.Store)
-	if err != nil {
-		fmt.Fprintf(cr.stderr, "%s: loading post-reconcile session snapshot: %v\n", cr.logPrefix, err) //nolint:errcheck
+	// Reconciliation folds its writes into this tick's snapshot. Dispatch needs
+	// open rows and rebuilt name indexes, while the trace retains closed results.
+	var dispatchSessionBeads *sessionBeadSnapshot
+	if bootReconcile {
+		// Startup keeps its post-reconcile census read.
+		var err error
+		dispatchSessionBeads, err = loadSessionBeadSnapshot(sessStore.Store)
+		if err != nil {
+			fmt.Fprintf(cr.stderr, "%s: loading post-reconcile session snapshot: %v\n", cr.logPrefix, err) //nolint:errcheck
+		}
+	} else {
+		dispatchSessionBeads = sessionBeads.openSnapshotForDispatch()
 	}
 	phaseStart = time.Now()
-	if err == nil {
+	if dispatchSessionBeads != nil && dispatchSessionBeads.LoadError() == nil {
 		if nudgeErr := dispatchReadyWaitNudgesWithSnapshot(cr.cityPath, cr.cfg, sessionpkg.NewStore(sessStore), cr.nudgesBeadStore(), time.Now(), dispatchSessionBeads); nudgeErr != nil {
 			fmt.Fprintf(cr.stderr, "%s: dispatching wait nudges: %v\n", cr.logPrefix, nudgeErr) //nolint:errcheck
 		}
@@ -3693,7 +3700,11 @@ func (cr *CityRuntime) beadReconcileTick(ctx context.Context, sw *SeatWork, resu
 	// Patrol-tick fallback for the supervisor nudge dispatcher: ensures
 	// queued items get delivered even if the wake socket missed the
 	// enqueue (process race during supervisor restart, listener crash).
-	cr.runNudgeDispatchTick(ctx, recordPhase)
+	if bootReconcile {
+		cr.runNudgeDispatchTick(ctx, recordPhase)
+	} else {
+		cr.runNudgeDispatchTick(ctx, recordPhase, dispatchSessionBeads)
+	}
 
 	// Idle recovery: re-nudge pool slots that are running but never claimed
 	// either their assigned/ready-routed trigger bead or the one ready graph-v2
@@ -3779,9 +3790,9 @@ func (cr *CityRuntime) runDetachedHandoffOrphansDelta(recordPhase func(TraceSite
 
 // runNudgeDispatchTick runs and records the supervisor nudge dispatcher's
 // patrol fallback, a maintenance step of beadReconcileTick.
-func (cr *CityRuntime) runNudgeDispatchTick(ctx context.Context, recordPhase func(TraceSiteCode, string, time.Time, map[string]any)) {
+func (cr *CityRuntime) runNudgeDispatchTick(ctx context.Context, recordPhase func(TraceSiteCode, string, time.Time, map[string]any), snapshots ...*sessionBeadSnapshot) {
 	phaseStart := time.Now()
-	cr.nudgeDispatchTick(ctx)
+	cr.nudgeDispatchTick(ctx, snapshots...)
 	recordPhase(TraceSiteControllerTickPhase, "bead_reconcile.nudge_dispatch_tick", phaseStart, nil)
 }
 
@@ -4365,7 +4376,9 @@ func parseRFC3339Metadata(v string) (time.Time, bool) {
 // from the main run loop on wake-socket signal and (belt-and-suspenders)
 // at the end of each patrol tick so a missed wake doesn't strand a queue
 // item past the patrol interval.
-func (cr *CityRuntime) nudgeDispatchTick(_ context.Context) {
+// A supplied snapshot shares the current reconcile tick's census. Standalone
+// wake dispatch, startup and v2 maintenance omit it and load their own census.
+func (cr *CityRuntime) nudgeDispatchTick(_ context.Context, snapshots ...*sessionBeadSnapshot) {
 	if !nudgeDispatcherIsSupervisor(cr.cfg) {
 		return
 	}
@@ -4376,8 +4389,14 @@ func (cr *CityRuntime) nudgeDispatchTick(_ context.Context) {
 	if store.Store == nil {
 		return
 	}
-	sessionBeads := cr.loadSessionBeadSnapshot()
-	if sessionBeads == nil {
+	var sessionBeads *sessionBeadSnapshot
+	if len(snapshots) > 0 {
+		sessionBeads = snapshots[0]
+	} else {
+		sessionBeads = cr.loadSessionBeadSnapshot()
+	}
+	// An unread census cannot establish that a nudge's fence owner is absent.
+	if sessionBeads == nil || sessionBeads.LoadError() != nil {
 		return
 	}
 	if _, err := dispatchAllQueuedNudges(cr.cityPath, cr.cfg, store.Store, cr.sessionsBeadStore().Store, cr.sp, sessionBeads, cr.stderr); err != nil {
@@ -4436,6 +4455,7 @@ func (cr *CityRuntime) controlDispatcherTick(ctx context.Context) {
 		cfgNames,
 		filteredCfg,
 		clock.Real{},
+		cr.rec,
 		cr.stderr,
 		true,
 		sessionBeads,
@@ -4635,7 +4655,7 @@ func (cr *CityRuntime) syncBeadsAndUpdateIndex(sw *SeatWork, desiredState map[st
 	store := cr.sessionsBeadStore()
 	cfgNames := configuredSessionNamesWithSnapshot(cr.cfg, cr.cityName, sessionBeads)
 	_, updated := syncSessionBeadsWithSnapshotAndRigStores(
-		cr.cityPath, store, sw, desiredState, cr.sp, cfgNames, cr.cfg, clock.Real{}, cr.stderr, cr.sessionDrains != nil, sessionBeads, recordPhase,
+		cr.cityPath, store, sw, desiredState, cr.sp, cfgNames, cr.cfg, clock.Real{}, cr.rec, cr.stderr, cr.sessionDrains != nil, sessionBeads, recordPhase,
 	)
 	return updated
 }
@@ -5518,7 +5538,7 @@ func (cr *CityRuntime) shutdown() {
 // bounded parallel) decides, and a probe that fails keeps the name (unknown
 // is not absent; the stop reports it as unknown). That holds only where the
 // provider reports a failed probe (runtime.LivenessObserverWithError); on
-// one that does not (ssh, herdr), or an exec pack that is not v2-ready
+// one that does not, or an exec pack that is not v2-ready
 // (whose error-bearing read is its bool read with a nil error), a failed
 // probe reads as not running, and the row is passed over like a stopped
 // one. A session recorded creating is skipped: it is its start's to finish

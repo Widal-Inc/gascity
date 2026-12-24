@@ -30,6 +30,9 @@ import (
 // raw ops they replace.
 type workAssignment struct {
 	store beads.WorkStore
+	// record is metadata every release through this value also writes on the
+	// bead it gives back (withRecord); nil for every other caller.
+	record map[string]string
 }
 
 // workAssignmentForStore wraps a resolved WORK store as the typed assignment
@@ -196,6 +199,21 @@ func (w workAssignment) ReleaseDetachedWorkBead(item beads.Bead, runTargetFallba
 	return w.releaseWorkBead(item, runTargetFallback, true)
 }
 
+// withRecord is w whose releases also write record on each bead they give
+// back: the move record of a release that waited for its seat's stop
+// (ReleaseOpts.Record). The record names no routing key, so it rides
+// whichever write carries the release's metadata clear. Where the release is
+// one write (the revision-guarded update, the fenced write) the record lands
+// with it or not at all. Under the store's conditional release (tier 1) it
+// rides the second write, which is made only once the release has landed: a
+// bead that had moved on gets no record, and a second write that fails
+// leaves a released bead without one, which the returned error names and
+// nothing retries. A nil record is w as it was.
+func (w workAssignment) withRecord(record map[string]string) workAssignment {
+	w.record = record
+	return w
+}
+
 // releaseWorkBead is ReleaseWorkBead, clearing gc.detached in the same write
 // when clearDetached is set.
 func (w workAssignment) releaseWorkBead(item beads.Bead, runTargetFallback string, clearDetached bool) error {
@@ -206,6 +224,9 @@ func (w workAssignment) releaseWorkBead(item beads.Bead, runTargetFallback strin
 	metadata := clearedSessionAffinityMetadata()
 	if clearDetached {
 		metadata[beadmeta.DetachedMetadataKey] = ""
+	}
+	for key, value := range w.record {
+		metadata[key] = value
 	}
 	stampFallbackRoute := runTargetFallback != "" &&
 		strings.TrimSpace(item.Metadata[beadmeta.RunTargetMetadataKey]) == "" &&
@@ -471,34 +492,50 @@ func releaseWorkAssignmentIfCurrent(store beads.Store, item beads.Bead) (release
 }
 
 // liveWorkAssignmentAssigneeMatches reports whether a WORK bead still carries the
-// (status, assignee) pair a caller's earlier snapshot recorded. The pool path in
-// pool_session_name.go uses it as its pre-write staleness check; the work path
+// status, assignee and release-on-stop marker a caller's earlier snapshot
+// recorded. The pool path in pool_session_name.go uses it as its pre-write
+// staleness check; the work path
 // here fences its writes instead (releaseAssignmentFenced).
 //
-// It uses a LIVE list query, not Get, and that choice is load-bearing:
-// CachingStore.Get serves a clone straight from the in-memory cache for a bead
-// that is tracked and not dirty (internal/beads/caching_store_reads.go). A
-// cached read here would re-verify the caller's stale snapshot against an
-// equally stale cache and confirm it, which reproduces the exact clobber this
-// guard exists to prevent.
+// It uses a LIVE list query, not Get, and that choice is load-bearing: the
+// candidate came from a snapshot, and CachingStore.Get serves a clone straight
+// from the in-memory cache for a bead that is tracked and not dirty
+// (internal/beads/caching_store_reads.go). A cached read here would re-verify
+// the caller's stale snapshot against an equally stale cache and confirm it,
+// which reproduces the exact clobber this guard exists to prevent.
+//
+// It is a list, not a Get, for a second reason: bd omits parked rows (blocked,
+// deferred) from --status=open server side, while the reaper's candidate read
+// stays on the collapsed-status cache tier (gc-ft31x) that labels them "open".
+// A Get would see "open" for such a row and confirm it; the list drops it, so a
+// parked claim is never reported current.
+//
+// The list is scoped to the expected assignee. A whole-status list reads every
+// row of the status (~1.5 s for 9k rows) for each candidate on each tick, and
+// the answer only ever concerns this assignee's rows. An empty expected
+// assignee means no filter.
 //
 // expectedStatus must be the status the caller observed: if the bead has since
 // transitioned (a concurrent claim moved open→in_progress, or another release
 // moved in_progress→open) the snapshot's decision is no longer safe. A bead
 // absent from the live result no longer holds that status, so it is not current
 // and not an error.
+// A changed release-on-stop marker invalidates the prior release decision,
+// including on stores that cannot fence a metadata change by revision. The next
+// sweep judges the new marker against the claim's actual owner.
 //
 // A read failure returns the error rather than a verdict. Writing on an
 // unverified snapshot can destroy a live worker's claim, and reporting the write
 // as done when the read failed would let a caller close a session bead whose work
 // is still assigned to it.
-func liveWorkAssignmentAssigneeMatches(store beads.Store, id, expectedStatus, expectedAssignee string) (bool, error) {
+func liveWorkAssignmentAssigneeMatches(store beads.Store, id, expectedStatus, expectedAssignee, expectedReleaseOnStop string) (bool, error) {
 	id = strings.TrimSpace(id)
 	expectedStatus = strings.TrimSpace(expectedStatus)
 	if store == nil || id == "" || expectedStatus == "" {
 		return false, nil
 	}
 	work, err := store.List(beads.ListQuery{
+		Assignee: strings.TrimSpace(expectedAssignee),
 		Status:   expectedStatus,
 		Live:     true,
 		TierMode: beads.TierBoth,
@@ -510,7 +547,8 @@ func liveWorkAssignmentAssigneeMatches(store beads.Store, id, expectedStatus, ex
 		if wb.ID != id {
 			continue
 		}
-		return strings.TrimSpace(wb.Assignee) == strings.TrimSpace(expectedAssignee), nil
+		return strings.TrimSpace(wb.Assignee) == strings.TrimSpace(expectedAssignee) &&
+			strings.TrimSpace(wb.Metadata[beadmeta.ReleaseOnStopMetadataKey]) == strings.TrimSpace(expectedReleaseOnStop), nil
 	}
 	return false, nil
 }

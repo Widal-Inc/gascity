@@ -14,6 +14,7 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
+	"github.com/gastownhall/gascity/internal/config"
 	beadslib "github.com/steveyegge/beads"
 	"github.com/steveyegge/beads/issueops"
 )
@@ -40,6 +41,7 @@ type bdGuardLedger struct {
 	bead         beads.Bead
 	noGuards     bool
 	beforeUpdate func(*beads.Bead)
+	afterList    func(*beads.Bead)
 	updates      [][]string
 }
 
@@ -56,7 +58,12 @@ func (l *bdGuardLedger) run(_, name string, args ...string) ([]byte, error) {
 	case args[0] == "show":
 		return l.render()
 	case args[0] == "list":
-		return l.list(args[1:])
+		out, err := l.list(args[1:])
+		if err == nil && l.afterList != nil && slices.Contains(args, "--status=in_progress") {
+			l.afterList(&l.bead)
+			l.afterList = nil
+		}
+		return out, err
 	case args[0] == "query":
 		// The ephemeral-tier leg of a both-tier list: the row is durable.
 		return []byte(`[]`), nil
@@ -206,7 +213,7 @@ func TestReleaseOrphanedPoolAssignment_BdStoreGuardedRelease(t *testing.T) {
 			}
 			wb := ledger.row()
 
-			if !releaseOrphanedPoolAssignment(store, wb, false) {
+			if !releaseOrphanedPoolAssignment(store, wb, false, false) {
 				t.Fatalf("release = false, want the guarded release to land; bd updates %v", ledger.updates)
 			}
 			if len(ledger.updates) != 1 {
@@ -232,6 +239,56 @@ func TestReleaseOrphanedPoolAssignment_BdStoreGuardedRelease(t *testing.T) {
 	}
 }
 
+// A native bd without revision CAS cannot distinguish a live source's
+// new stop mark from the unmarked assignment the route-away sweep read.
+// Even an unmarked in-progress handoff must wait on that store. Once the source
+// is gone, the ordinary dead-assignee sweep can use the assignment fence.
+func TestReleaseOrphanedPoolAssignments_BdStoreRouteAwayRequiresRevision(t *testing.T) {
+	for _, markAfterList := range []bool{false, true} {
+		t.Run(fmt.Sprintf("late-mark=%t", markAfterList), func(t *testing.T) {
+			ledger := newBdGuardLedger("in_progress", "source-live", map[string]string{
+				beadmeta.ContinuationGroupMetadataKey: "grp-1",
+			})
+			store := beads.NewBdStoreWithPrefix(t.TempDir(), ledger.run, "bd")
+			cfg := testPoolReleaseConfig()
+			cfg.Agents = append(cfg.Agents, config.Agent{Name: "source", MinActiveSessions: intPtr(0), MaxActiveSessions: intPtr(2)})
+			source := beads.Bead{ID: "bd-source", Type: sessionBeadType, Status: "open", Metadata: map[string]string{
+				"session_name": "source-live", "template": "source", "agent_name": "source",
+				poolManagedMetadataKey: boolMetadata(true),
+			}}
+			wb, err := store.Get(ledger.row().ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if markAfterList {
+				ledger.afterList = func(b *beads.Bead) { b.Metadata[beadmeta.ReleaseOnStopMetadataKey] = source.ID }
+			}
+			released := releaseOrphanedPoolAssignments(store, beads.SessionStore{Store: store}, cfg, "",
+				sessionInfosFromBeads([]beads.Bead{source}), []beads.Bead{wb}, nil, nil, nil, nil, nil, nil)
+			if ledger.afterList != nil {
+				t.Fatal("fixture did not inject the stop marker after the live list")
+			}
+			wantMark := ""
+			if markAfterList {
+				wantMark = source.ID
+			}
+			got := ledger.row()
+			if len(released) != 0 || len(ledger.updates) != 0 || got.Status != "in_progress" || got.Assignee != "source-live" || got.Metadata[beadmeta.ReleaseOnStopMetadataKey] != wantMark {
+				t.Fatalf("released = %v, updates = %v, row = %+v, want retained claim", released, ledger.updates, got)
+			}
+			if !markAfterList {
+				if released := sweepOrphanedPoolRow(store, wb); len(released) != 1 {
+					t.Fatalf("dead source sweep released = %v, want ordinary guarded release", released)
+				}
+				got = ledger.row()
+				if got.Status != "open" || got.Assignee != "" || len(ledger.updates) != 1 {
+					t.Fatalf("dead source row = %+v, updates = %v, want one guarded release", got, ledger.updates)
+				}
+			}
+		})
+	}
+}
+
 // TestReleaseOrphanedPoolAssignment_BdStoreGuardLostToAClaim is the exit-13
 // path: a fresh worker claims the bead after the sweep's snapshot. bd checks
 // the guard against the claimed row, writes nothing and exits 13, and the
@@ -246,7 +303,7 @@ func TestReleaseOrphanedPoolAssignment_BdStoreGuardLostToAClaim(t *testing.T) {
 	restore := captureLogOutput(&buf)
 	defer restore()
 
-	if releaseOrphanedPoolAssignment(store, wb, false) {
+	if releaseOrphanedPoolAssignment(store, wb, false, false) {
 		t.Fatal("release = true after bd refused the guard")
 	}
 	got := ledger.row()
@@ -271,7 +328,7 @@ func TestReleaseOrphanedPoolAssignment_BdStoreWithoutGuardsRefuses(t *testing.T)
 	restore := captureLogOutput(&buf)
 	defer restore()
 
-	if releaseOrphanedPoolAssignment(store, wb, false) {
+	if releaseOrphanedPoolAssignment(store, wb, false, false) {
 		t.Fatal("release = true on a bd that can fence neither way")
 	}
 	got := ledger.row()
@@ -387,9 +444,11 @@ func TestReleaseOrphanedPoolAssignments_BdStoreKeepsStoreDeferredRow(t *testing.
 	if len(ledger.updates) != 0 {
 		t.Fatalf("bd updates = %v, want no write to a row bd records deferred", ledger.updates)
 	}
-	// The keep must come from the live raw-status re-read, not a failed one.
-	if strings.Contains(logs.String(), "validation failed") || !strings.Contains(logs.String(), "moved") {
-		t.Fatalf("log output = %q, want the row kept as moved by a successful live re-read", logs.String())
+	// The keep comes from the sweep's deferred-open skip (isDeferredOpenWork),
+	// which fires before any read and logs nothing; it must not be a failed
+	// live verification.
+	if strings.Contains(logs.String(), "validation failed") {
+		t.Fatalf("log output = %q, want the row skipped as deferred, not kept by a failed live re-read", logs.String())
 	}
 	got := ledger.row()
 	if got.Status != "deferred" || got.Assignee != "worker-dead" || got.DeferUntil == nil || !got.DeferUntil.Equal(elapsed) {
@@ -541,10 +600,11 @@ func (a nativeGuardApplier) ApplyBatch(_ context.Context, req issueops.ApplyBatc
 // TestReleaseOrphanedPoolAssignments_NativeStoreKeepsStoreDeferredRow is
 // issue #6207's release contract on the native door, the sibling of the bd
 // tests above. The census snapshots the folded "open", which keeps a row the
-// store records deferred, and the release loop re-reads it with a Live "open"
-// before it writes, which NativeDoltStore pushes to the reader role as bd's
-// raw open (#7809). The row is absent from that re-read, so its dead assignee
-// is kept and nothing is written; once the store wakes the row, the next sweep
+// store records deferred, and the release loop skips that marked open row
+// (isDeferredOpenWork) before any read. Were it not skipped, the Live "open"
+// re-read NativeDoltStore pushes to the reader role as bd's raw open (#7809)
+// would drop it too. Either way its dead assignee is kept and nothing is
+// written; once the store wakes the row, the next sweep
 // releases it.
 func TestReleaseOrphanedPoolAssignments_NativeStoreKeepsStoreDeferredRow(t *testing.T) {
 	elapsed := time.Now().UTC().Add(-6 * time.Hour).Truncate(time.Second)
@@ -582,9 +642,11 @@ func TestReleaseOrphanedPoolAssignments_NativeStoreKeepsStoreDeferredRow(t *test
 	if row, writes := storage.state(); writes != 0 || row.Status != beadslib.StatusDeferred || row.Assignee != "worker-dead" {
 		t.Fatalf("native writes = %d, row = status %q assignee %q; want no write to a row the store records deferred", writes, row.Status, row.Assignee)
 	}
-	// The keep must come from the live raw-status re-read, not a failed one.
-	if strings.Contains(logs.String(), "validation failed") || !strings.Contains(logs.String(), `kept "gc-7" of dead assignee "worker-dead": moved`) {
-		t.Fatalf("log output = %q, want the row kept as moved by a successful live re-read", logs.String())
+	// The keep comes from the sweep's deferred-open skip (isDeferredOpenWork),
+	// which fires before any read and logs nothing; it must not be a failed
+	// live verification.
+	if strings.Contains(logs.String(), "validation failed") {
+		t.Fatalf("log output = %q, want the row skipped as deferred, not kept by a failed live re-read", logs.String())
 	}
 
 	storage.wake()

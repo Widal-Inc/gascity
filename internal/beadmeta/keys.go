@@ -295,18 +295,34 @@ const (
 	PerDispatchModelMetadataKey         = "gc.per_dispatch_model"
 	RalphStepIDMetadataKey              = "gc.ralph_step_id"
 	ReasoningMetadataKey                = "gc.reasoning"
-	RequiredArtifactMetadataKey         = "gc.required_artifact"
-	RequiredArtifactsMetadataKey        = "gc.required_artifacts"
-	ReviewGateMetadataKey               = "gc.review_gate"
-	RetryAttemptMetadataKey             = "gc.retry_attempt" // see attempt.go
-	RetryCountMetadataKey               = "gc.retry_count"
-	RetryFromMetadataKey                = "gc.retry_from"
-	RetrySessionRecycledMetadataKey     = "gc.retry_session_recycled"
-	RetryStateMetadataKey               = "gc.retry_state"
-	RigRootMetadataKey                  = "gc.rig_root"
-	RootBeadIDMetadataKey               = "gc.root_bead_id"
-	RootSettleFailedAtMetadataKey       = "gc.root_settle_failed_at"
-	RootSettleFailedMetadataKey         = "gc.root_settle_failed"
+	// ReleaseOnStopMetadataKey, on a claimed work bead, names the session
+	// (its bead ID) whose drain-ack gave the claim up while its runtime
+	// still ran. The claim stays in_progress and assigned to that session,
+	// so no other session can take it, until the reconciler confirms the
+	// runtime stopped: the legacy reconciler's drain-ack finalize, or the v2
+	// reconciler's stop effect, then releases the claim under the drain-ack
+	// release's own rule (a claim the seat started since is kept) and
+	// records the move: ReleasedFromMetadataKey (the session's bead ID) and
+	// ReleasedAtMetadataKey (RFC3339, UTC). The mark names its seat, not
+	// the work: on a bead assigned to anyone else it means nothing, and
+	// every release clears it (SessionAffinityMetadataKeys). The two record
+	// keys are for people and tools: no dispatch path reads them, and they
+	// stay on the bead until the next such release overwrites them.
+	ReleaseOnStopMetadataKey        = "gc.release_on_stop"
+	ReleasedAtMetadataKey           = "gc.released_at"
+	ReleasedFromMetadataKey         = "gc.released_from"
+	RequiredArtifactMetadataKey     = "gc.required_artifact"
+	RequiredArtifactsMetadataKey    = "gc.required_artifacts"
+	ReviewGateMetadataKey           = "gc.review_gate"
+	RetryAttemptMetadataKey         = "gc.retry_attempt" // see attempt.go
+	RetryCountMetadataKey           = "gc.retry_count"
+	RetryFromMetadataKey            = "gc.retry_from"
+	RetrySessionRecycledMetadataKey = "gc.retry_session_recycled"
+	RetryStateMetadataKey           = "gc.retry_state"
+	RigRootMetadataKey              = "gc.rig_root"
+	RootBeadIDMetadataKey           = "gc.root_bead_id"
+	RootSettleFailedAtMetadataKey   = "gc.root_settle_failed_at"
+	RootSettleFailedMetadataKey     = "gc.root_settle_failed"
 	// RootStoreRefMetadataKey records the SCOPE a graph tree runs in:
 	// city:<name> or rig:<name>. It is never a location. On a split city every
 	// graph bead lives in the city binding whatever its scope (the S4
@@ -315,15 +331,19 @@ const (
 	RootStoreRefMetadataKey          = "gc.root_store_ref"
 	RouteQuarantineMetadataKey       = "gc.route_recovery_quarantined"
 	RouteQuarantineReasonMetadataKey = "gc.route_recovery_quarantine_reason"
-	RoutedToMetadataKey              = "gc.routed_to"
-	RunTargetMetadataKey             = "gc.run_target"
-	RuntimeVarsMetadataKey           = "gc.graphv2_vars.v1"
-	ScopeKindMetadataKey             = "gc.scope_kind"
-	ScopeNameMetadataKey             = "gc.scope_name"
-	ScopeRefMetadataKey              = "gc.scope_ref"
-	ScopeRoleMetadataKey             = "gc.scope_role"
-	SessionAffinityMetadataKey       = "gc.session_affinity"
-	SessionIDMetadataKey             = "gc.session_id"
+	// RoutedAtMetadataKey records WHEN gc.routed_to was last stamped by a handoff,
+	// so a route-away release can require the route to have settled before it
+	// treats a live owning session as the stale source (sr-wz8.3).
+	RoutedAtMetadataKey        = "gc.routed_at"
+	RoutedToMetadataKey        = "gc.routed_to"
+	RunTargetMetadataKey       = "gc.run_target"
+	RuntimeVarsMetadataKey     = "gc.graphv2_vars.v1"
+	ScopeKindMetadataKey       = "gc.scope_kind"
+	ScopeNameMetadataKey       = "gc.scope_name"
+	ScopeRefMetadataKey        = "gc.scope_ref"
+	ScopeRoleMetadataKey       = "gc.scope_role"
+	SessionAffinityMetadataKey = "gc.session_affinity"
+	SessionIDMetadataKey       = "gc.session_id"
 	// StrandedMetadataKey ("true"), StrandedSessionMetadataKey (the closed
 	// session's bead ID) and StrandedAssigneeMetadataKey (the claim's assignee
 	// when it was kept) mark a claim a close kept because no lane serves it
@@ -571,10 +591,10 @@ const (
 	// for itself, and the two lanes must not clobber each other's value.
 	//
 	// A stale stamp is dangerous for the same reason a stale session-affinity
-	// key is (see SessionAffinityMetadataKeys): a session that has released its
-	// work would otherwise keep naming a bead it no longer owns, and the next
-	// step to ask `gc hook current` would close somebody else's bead. Every path
-	// that takes work off a session clears it.
+	// key is (see SessionAffinityMetadataKeys): a step that asks `gc hook
+	// current` would close a bead the session no longer owns. gc clears it on
+	// every path by which gc takes work off a session; a hand-off through bd
+	// clears nothing, so its ownership readers check it against the bead.
 	CurrentClaimBeadIDMetadataKey = "current_claim_bead_id"
 )
 
@@ -773,6 +793,9 @@ var KnownMetadataKeys = []string{
 	PerDispatchModelMetadataKey,
 	RalphStepIDMetadataKey,
 	ReasoningMetadataKey,
+	ReleaseOnStopMetadataKey,
+	ReleasedAtMetadataKey,
+	ReleasedFromMetadataKey,
 	RequiredArtifactMetadataKey,
 	RequiredArtifactsMetadataKey,
 	ReviewGateMetadataKey,
@@ -788,6 +811,7 @@ var KnownMetadataKeys = []string{
 	RootStoreRefMetadataKey,
 	RouteQuarantineMetadataKey,
 	RouteQuarantineReasonMetadataKey,
+	RoutedAtMetadataKey,
 	RoutedToMetadataKey,
 	RunTargetMetadataKey,
 	RuntimeVarsMetadataKey,
@@ -901,4 +925,5 @@ var SessionAffinityMetadataKeys = []string{
 	StrandedMetadataKey,
 	StrandedSessionMetadataKey,
 	StrandedAssigneeMetadataKey,
+	ReleaseOnStopMetadataKey,
 }

@@ -37,6 +37,9 @@ type effectPass struct {
 // effectReads are the city work legs, every leg read-only.
 type effectReads struct {
 	legs WorkLegs
+	// sessionRows reads authoritative session rows, bypassing the census
+	// cache for held-claim releases after a confirmed provider stop.
+	sessionRows beads.LiveReader
 	// city and rigs are the sessions store and the rig stores, read-only,
 	// which the start effect's prepare reads (template overrides, the task
 	// work dir, the claimed-work probe); the live work read uses legs, and
@@ -72,6 +75,7 @@ func newEffectPass(w *World, a *allocDecision) *effectPass {
 	}
 	if w.SessionsStore != nil {
 		p.reads.city = readOnlyStore{blindWriteRefusingStore{inner: w.SessionsStore}}
+		p.reads.sessionRows = beads.LiveFor(w.SessionsStore)
 		p.held.episode = startupHealthRecord{store: w.SessionsStore}
 		p.held.retire = retiredCleanup{store: w.SessionsStore}
 	}

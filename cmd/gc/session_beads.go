@@ -20,6 +20,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/clock"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/extmsg"
 	"github.com/gastownhall/gascity/internal/hostboot"
 	"github.com/gastownhall/gascity/internal/pidutil"
@@ -747,6 +748,7 @@ func retireDuplicateConfiguredNamedSessionBeads(
 	bySessionName map[string]beads.Bead,
 	indexBySessionName map[string]int,
 	now time.Time,
+	rec events.Recorder,
 	stderr io.Writer,
 ) []beads.Bead {
 	if store == nil || cfg == nil {
@@ -785,7 +787,7 @@ func retireDuplicateConfiguredNamedSessionBeads(
 			b := openBeads[idx]
 			oldSessionName := strings.TrimSpace(b.Metadata["session_name"])
 			if oldSessionName != "" && oldSessionName != winnerSessionName &&
-				!stopRuntimeBeforeSessionBeadMutation(cityPath, store, sp, cfg, b, "duplicate named session", stderr) {
+				!stopRuntimeBeforeSessionBeadMutation(cityPath, store, sp, cfg, b, "duplicate named session", rec, stderr) {
 				continue
 			}
 			batch := session.CellInto(b.ID, b.Metadata, session.ActorController, session.DispEvent{Kind: session.EvRetire}, now, session.RetireNamedSessionPatch(now, "duplicate-repair", identity))
@@ -841,6 +843,7 @@ func retireDuplicateConfiguredNamedSessionRows(
 	cityName string,
 	rows []session.ReconcileSession,
 	now time.Time,
+	rec events.Recorder,
 	stderr io.Writer,
 ) []session.ReconcileSession {
 	if store == nil || cfg == nil {
@@ -880,7 +883,7 @@ func retireDuplicateConfiguredNamedSessionRows(
 			info := rows[idx].Info
 			oldSessionName := strings.TrimSpace(info.SessionNameMetadata)
 			if oldSessionName != "" && oldSessionName != winnerSessionName &&
-				!stopRuntimeBeforeSessionBeadMutationInfo(cityPath, store, sp, cfg, info, "duplicate named session", stderr) {
+				!stopRuntimeBeforeSessionBeadMutationInfo(cityPath, store, sp, cfg, info, "duplicate named session", rec, stderr) {
 				continue
 			}
 			batch := session.CellIntoInfo(info, session.ActorController, session.DispEvent{Kind: session.EvRetire}, now, session.RetireNamedSessionPatch(now, "duplicate-repair", identity))
@@ -957,12 +960,13 @@ func retireRemovedConfiguredNamedSessionBead(
 	sp runtime.Provider,
 	b beads.Bead,
 	now time.Time,
+	rec events.Recorder,
 	stderr io.Writer,
 ) bool {
 	if store == nil {
 		return false
 	}
-	if !stopRuntimeBeforeSessionBeadMutation(cityPath, store, sp, nil, b, "removed named session", stderr) {
+	if !stopRuntimeBeforeSessionBeadMutation(cityPath, store, sp, nil, b, "removed named session", rec, stderr) {
 		return false
 	}
 	batch := session.CellInto(b.ID, b.Metadata, session.ActorController, session.DispEvent{Kind: session.EvRetire}, now, session.RetireNamedSessionPatch(now, "removed-configured-named-session", namedSessionIdentity(b)))
@@ -1335,11 +1339,51 @@ func unclaimWorkAssignedToRetiredSessionBeadVia(
 // when the seat holds a claim the release keeps as started: it releases
 // nothing and returns those claims' IDs. The check is the pass's own read,
 // under its budget: one scan, one deadline.
+//
+// It gives the claims back at once, which is right only for a seat whose
+// runtime is known to be gone. `gc runtime drain-ack` never asks for it: under
+// either reconciler the ack is what asks for a seat that still runs to be
+// stopped, so the command runs holdDrainAckClaimsForStop instead. The tests
+// that pin the release itself are what run this form.
 func releaseDrainAckClaims(legs WorkLegs, sessionBead beads.Bead, refuseStarted bool, budget time.Duration, stderr io.Writer) []string {
+	return drainAckClaims(legs, sessionBead, refuseStarted, false, budget, stderr)
+}
+
+// holdDrainAckClaimsForStop is releaseDrainAckClaims for a seat whose runtime
+// still runs when it acks, which is every seat that acks its own drain: the
+// ack only asks the controller to stop it. The claims the release would give
+// back are not released. Each keeps its status and assignee and is marked
+// gc.release_on_stop with the session's ID, so no other session can claim it
+// while the seat is alive, with the work's files in its box or a turn still
+// writing them. The reconciler gives them back once the runtime is confirmed
+// stopped (releaseHeldForStop: the legacy finalize, and the v2 stop effect's
+// releaseHeldClaims), and a stop that never lands keeps them on the seat: the
+// wedge the drain-ack escalation reports. The refusal with refuseStarted is
+// unchanged, and so is what the pass leaves alone.
+//
+// The earlier order released first, on the seat's word that it held nothing.
+// That word says a claim was never started, not that the seat is gone: on a
+// remote runtime whose stop kept failing, a second session claimed the work
+// minutes later while the first still ran and still held its files.
+func holdDrainAckClaimsForStop(legs WorkLegs, sessionBead beads.Bead, refuseStarted bool, budget time.Duration, stderr io.Writer) []string {
+	return drainAckClaims(legs, sessionBead, refuseStarted, true, budget, stderr)
+}
+
+// drainAckClaims is the drain-ack pass over sessionBead's in_progress claims:
+// the release (releaseDrainAckClaims), or with hold the mark that defers it
+// to the seat's confirmed stop (holdDrainAckClaimsForStop).
+func drainAckClaims(legs WorkLegs, sessionBead beads.Bead, refuseStarted, hold bool, budget time.Duration, stderr io.Writer) []string {
 	if stderr == nil {
 		stderr = io.Discard
 	}
 	spent := func() {
+		if hold {
+			// A claim the pass did not reach carries no mark, so the finalize
+			// keeps it on the stopped seat, as it keeps any work an ack did not
+			// give up.
+			fmt.Fprintf(stderr, "session beads: held-claim pass for draining session %s ran out of its %s budget; the claims it did not reach stay on the seat\n", sessionBead.ID, budget) //nolint:errcheck
+			return
+		}
 		fmt.Fprintf(stderr, "session beads: held-claim release for draining session %s ran out of its %s budget; remaining legs are left to the dead-assignee sweep\n", sessionBead.ID, budget) //nolint:errcheck
 	}
 	if budget <= 0 {
@@ -1348,11 +1392,19 @@ func releaseDrainAckClaims(legs WorkLegs, sessionBead beads.Bead, refuseStarted 
 	}
 	scope := releaseScopeOwn(sessionBead)
 	sw := seatWorkFor(legs, scope)
-	out, err := ReleaseClaims(sw, scope, releaseSeatOfBead(sessionBead), releaseDrainAck, ReleaseOpts{Deadline: time.Now().Add(budget), RefuseStarted: refuseStarted})
+	opts := ReleaseOpts{Deadline: time.Now().Add(budget), RefuseStarted: refuseStarted}
+	if hold {
+		opts.HoldFor = sessionBead.ID
+	}
+	report := logRelease
+	if hold {
+		report = logHeldForStop
+	}
+	out, err := ReleaseClaims(sw, scope, releaseSeatOfBead(sessionBead), releaseDrainAck, opts)
 	if out.Refused {
 		// The refusal releases nothing, but a leg read that failed alongside
 		// it is still a fault worth naming.
-		logRelease(stderr, "draining", sessionBead.ID, out, err)
+		report(stderr, "draining", sessionBead.ID, out, err)
 		held := make([]string, 0, len(out.Kept))
 		for _, c := range out.Kept {
 			held = append(held, c.bead.ID)
@@ -1362,7 +1414,14 @@ func releaseDrainAckClaims(legs WorkLegs, sessionBead beads.Bead, refuseStarted 
 	if slices.ContainsFunc(out.Failed, func(c seatWorkHit) bool { return out.Why[c.bead.ID] == failedBudget }) {
 		spent()
 	}
-	logRelease(stderr, "draining", sessionBead.ID, out, err)
+	report(stderr, "draining", sessionBead.ID, out, err)
+	if len(out.Held) > 0 {
+		ids := make([]string, 0, len(out.Held))
+		for _, c := range out.Held {
+			ids = append(ids, c.bead.ID)
+		}
+		fmt.Fprintf(stderr, "session beads: draining session %s keeps %s assigned until its runtime has stopped; the controller releases it then\n", sessionBead.ID, strings.Join(ids, ", ")) //nolint:errcheck
+	}
 	return nil
 }
 
@@ -1375,6 +1434,26 @@ func logRelease(stderr io.Writer, kind, sessionID string, out ReleaseOutcome, er
 	for _, c := range out.Failed {
 		fmt.Fprintf(stderr, "session beads: releasing claim %s held by %s session %s: %s\n", c.bead.ID, kind, sessionID, out.Why[c.bead.ID]) //nolint:errcheck
 	}
+	logUnserved(stderr, kind, sessionID, out)
+}
+
+// logHeldForStop is logRelease for the pass that holds a seat's claims for
+// its stop (ReleaseOpts.HoldFor). That pass releases nothing, so what it
+// could not do is not a release that failed: a claim it could not mark stays
+// on the seat as it was claimed, through the stop and after it, like any work
+// an ack did not give up.
+func logHeldForStop(stderr io.Writer, kind, sessionID string, out ReleaseOutcome, err error) {
+	if err != nil {
+		fmt.Fprintf(stderr, "session beads: reading the claims %s session %s gives up at its stop: %v\n", kind, sessionID, err) //nolint:errcheck
+	}
+	for _, c := range out.Failed {
+		fmt.Fprintf(stderr, "session beads: claim %s is not marked for release at the stop of %s session %s and stays on the seat: %s\n", c.bead.ID, kind, sessionID, out.Why[c.bead.ID]) //nolint:errcheck
+	}
+	logUnserved(stderr, kind, sessionID, out)
+}
+
+// logUnserved reports the claims a pass kept because no lane serves them.
+func logUnserved(stderr io.Writer, kind, sessionID string, out ReleaseOutcome) {
 	for _, c := range out.Unserved() {
 		fmt.Fprintf(stderr, "session beads: %s session %s keeps claim %s: no lane serves route %q\n", kind, sessionID, c.id, c.route) //nolint:errcheck
 	}
@@ -1859,6 +1938,7 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 	configuredNames map[string]bool,
 	cfg *config.City,
 	clk clock.Clock,
+	rec events.Recorder,
 	stderr io.Writer,
 	skipClose bool,
 	sessionBeads *sessionBeadSnapshot,
@@ -2049,7 +2129,7 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 			openBeads[i].Status = "closed"
 		}
 		openBeads = retireDuplicateConfiguredNamedSessionBeads(
-			cityPath, store, sw, sp, cfg, cityName, openBeads, bySessionName, indexBySessionName, now, stderr,
+			cityPath, store, sw, sp, cfg, cityName, openBeads, bySessionName, indexBySessionName, now, rec, stderr,
 		)
 	}
 
@@ -2670,7 +2750,7 @@ func syncSessionBeadsWithSnapshotAndRigStores(
 						}
 						fmt.Fprintf(stderr, "session beads: keeping %s: named identity %q matches %d configured named sessions (%s)\n", b.ID, identity, len(candidates), strings.Join(names, ", ")) //nolint:errcheck
 					} else {
-						if retireRemovedConfiguredNamedSessionBead(cityPath, store, sw, sp, b, now, stderr) {
+						if retireRemovedConfiguredNamedSessionBead(cityPath, store, sw, sp, b, now, rec, stderr) {
 							if idx, ok := indexBySessionName[sn]; ok {
 								openBeads[idx].Status = "open"
 								if openBeads[idx].Metadata == nil {
@@ -4235,6 +4315,23 @@ func closeSeatIfRuntimeStopped(store beads.Store, sw *SeatWork, sp runtime.Provi
 	return closeSeat(store, sw, info, why, now, stderr)
 }
 
+// recordSessionBeadStop records the stop of a live runtime that a session-bead
+// retire or close just killed, so `gc events` shows the session going down. It
+// runs only on the path where the runtime was running and is now confirmed
+// stopped; a nil rec records nothing.
+func recordSessionBeadStop(rec events.Recorder, beadID, sessionName, reason string) {
+	if rec == nil {
+		return
+	}
+	rec.Record(events.Event{
+		Type:      events.SessionStopped,
+		Actor:     "gc",
+		Subject:   sessionName,
+		Message:   fmt.Sprintf("stopped live session before retiring its bead: %s", reason),
+		SessionID: beadID,
+	})
+}
+
 func stopRuntimeBeforeSessionBeadMutation(
 	cityPath string,
 	store beads.Store,
@@ -4242,6 +4339,7 @@ func stopRuntimeBeforeSessionBeadMutation(
 	cfg *config.City,
 	b beads.Bead,
 	reason string,
+	rec events.Recorder,
 	stderr io.Writer,
 ) bool {
 	if stderr == nil {
@@ -4262,6 +4360,7 @@ func stopRuntimeBeforeSessionBeadMutation(
 		fmt.Fprintf(stderr, "session beads: stopping %s %q (bead %s): still running after stop\n", reason, sessionName, b.ID) //nolint:errcheck
 		return false
 	}
+	recordSessionBeadStop(rec, b.ID, sessionName, reason)
 	return true
 }
 
@@ -4276,6 +4375,7 @@ func stopRuntimeBeforeSessionBeadMutationInfo(
 	cfg *config.City,
 	info session.Info,
 	reason string,
+	rec events.Recorder,
 	stderr io.Writer,
 ) bool {
 	if stderr == nil {
@@ -4296,6 +4396,7 @@ func stopRuntimeBeforeSessionBeadMutationInfo(
 		fmt.Fprintf(stderr, "session beads: stopping %s %q (bead %s): still running after stop\n", reason, sessionName, info.ID) //nolint:errcheck
 		return false
 	}
+	recordSessionBeadStop(rec, info.ID, sessionName, reason)
 	return true
 }
 

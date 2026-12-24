@@ -3,7 +3,7 @@
 # client (4-8 vCPU) that checks out, merges the PR head
 # onto the run's base commit (.github/actions/fresh-merge), attaches rbe-west
 # with .github/actions/setup-bazel (a byte copy of beads' composite: modes
-# remote, fork-ro, fork-rw, cache, local) and runs one bazel command with
+# remote, fork-ro, fork-rw, cache, local) and runs the lane command with
 # --config=ci. The rbe job decides the mode once per run; for fork and
 # Dependabot PRs rbe-west's mint decides.
 #
@@ -23,6 +23,9 @@
 #   - the rbe job's lane list (event and mode) decides which lanes start;
 #     every mode starts unit and acceptance, so the gate never passes a run
 #     that tested nothing (an empty lane list fails it);
+#   - fork-local unit jobs split //... at //cmd/... and each compare
+#     their configured targets and test results with a full analysis.
+#     The gate requires both jobs to report the same reference digest.
 #   - integration-packages runs every package's `//go:build integration`
 #     tests and GC_FAST_UNIT=0 process tests outside //test/integration
 #     (//test:integration_packages, tools/bazel/integration_suite.py) and
@@ -76,8 +79,8 @@
 #     mode local: lanes execute on the runner with no rbe-cache lookups and
 #     no probes. The id, not the name, so an org rename never flips
 #     upstream into fork mode. Every job that runs in mode local runs on
-#     ubuntu-latest there (a fork has no Blacksmith: its jobs would queue
-#     for a day and never start), Blacksmith only in gastownhall;
+#     GitHub-hosted Ubuntu (24.04 in the pinned fork, latest elsewhere).
+#     Blacksmith is available only in gastownhall;
 #     Fork PRs into gascity are unaffected (their runs have github.repository
 #     gastownhall/gascity), as is a contributor's own --config=fork-cache;
 #   - a fork run mints at most 4 rbe-fork certificates, one per lane:
@@ -157,8 +160,8 @@ jobs:
   rbe:
     name: execution mode
     # Blacksmith in gastownhall only; a fork repository's own CI has none
-    # (mode local, ubuntu-latest: the header).
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    # (mode local, GitHub-hosted Ubuntu: the header).
+    runs-on: ${{ github.repository_id == '1447495258' && 'ubuntu-24.04' || github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -329,6 +332,7 @@ jobs:
           MODE: ${{ steps.decide.outputs.mode }}
           FRESH: ${{ inputs.fresh-test-results }}
           SPLIT_STRICT_PATHS: ${{ steps.splitpaths.outputs.touched }}
+          FORK_REPO: ${{ github.repository_id == '1447495258' }}
         run: |
           set -euo pipefail
           case "$MODE" in remote|fork-ro|fork-rw|cache|local) ;; *) echo "::error::mode '$MODE'"; exit 1 ;; esac
@@ -383,7 +387,15 @@ jobs:
           # fork pool too (mode fork-ro, instance oss-fork, loopback only):
           # `gc init` no longer clones gascity-packs (#7005), and no
           # integration_packages target needs the network.
-          lanes="$unit,$acceptance,$packages,$smoke"
+          # Fork-local execution only. Keep all default target patterns, including
+          # non-test build actions. Dependencies may be built in both jobs.
+          if [ "${FORK_REPO:-false}/$MODE" = true/local ]; then
+            unit='{"lane":"unit","cmd":"test --config=ci --keep_going'"$fresh"' -- //cmd/..."}'
+            rest='{"lane":"unit-rest","cmd":"test --config=ci --keep_going'"$fresh"' -- //... -//cmd/..."}'
+            lanes="$unit,$rest,$acceptance,$packages,$smoke"
+          else
+            lanes="$unit,$acceptance,$packages,$smoke"
+          fi
           # Dispatches and the nightly schedule only (rbe-ci-cost-latency-
           # study.md recommendation 5): evidence-only until G3, so paying its
           # wall time on every push to main bought nothing; bazel-nightly.yml
@@ -498,13 +510,17 @@ jobs:
     # measurements per lane (ga-vnycm2.8, seeded runner cache) took 34-58 s
     # on 2 vCPU, 23-34 s on 4 and 15-19 s on 8. Unit and acceptance are the
     # critical lanes (ga-vnycm2.12). A fork repository's own CI (mode local)
-    # has no Blacksmith: ubuntu-latest.
-    runs-on: ${{ github.repository_owner_id != '255961667' && 'ubuntu-latest' || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}
+    # has no Blacksmith and uses GitHub-hosted Ubuntu.
+    runs-on: ${{ github.repository_id == '1447495258' && 'ubuntu-24.04' || github.repository_owner_id != '255961667' && 'ubuntu-latest' || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}
     timeout-minutes: 90
     permissions:
       contents: read
       issues: read # worker-env drift issues (tools/rbe/worker-env-drift)
+    outputs:
+      unit_digest: ${{ steps.partition.outputs.unit_digest }}
+      rest_digest: ${{ steps.partition.outputs.rest_digest }}
     strategy:
+      max-parallel: ${{ github.repository_id == '1447495258' && needs.rbe.outputs.mode == 'local' && 2 || 256 }}
       fail-fast: false
       # Entries {lane, cmd, evidence-only?} from the rbe job's Lanes step.
       matrix:
@@ -522,7 +538,7 @@ jobs:
       # worker-env (tools/rbe/worker-env-drift): rbe-west's schedulers match
       # the worker-env pin exactly, and pool workers serve the default
       # branch's pin only. A change that moves the pin can't run remotely
-      # before it merges: the bazel run is skipped (pin-moved) and the
+      # before it merges: the remote run is skipped (pin-moved) and the
       # worker-host job measures this Blacksmith host against the new
       # manifest instead, as it does for any change to the worker host
       # (measure). A remote run on a pin with an open drift issue fails here
@@ -569,9 +585,11 @@ jobs:
       # remedy nor leave the PR untested, so the lane falls back to mode
       # cache (the read-only fork cache, executing here) as the rbe job would
       # have chosen with the mint closed.
+      # The hosted fork executes here, independent of the pool pin. Keep
+      # setup and the test step below under the same condition.
       - name: Set up Bazel
         id: bazel
-        if: steps.worker-env.outputs.pin-moved != 'true'
+        if: steps.worker-env.outputs.pin-moved != 'true' || (github.repository_id == '1447495258' && (needs.rbe.outputs.mode == 'local' || needs.rbe.outputs.mode == 'cache'))
         continue-on-error: ${{ startsWith(needs.rbe.outputs.mode, 'fork-') }}
         uses: ./.github/actions/setup-bazel
         env:
@@ -726,7 +744,7 @@ jobs:
       # values the ci-analytics extractor reads and redacts, never the farm.
       - name: bazel ${{ matrix.cmd }}
         id: test
-        if: steps.worker-env.outputs.pin-moved != 'true'
+        if: steps.worker-env.outputs.pin-moved != 'true' || (github.repository_id == '1447495258' && (needs.rbe.outputs.mode == 'local' || needs.rbe.outputs.mode == 'cache'))
         env:
           CMD: ${{ matrix.cmd }}
           MODE: ${{ needs.rbe.outputs.mode }}
@@ -737,17 +755,27 @@ jobs:
           read -r -a args <<<"$CMD"
           rc=0
           start=$(date +%s)
-          bazel "${args[@]}" \
+          # Transport flags must precede the -- that introduces negative patterns.
+          args=("${args[0]}" \
             --profile="$RUNNER_TEMP/bazel-profile.json" \
             --build_event_json_file="$RUNNER_TEMP/bazel-bep.json" \
             --execution_log_compact_file="$RUNNER_TEMP/bazel-exec.log.zst" \
-            --experimental_build_event_upload_strategy=local || rc=$?
+            --experimental_build_event_upload_strategy=local "${args[@]:1}")
+          bazel "${args[@]}" || rc=$?
           echo "bazel / $LANE: exit $rc, $(( $(date +%s) - start ))s wall, mode $MODE" | tee -a "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ] && [ "$EVIDENCE_ONLY" = true ]; then
             echo "::warning title=$LANE is evidence-only::bazel exited $rc; not gating (integration until G3)"
             exit 0
           fi
           exit "$rc"
+
+      - name: Verify unit partition against the full wildcard
+        id: partition
+        if: github.repository_id == '1447495258' && needs.rbe.outputs.mode == 'local' && (matrix.lane == 'unit' || matrix.lane == 'unit-rest') && steps.test.outcome == 'success'
+        env:
+          LANE: ${{ matrix.lane }}
+          FRESH: ${{ inputs.fresh-test-results }}
+        run: python3 .github/workflows/scripts/unit_partition.py
 
       # The split-strict lane's own verdicts, kept apart from its test
       # failures: every shard's test.log ends with a RATCHET and a TESTS line
@@ -1118,7 +1146,7 @@ jobs:
     name: bazel / split-strict alert
     needs: [rbe, lane]
     if: ${{ !cancelled() && github.event_name == 'schedule' && needs.rbe.result == 'success' }}
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_id == '1447495258' && 'ubuntu-24.04' || github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       actions: read # this run's jobs, for the split-strict lane's conclusion
@@ -1175,7 +1203,7 @@ jobs:
     name: bazel / realtime alert
     needs: [rbe, lane]
     if: ${{ !cancelled() && github.event_name == 'schedule' && needs.rbe.result == 'success' }}
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_id == '1447495258' && 'ubuntu-24.04' || github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 5
     permissions:
       actions: read # this run's jobs, for the realtime lanes' conclusions; the last green nightly
@@ -1339,7 +1367,7 @@ jobs:
     name: bazel / test cache report
     needs: [rbe, lane]
     if: always() && needs.rbe.result == 'success' && needs.rbe.outputs.lanes != '[]'
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_id == '1447495258' && 'ubuntu-24.04' || github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -1375,6 +1403,7 @@ jobs:
           go run ./scripts/bazel-bep-summary.go --context "$context/$MODE" --allow-missing \
             --json-out "$dir/summary.json" \
             unit="$dir/bazel-bep-unit-$ATTEMPT/bazel-bep.json" \
+            unit-rest="$dir/bazel-bep-unit-rest-$ATTEMPT/bazel-bep.json" \
             acceptance="$dir/bazel-bep-acceptance-$ATTEMPT/bazel-bep.json" \
             integration-packages="$dir/bazel-bep-integration-packages-$ATTEMPT/bazel-bep.json" \
             integration-smoke="$dir/bazel-bep-integration-smoke-$ATTEMPT/bazel-bep.json" \
@@ -1394,6 +1423,7 @@ jobs:
           dir="$RUNNER_TEMP/bazel-bep"
           go run ./scripts/shard-budget.go \
             "$dir/bazel-bep-unit-${{ github.run_attempt }}/bazel-bep.json" \
+            "$dir/bazel-bep-unit-rest-${{ github.run_attempt }}/bazel-bep.json" \
             "$dir/bazel-bep-acceptance-${{ github.run_attempt }}/bazel-bep.json" \
             "$dir/bazel-bep-integration-packages-${{ github.run_attempt }}/bazel-bep.json" \
             "$dir/bazel-bep-integration-smoke-${{ github.run_attempt }}/bazel-bep.json" \
@@ -1419,11 +1449,19 @@ jobs:
   # above. As the go-test arm's coverage (preflight-unit-cover-*):
   # instrumented builds are their own configuration, so this is a separate
   # job, and its first run on a cold cache compiles the world under coverage.
+  # That cold run follows every Go SDK or worker-env bump (each re-keys every
+  # action, and no other job builds this configuration), so the client gets
+  # 8 vCPU, as the unit lane that runs the same //... graph does: Bazel admits
+  # one remote action build or input upload per client processor at a time
+  # (--experimental_throttle_remote_action_building). On 2 vCPU the cold run
+  # needed about 100 minutes and was canceled at the 90-minute budget after
+  # every such bump, 2026-10-09 to 2026-12-15, while the farm's workers sat
+  # idle (ga-8pswprou; TestBazelMultiLaneCoverageRunsOnEightVCPU).
   coverage:
     name: bazel / coverage
     needs: rbe
     if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.rbe.outputs.mode == 'remote'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 90
     permissions:
       contents: read
@@ -1571,7 +1609,7 @@ jobs:
   sync-check:
     name: BUILD files in sync
     needs: rbe
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_id == '1447495258' && 'ubuntu-24.04' || github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 15
     permissions:
       contents: read
@@ -1646,7 +1684,7 @@ jobs:
   worker-host:
     name: rbe worker host
     needs: rbe
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_id == '1447495258' && 'ubuntu-24.04' || github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 25
     permissions:
       contents: read
@@ -1784,7 +1822,7 @@ jobs:
     name: bazel test (side-by-side)
     needs: [rbe, lane, sync-check, worker-host]
     if: always()
-    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
+    runs-on: ${{ github.repository_id == '1447495258' && 'ubuntu-24.04' || github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - name: Evaluate
@@ -1796,6 +1834,10 @@ jobs:
           LANES: ${{ needs.lane.result }}
           SYNC: ${{ needs.sync-check.result }}
           WORKER_HOST: ${{ needs.worker-host.result }}
+          FORK_REPO: ${{ github.repository_id == '1447495258' }}
+          FRESH: ${{ inputs.fresh-test-results }}
+          UNIT_DIGEST: ${{ needs.lane.outputs.unit_digest }}
+          REST_DIGEST: ${{ needs.lane.outputs.rest_digest }}
         run: |
           echo "event=$EVENT mode=$MODE rbe=$RBE lanes=$LANES sync=$SYNC worker-host=$WORKER_HOST"
           [ "$RBE" = success ] || exit 1
@@ -1804,5 +1846,32 @@ jobs:
           if [ -z "$LANE_LIST" ] || [ "$LANE_LIST" = '[]' ]; then
             echo "::error title=bazel ran no lanes::mode $MODE started no lane for this $EVENT run; nothing was tested"
             exit 1
+          fi
+          if [ "${FORK_REPO:-false}/$MODE" = true/local ]; then
+            # An absent, repeated, filtered, or evidence-only required partition
+            # must fail even if the remaining matrix jobs succeeded.
+            python3 - <<'PYGATE' || exit 1
+          import json, os, re
+          digest = os.environ["UNIT_DIGEST"]
+          if not re.fullmatch("[0-9a-f]{64}", digest) or digest != os.environ["REST_DIGEST"]:
+              raise SystemExit("missing or conflicting unit coverage evidence")
+          fresh = " --config=fresh" if os.environ.get("FRESH") == "true" else ""
+          expected = [
+              {"lane": "unit", "cmd": "test --config=ci --keep_going" + fresh + " -- //cmd/..."},
+              {"lane": "unit-rest", "cmd": "test --config=ci --keep_going" + fresh + " -- //... -//cmd/..."},
+              {"lane": "acceptance", "cmd": "test --config=ci --config=acceptance --keep_going //test/acceptance:acceptance_test //test/acceptance:acceptance_solo_tests" + fresh},
+              {"lane": "integration-packages", "cmd": "test --config=ci --config=integration-packages --keep_going //test:integration_packages" + fresh},
+              {"lane": "integration-smoke", "cmd": "test --config=ci --config=integration --keep_going //test/integration:integration_smoke_test" + fresh},
+          ]
+          if os.environ["EVENT"] in ("workflow_dispatch", "schedule"):
+              expected.append({"lane": "integration", "cmd": "test --config=ci --config=integration --keep_going //test/integration:integration_test" + fresh, "evidence-only": True})
+          if os.environ["EVENT"] in ("workflow_dispatch", "schedule") or (fresh and os.environ["EVENT"] not in ("pull_request", "merge_group")):
+              expected.extend([
+                  {"lane": "acceptance-realtime", "cmd": "test --config=ci --config=acceptance --keep_going //test/acceptance:acceptance_realtime_tests" + fresh},
+                  {"lane": "integration-packages-realtime", "cmd": "test --config=ci --config=integration-packages --keep_going //test/conversationlane:conversationlane_realtime_tests" + fresh},
+              ])
+          if json.loads(os.environ["LANE_LIST"]) != expected:
+              raise SystemExit("fork-local lane coverage differs from required partition plan")
+          PYGATE
           fi
           [ "$LANES" = success ]

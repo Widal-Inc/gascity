@@ -8,6 +8,14 @@ import (
 	"testing"
 )
 
+func TestWorkerInferenceCodexSetup(t *testing.T) {
+	cmd := testCommand("python3", filepath.Join(repoRoot(t), "scripts", "worker_inference_setup_test.py"))
+	cmd.Env = append(os.Environ(), "PYTHONDONTWRITEBYTECODE=1")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Codex setup regression tests: %v\n%s", err, output)
+	}
+}
+
 func TestWorkerInferenceMakeTargetForwardsCursorAuthThroughSanitizedEnvironment(t *testing.T) {
 	makefile, err := os.ReadFile(filepath.Join(repoRoot(t), "Makefile"))
 	if err != nil {

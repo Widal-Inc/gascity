@@ -1501,8 +1501,7 @@ func certifyHookAdoption(bead beads.Bead, opts hookClaimOptions, ops hookClaimOp
 //
 // It only rewrites when RuntimeActor == Assignee, i.e. when the rewrite makes
 // the stored assignee equal the actor bd will check. Otherwise (no actor in the
-// environment, or an unaliased manual session whose actor is still its
-// session_name) the bead is adopted untouched, exactly as before.
+// environment) the bead is adopted untouched, exactly as before.
 //
 // A lost CAS means the bead changed hands between the readback and the write,
 // so it is not adopted.
@@ -4315,9 +4314,9 @@ func hookRuntimeDrainAck(stderr io.Writer) error {
 }
 
 // errDrainAckRefused is hookRuntimeDrainAck's error for a v2 drain-ack that
-// the session row refused: the incarnation check, which releases nothing, or
-// the row CAS after the held-claim release. Neither writes the row ack or the
-// env ack.
+// the session row refused: the incarnation check, which marks no claim, or
+// the row CAS after the claim pass. Neither writes the row ack or the env
+// ack.
 var errDrainAckRefused = errors.New("runtime drain-ack refused by the session row")
 
 // errHookDrainAckTolerated marks a refused drain-ack the drain may complete

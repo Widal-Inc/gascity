@@ -284,6 +284,20 @@ func isAlwaysIf(cond string) bool {
 	return cond == "always()" || cond == "${{ always() }}"
 }
 
+// canonicalRepoIf is the one repository condition that does not skip a
+// required producer: the checks are required only in gastownhall/gascity,
+// where it is always true. Widal's fork carries it on codeql.yml's
+// runner-policy job, so the advanced CodeQL workflow's four Analyze jobs skip
+// there while GitHub's default CodeQL setup scans the fork. The fork has no
+// required checks, so the skipped matrix legs block nothing. Any other
+// condition, or this one with another term, still counts as a skip.
+const canonicalRepoIf = "github.repository == 'gastownhall/gascity'"
+
+// isCanonicalRepoIf reports whether cond is canonicalRepoIf, bare or wrapped.
+func isCanonicalRepoIf(cond string) bool {
+	return cond == canonicalRepoIf || cond == "${{ "+canonicalRepoIf+" }}"
+}
+
 // ciUnionJob returns job id of wf. It fails the test when wf has no such
 // job, for example when a needs: entry names a job that does not exist.
 func ciUnionJob(t *testing.T, wf mqWorkflow, id string) mqJob {
@@ -324,7 +338,7 @@ func requiredProducerSkip(t *testing.T, wf mqWorkflow, id string) string {
 	switch {
 	case isAlwaysIf(producer.If):
 		return ""
-	case producer.If != "":
+	case producer.If != "" && !isCanonicalRepoIf(producer.If):
 		return fmt.Sprintf("has if %q", producer.If)
 	}
 	seen := map[string]bool{id: true}
@@ -339,7 +353,7 @@ func requiredProducerSkip(t *testing.T, wf mqWorkflow, id string) string {
 			switch {
 			case isAlwaysIf(needed.If):
 				continue
-			case needed.If != "":
+			case needed.If != "" && !isCanonicalRepoIf(needed.If):
 				return fmt.Sprintf("has no if, so it is skipped whenever job %s is, and job %s has if %q", need, need, needed.If)
 			}
 			if why := walk(needed); why != "" {
@@ -621,6 +635,36 @@ decide: {}
 gate:
   needs: decide
 `,
+		},
+		{
+			// Widal's fork carry on codeql.yml: true wherever the check is required.
+			name: "needed job runs only in the canonical repository",
+			jobs: `
+policy:
+  if: github.repository == 'gastownhall/gascity'
+gate:
+  needs: policy
+`,
+		},
+		{
+			name: "needed job excludes the canonical repository",
+			jobs: `
+policy:
+  if: github.repository != 'gastownhall/gascity'
+gate:
+  needs: policy
+`,
+			skip: true,
+		},
+		{
+			name: "canonical repository beside another term",
+			jobs: `
+policy:
+  if: github.repository == 'gastownhall/gascity' && github.event_name != 'merge_group'
+gate:
+  needs: policy
+`,
+			skip: true,
 		},
 		{
 			// ci.yml's check and ci-required: the fan-in runs and judges

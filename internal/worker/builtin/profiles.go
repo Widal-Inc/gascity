@@ -340,6 +340,10 @@ var builtinProviderSpecs = map[string]BuiltinProviderSpec{
 	"codex": {
 		DisplayName: "Codex CLI",
 		Command:     "codex",
+		// The tool executor must share the terminal's lifetime. A managed
+		// background server can continue a retired session's turn after its
+		// replacement has claimed the same working directory.
+		Args: []string{"--no-daemon"},
 		// OpenAI serving-env binding (Codex reads these for a custom endpoint +
 		// API key). Codex auth is the API key; no separate auth-token var.
 		UpstreamBaseURLEnv: "OPENAI_BASE_URL",

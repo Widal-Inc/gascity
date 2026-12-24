@@ -939,11 +939,10 @@ func finalizeDrainAckStoppedSession(
 	if store == nil || info.ID == "" {
 		return drainAckFinalizeResult{}
 	}
-	// Every decision read comes off the typed Info; the whole-bead raw-by-design
-	// helpers (sessionHasOpenAssignedWorkForReachableStore,
-	// closeSeat, recordDrainAckAssignedWorkEvent)
-	// take Info too, and the one genuine post-mutation re-read is the front-door
-	// Get NDI witness below. Callers pass the coherent infoByID[id].
+	// Lifecycle projection uses the caller's coherent snapshot Info. Held-claim
+	// release has its own authoritative session read after runtime confirmation;
+	// a claim read alone cannot observe a hook's later work-start CAS. The close
+	// gate and the post-mutation front-door witness below keep their own reads.
 	name := strings.TrimSpace(info.SessionNameMetadata)
 	if template == "" {
 		template = normalizedSessionTemplateInfo(info, cfg)
@@ -973,6 +972,17 @@ func finalizeDrainAckStoppedSession(
 			SessionID: info.ID,
 			Payload:   api.SessionLifecyclePayloadJSON(info.ID, template, "drain acknowledged"),
 		})
+	}
+	// Every caller reaches here on a runtime it observed stopped. That is what
+	// the claims this seat's own drain-ack gave up were held for
+	// (gc.release_on_stop): they go back now, each with its move recorded on
+	// the bead, before the close gate reads what the seat still holds.
+	fresh, releaseOK, releaseErr := stoppedClaimReleaseInfo(beads.LiveFor(store), info)
+	if releaseErr != nil {
+		fmt.Fprintf(stderr, "session reconciler: reading held-claim release evidence for %s: %v\n", info.ID, releaseErr) //nolint:errcheck // failed evidence keeps the claims assigned
+	}
+	if releaseOK {
+		releaseHeldForStop(sw, fresh, clk.Now().UTC(), stderr)
 	}
 	hasAssignedWork, assignedErr := sessionHasOpenAssignedWorkForReachableStoreForCloseGate(sw, info)
 	if assignedErr != nil {
@@ -1388,7 +1398,7 @@ func allDependenciesAliveForTemplate(
 	cityName string,
 	store beads.Store,
 ) bool {
-	return allDependenciesAliveForTemplateWithClock(template, cfg, desiredState, sp, cityName, store, clock.Real{})
+	return allDependenciesAliveForTemplateWithClock(template, cfg, desiredState, sp, cityName, store, clock.Real{}, newDependencyProbePass(context.Background(), "", io.Discard))
 }
 
 func allDependenciesAliveForTemplateWithClock(
@@ -1399,6 +1409,7 @@ func allDependenciesAliveForTemplateWithClock(
 	cityName string,
 	store beads.Store,
 	clk clock.Clock,
+	pass *dependencyProbePass,
 ) bool {
 	cfgAgent := findAgentByTemplate(cfg, template)
 	if cfgAgent == nil || len(cfgAgent.DependsOn) == 0 {
@@ -1409,7 +1420,7 @@ func allDependenciesAliveForTemplateWithClock(
 		if depCfg == nil {
 			continue // dependency not in config — skip
 		}
-		if !dependencyTemplateAlive(dep, cfg, desiredState, sp, cityName, store, clk) {
+		if !dependencyTemplateAlive(dep, cfg, desiredState, sp, cityName, store, clk, pass) {
 			return false
 		}
 	}
@@ -1427,7 +1438,7 @@ func allDependenciesAlive(
 	cityName string,
 	store beads.Store,
 ) bool {
-	return allDependenciesAliveForTemplateWithClock(normalizedSessionTemplate(session, cfg), cfg, desiredState, sp, cityName, store, clock.Real{})
+	return allDependenciesAliveForTemplateWithClock(normalizedSessionTemplate(session, cfg), cfg, desiredState, sp, cityName, store, clock.Real{}, newDependencyProbePass(context.Background(), "", io.Discard))
 }
 
 // pendingCreateSessionStillLeasedInfo reports whether a session bead's pending
@@ -2098,7 +2109,7 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 	// rows, returning the folded row set (retired losers carry their retire batch).
 	if cfg != nil {
 		rows = retireDuplicateConfiguredNamedSessionRows(
-			cityPath, store, sw, sp, cfg, cityName, rows, clk.Now().UTC(), stderr,
+			cityPath, store, sw, sp, cfg, cityName, rows, clk.Now().UTC(), rec, stderr,
 		)
 	}
 	recordPhase(TraceSiteSessionReconcileHealRetire, "session_reconcile.heal_and_retire_duplicates", phaseStart, map[string]any{
@@ -3745,6 +3756,15 @@ func reconcileSessionBeadsTracedWithNamedDemand(
 						fmt.Fprintf(stderr, "session reconciler: stopping restart-requested %s: %v\n", name, err) //nolint:errcheck
 						continue
 					}
+					// The kill is a fact whether or not the handoff below lands:
+					// record it here, before any later step can continue past it.
+					rec.Record(events.Event{
+						Type:      events.SessionStopped,
+						Actor:     "gc",
+						Subject:   tp.DisplayName(),
+						Message:   "restart requested: stopped live session",
+						SessionID: id,
+					})
 				}
 				if identity := namedSessionIdentityInfo(infoByID[id]); identity != "" {
 					if err := resetSessionCircuitBreakerState(store, id, identity, cb); err != nil {
@@ -7544,8 +7564,9 @@ func reachableClaimedWorkProbe(sw *SeatWork) claimedWorkProbe {
 // launch keeps the provider defaults. It never influences what the session
 // claims. Values are validated per key against the provider OptionsSchema;
 // invalid values are skipped. The two reads match different identity sets on
-// purpose: the session-store read uses taskWorkDirAssignees (including the bare
-// template and a transient pool-slot alias), the cross-leg probe the drain
+// purpose: the session-store read uses taskWorkDirAssignees (including a transient
+// pool-slot alias and the bare template, which a concrete pool session of a
+// named session's template leaves out), the cross-leg probe the drain
 // gates' sessionAssignmentIdentifiersForConfigInfo (excluding both). Keep the
 // session-store read first: the probe alone misses a claim held under those.
 func resolveDispatchOptionOverrides(candidate startCandidate, cityPath string, cfg *config.City, store beads.Store, rp *config.ResolvedProvider, sources dispatchOptionSources) map[string]string {

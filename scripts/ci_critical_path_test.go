@@ -41,8 +41,9 @@ type ciCriticalPathJob struct {
 }
 
 type ciCriticalPathJobStrategy struct {
-	FailFast *bool                   `yaml:"fail-fast"`
-	Matrix   ciCriticalPathJobMatrix `yaml:"matrix"`
+	MaxParallel string                  `yaml:"max-parallel"`
+	FailFast    *bool                   `yaml:"fail-fast"`
+	Matrix      ciCriticalPathJobMatrix `yaml:"matrix"`
 }
 
 type ciCriticalPathJobMatrix struct {
@@ -759,7 +760,7 @@ func TestCIWorkflowRunsNoBazelCoveredSuite(t *testing.T) {
 	ci := readCriticalPathWorkflow(t, "ci.yml")
 	for _, job := range []string{"credential-provider-windows", "windows-lane-test"} {
 		if runner := ci.Jobs[job].RunsOn; runner != "${{ needs.runner-policy.outputs.runner_windows }}" {
-			t.Errorf("%s runs-on = %q, want runner_policy.py's Blacksmith Windows runner", job, runner)
+			t.Errorf("%s runs-on = %q, want the policy's Windows runner", job, runner)
 		}
 	}
 }
@@ -1008,5 +1009,154 @@ func TestNotifyImageRebuildsRunsOnlyInCanonicalRepository(t *testing.T) {
 	}
 	if got, want := notify.If, "github.repository == 'gastownhall/gascity'"; got != want {
 		t.Fatalf("notify job if = %q, want %q", got, want)
+	}
+}
+
+// The advanced CodeQL workflow runs only in the canonical repository. Widal's
+// fork keeps GitHub's default CodeQL setup, which already scans it, and the
+// advanced workflow's SARIF upload is refused there while default setup is on.
+// The Analyze jobs need runner-policy, so its condition skips all four, and
+// they carry no condition of their own: a required check must always run.
+func TestCodeQLRunsOnlyInCanonicalRepository(t *testing.T) {
+	wf := readCriticalPathWorkflow(t, "codeql.yml")
+	policy, ok := wf.Jobs["runner-policy"]
+	if !ok {
+		t.Fatal("codeql workflow has no runner-policy job")
+	}
+	if got, want := policy.If, "github.repository == 'gastownhall/gascity'"; got != want {
+		t.Fatalf("runner-policy job if = %q, want %q", got, want)
+	}
+	analyze, ok := wf.Jobs["analyze"]
+	if !ok {
+		t.Fatal("codeql workflow has no analyze job")
+	}
+	if analyze.If != "" {
+		t.Fatalf("analyze job if = %q, want none (it skips through its runner-policy need)", analyze.If)
+	}
+	if !slices.Contains(analyze.Needs, "runner-policy") {
+		t.Fatal("analyze must need runner-policy to skip with it")
+	}
+}
+
+// The repository running the workflow selects runners, even for an external
+// PR or a reusable call. Only path filtering needs a checkout in this fork.
+const hostedForkID = "1447495258"
+
+// TestHostedForkRunnerPolicy checks bootstrap and downstream labels together.
+func TestHostedForkRunnerPolicy(t *testing.T) {
+	for _, file := range []string{
+		"ci.yml", "codeql.yml", "govulncheck.yml", "storeclass-baseline.yml",
+		"mac-regression.yml", "review-formulas.yml", "advisory-probes.yml", "k8s-kind-smoke.yml",
+	} {
+		t.Run(file, func(t *testing.T) {
+			wf := parseWorkflow(t, ".github/workflows/"+file)
+			id := "runner-policy"
+			if file == "advisory-probes.yml" || file == "k8s-kind-smoke.yml" {
+				id = "route"
+			}
+			job := wf.Jobs[id]
+			ctx := map[string]string{"github.repository_id": hostedForkID, "github.event_name": "pull_request"}
+			if got := interpolateGH(t, job.RunsOn, ctx); got != "ubuntu-24.04" {
+				t.Errorf("bootstrap runs on %q", got)
+			}
+			_, checkout := findStep(job, uses("actions/checkout"))
+			if checkout == nil || evalGHIf(t, checkout.If, ctx) != (id == "route") {
+				t.Fatal("only path filtering should require checkout in this fork")
+			}
+			_, policy := findStep(job, func(s ghStep) bool { return s.ID == "policy" })
+			if policy == nil || !evalGHIf(t, policy.If, ctx) {
+				t.Fatal("missing runner selection")
+			}
+			dir := t.TempDir()
+			output := filepath.Join(dir, "output")
+			log, err := runWorkflowStepScript(t, dir, policy.Run, map[string]string{
+				"GITHUB_REPOSITORY_ID": hostedForkID, "GITHUB_OUTPUT": output,
+				"FORCE_BLACKSMITH": "true", "CI_RUNNER": "self-hosted",
+			})
+			if err != nil {
+				t.Fatalf("fork policy requires checkout or failed: %v\n%s", err, log)
+			}
+			for key, want := range map[string]string{
+				"runner_2vcpu": "ubuntu-24.04", "runner_8vcpu": "ubuntu-24.04",
+				"runner_16vcpu": "ubuntu-24.04", "runner_32vcpu": "ubuntu-24.04",
+				"runner_windows": "windows-2025", "runner_macos": "macos-15", "use_blacksmith": "false",
+			} {
+				value, ok := readStepOutput(t, output, key)
+				if !ok || value != want {
+					t.Errorf("%s = %q, want %q", key, value, want)
+				}
+				ctx["steps.policy.outputs."+key] = value
+			}
+			for key, expr := range job.Outputs {
+				ctx["needs."+id+".outputs."+key] = interpolateGH(t, expr, ctx)
+			}
+			for name, downstream := range wf.Jobs {
+				if name == id {
+					continue
+				}
+				want := "ubuntu-24.04"
+				switch {
+				case file == "ci.yml" && (name == "windows-lane-test" || name == "credential-provider-windows"):
+					want = "windows-2025"
+				case file == "mac-regression.yml" && name != "gate" && name != "mac-regression-summary":
+					want = "macos-15"
+				}
+				if got := interpolateGH(t, downstream.RunsOn, ctx); got != want {
+					t.Errorf("%s runs on %q, want %q", name, got, want)
+				}
+			}
+			ctx["github.repository_id"] = "31337"
+			if !evalGHIf(t, checkout.If, ctx) || !strings.Contains(policy.Run, "python3 .github/workflows/scripts/runner_policy.py") {
+				t.Error("other repositories need the checked-out policy")
+			}
+			if got := interpolateGH(t, job.RunsOn, ctx); got != "blacksmith-2vcpu-ubuntu-2404" {
+				t.Errorf("other repository bootstrap runs on %q", got)
+			}
+		})
+	}
+}
+
+// TestHostedForkMacSmokeParallelism bounds runner requests without shrinking the suite.
+func TestHostedForkMacSmokeParallelism(t *testing.T) {
+	job := readCriticalPathWorkflow(t, "mac-regression.yml").Jobs["mac-cmd-gc-process"]
+	strategy := job.Strategy
+	if strategy.FailFast == nil || *strategy.FailFast {
+		t.Fatal("a failed process shard must not cancel its peers")
+	}
+	if !slices.Equal(strategy.Matrix.Shard, []int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}) {
+		t.Fatalf("unexpected process shards: %v", strategy.Matrix.Shard)
+	}
+	for _, tc := range []struct{ repo, event, full, want string }{
+		{hostedForkID, "pull_request", "false", "1"},
+		{hostedForkID, "pull_request", "true", "12"},
+		{hostedForkID, "workflow_dispatch", "false", "12"},
+		{"31337", "pull_request", "false", "12"},
+	} {
+		ctx := map[string]string{
+			"github.repository_id":        tc.repo,
+			"github.event_name":           tc.event,
+			"needs.gate.outputs.run_full": tc.full,
+		}
+		if got := interpolateGH(t, strategy.MaxParallel, ctx); got != tc.want {
+			t.Errorf("max-parallel for %v = %q, want %s", ctx, got, tc.want)
+		}
+	}
+}
+
+// TestHostedForkMacIntegrationCredentials keeps model credentials out of fork jobs.
+func TestHostedForkMacIntegrationCredentials(t *testing.T) {
+	wf := readCriticalPathWorkflow(t, "mac-regression.yml")
+	for name, job := range wf.Jobs {
+		if !strings.HasPrefix(name, "mac-integration-") {
+			continue
+		}
+		for _, key := range []string{"ANTHROPIC_AUTH_TOKEN", "OLLAMA_API_KEY"} {
+			for repo, want := range map[string]string{hostedForkID: "", "31337": "fixture"} {
+				ctx := map[string]string{"github.repository_id": repo, "secrets.OLLAMA_API_KEY": "fixture"}
+				if interpolateGH(t, job.Env[key], ctx) != want {
+					t.Errorf("%s %s: unexpected credential routing for repository %s", name, key, repo)
+				}
+			}
+		}
 	}
 }
