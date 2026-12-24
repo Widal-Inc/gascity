@@ -21,11 +21,17 @@
 #     such as osv-scanner's [[PackageOverrides]], would change nothing here,
 #     so the gate refuses it;
 #   - the source lock pins that package at that version;
-#   - every entry mirrors a documented waiver in .trivyignore.yaml with the
-#     same id, the same expiry date and a path naming the same release. The
-#     rationale lives there; the reason here is a one-line pointer. A risk is
-#     accepted once, in one reviewed place, and both scans stop accepting it
-#     on the same day.
+#   - every entry for the gc-mcp-mail Python lock mirrors a documented waiver
+#     in .trivyignore.yaml with the same id, the same expiry date and a path
+#     naming the same release. The rationale lives there; the reason here is a
+#     one-line pointer. A risk is accepted once, in one reviewed place, and
+#     both scans stop accepting it on the same day;
+#   - an entry for an npm or pnpm lock has no waiver to mirror, because no
+#     image installs those locks and the image scan never reports them. Its
+#     reason is the whole record: the advisory, the release that fixes it, and
+#     why no bump or override reaches that release now. The advisory is listed
+#     once for each lock that carries it (package-lock.json and its pnpm-lock.yaml
+#     translation), and the lock must pin that exact release.
 #
 # An entry stops accepting on its ignoreUntil date, the day Trivy stops
 # honoring the expired_at it mirrors, and the scheduled scan fails until the
@@ -83,3 +89,353 @@ source = ".github/requirements/mcp-agent-mail.txt"
 package = "gitpython"
 version = "3.1.62"
 reason = "GitPython 3.1.62 parse_actor_and_date CPU DoS; reachable, accepted 2026-11-01 for the shipped mcp-mail deployment only (.trivyignore.yaml)"
+
+# gc-mcp-mail Python lock: orjson 3.11.8, which no orjson release fixes yet
+# (3.13.0, the newest, is affected by both). Same 2027-01-07 horizon as the
+# .trivyignore.yaml waivers they mirror.
+
+[[IgnoredVulns]]
+id = "CVE-2026-111182"
+ignoreUntil = 2027-01-07
+source = ".github/requirements/mcp-agent-mail.txt"
+package = "orjson"
+version = "3.11.8"
+reason = "GHSA-8w9h-qcf8-jg86 (PYSEC-2026-4403), orjson 3.11.8 loads(): hash collisions can substitute one object key for another; no fixed release exists (.trivyignore.yaml)"
+
+[[IgnoredVulns]]
+id = "CVE-2026-120506"
+ignoreUntil = 2027-01-07
+source = ".github/requirements/mcp-agent-mail.txt"
+package = "orjson"
+version = "3.11.8"
+reason = "GHSA-x24x-6cph-g679 (PYSEC-2026-4406), orjson 3.11.8 dumps(): heap overflow when closing nested arrays; no fixed release exists (.trivyignore.yaml)"
+
+# contrib/openclaw-bridge/package-lock.json: domutils 3.2.2.
+[[IgnoredVulns]]
+id = "GHSA-42h4-gpjh-8xhf"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "domutils"
+version = "3.2.2"
+reason = "domutils 3.2.2 (fixed in 4.1.0): domutils: Many nodes from deeply nested or wide documents cause excessive CPU use in removeSubsets(). Accepted until expiry: the copy under linkedom's htmlparser2 10.1.0, which requires domutils ^3.2.2 and domhandler 5; the fix is in the domutils 4 line only, which that parser does not accept. openclaw's other domutils copy is raised to the fixed 4.1.x. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-67qx-9g9r-35qr"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "domutils"
+version = "3.2.2"
+reason = "domutils 3.2.2 (fixed in 4.1.0): domutils: Nested feed items multiply media objects in getFeed(). Accepted until expiry: the copy under linkedom's htmlparser2 10.1.0, which requires domutils ^3.2.2 and domhandler 5; the fix is in the domutils 4 line only, which that parser does not accept. openclaw's other domutils copy is raised to the fixed 4.1.x. Re-check at expiry against the then-current openclaw release."
+
+# contrib/openclaw-bridge/package-lock.json: tar 7.5.24.
+[[IgnoredVulns]]
+id = "GHSA-25mm-r35j-6hgm"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar UnpackSync never completes sync-stream extraction after any failing entry (PEND/UNPEND imbalance). Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-343g-5v7x-x325"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Uncapped linkpath drives quadratic getDirs in async path reservation causing uncatchable OOM DoS. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-3wwj-8j6r-q339"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Symlink containment bypass via chained symlinks lets tar.x() create links that resolve outside the extraction directory (regression since 7.5.5). Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-4pf9-5fpx-xmr6"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Symlink target escapes the extraction directory through an in-archive symlink chain. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-5qxq-cgm8-6j7r"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar async extract: deep symlink linkpath reaches quadratic getDirs, causing uncatchable heap-exhaustion DoS. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-6wwr-g865-f46r"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Nested symlink target can escape node-tar extraction root. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-72fp-85cc-g945"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar crashes the process with an uncaught exception on a 4-byte zstd magic header when the Node runtime lacks native zstd. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-7c32-79xj-j3jp"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.2): node-tar: A small archive exhausts memory or CPU through path-reservation bookkeeping. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-9239-v992-p74f"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Denial of service via unbounded memory allocation bypassing maxDecompressionRatio. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-98v3-7xjr-fg83"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar async extraction deadlocks permanently when an entry's linkpath is a hierarchical relative of its own path. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-9hmx-4f52-v64x"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Decompression within the ratio limit is buffered in memory without backpressure, and zero-size entries queue without bound. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-ffhw-4r4q-5cwv"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Global PAX extended header injects attacker-controlled linkpath into tar.Parser entries, bypassing strict-mode validation. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-gvrf-jx37-rjv5"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Symlink linkpath escape check is lexical: '..' after an in-archive symlink creates symlinks outside the extraction directory. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-hqgx-p3r3-2cfg"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: SymbolicLink extraction escapes the extraction directory on non-Windows hosts via a backslash separator differential. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-jmj2-9c5q-vw73"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Symlink linkpath containment bypass via entry paths ending in '/.'. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-mhqm-9wj8-w7r4"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Symlink containment bypass via nested symlink + '..' (lexical linkpath check). Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-mpg7-vg3p-wc3m"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Newline injection in PAX extended-header records enables entry-attribute forgery (path overwrite → npm postinstall RCE on Windows). Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-qv2w-fc3h-pm27"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Archive framing differential from PAX size still being applied to GNU/PAX meta entries via ReadEntry and related size/precedence inconsistencies. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-rgjp-p5j7-w36x"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar parses PAX extended headers by newline-splitting instead of length-delimiting, causing record dropping and forged-field injection. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-wpwg-r92p-fjjh"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Incomplete NUL-byte truncation in ustar, GNU, and PAX names causes name differentials and async crashes. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-xm6h-2993-3ch9"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/package-lock.json"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar PathReservations.getDirs() quadratic memory amplification via unbounded symlink linkpath depth — uncatchable OOM process kill. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+
+# contrib/openclaw-bridge/pnpm-lock.yaml: domutils 3.2.2.
+[[IgnoredVulns]]
+id = "GHSA-42h4-gpjh-8xhf"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "domutils"
+version = "3.2.2"
+reason = "domutils 3.2.2 (fixed in 4.1.0): domutils: Many nodes from deeply nested or wide documents cause excessive CPU use in removeSubsets(). Accepted until expiry: the copy under linkedom's htmlparser2 10.1.0, which requires domutils ^3.2.2 and domhandler 5; the fix is in the domutils 4 line only, which that parser does not accept. openclaw's other domutils copy is raised to the fixed 4.1.x. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-67qx-9g9r-35qr"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "domutils"
+version = "3.2.2"
+reason = "domutils 3.2.2 (fixed in 4.1.0): domutils: Nested feed items multiply media objects in getFeed(). Accepted until expiry: the copy under linkedom's htmlparser2 10.1.0, which requires domutils ^3.2.2 and domhandler 5; the fix is in the domutils 4 line only, which that parser does not accept. openclaw's other domutils copy is raised to the fixed 4.1.x. Re-check at expiry against the then-current openclaw release."
+
+# contrib/openclaw-bridge/pnpm-lock.yaml: tar 7.5.24.
+[[IgnoredVulns]]
+id = "GHSA-25mm-r35j-6hgm"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar UnpackSync never completes sync-stream extraction after any failing entry (PEND/UNPEND imbalance). Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-343g-5v7x-x325"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Uncapped linkpath drives quadratic getDirs in async path reservation causing uncatchable OOM DoS. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-3wwj-8j6r-q339"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Symlink containment bypass via chained symlinks lets tar.x() create links that resolve outside the extraction directory (regression since 7.5.5). Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-4pf9-5fpx-xmr6"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Symlink target escapes the extraction directory through an in-archive symlink chain. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-5qxq-cgm8-6j7r"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar async extract: deep symlink linkpath reaches quadratic getDirs, causing uncatchable heap-exhaustion DoS. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-6wwr-g865-f46r"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Nested symlink target can escape node-tar extraction root. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-72fp-85cc-g945"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar crashes the process with an uncaught exception on a 4-byte zstd magic header when the Node runtime lacks native zstd. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-7c32-79xj-j3jp"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.2): node-tar: A small archive exhausts memory or CPU through path-reservation bookkeeping. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-9239-v992-p74f"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Denial of service via unbounded memory allocation bypassing maxDecompressionRatio. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-98v3-7xjr-fg83"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar async extraction deadlocks permanently when an entry's linkpath is a hierarchical relative of its own path. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-9hmx-4f52-v64x"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Decompression within the ratio limit is buffered in memory without backpressure, and zero-size entries queue without bound. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-ffhw-4r4q-5cwv"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Global PAX extended header injects attacker-controlled linkpath into tar.Parser entries, bypassing strict-mode validation. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-gvrf-jx37-rjv5"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Symlink linkpath escape check is lexical: '..' after an in-archive symlink creates symlinks outside the extraction directory. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-hqgx-p3r3-2cfg"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: SymbolicLink extraction escapes the extraction directory on non-Windows hosts via a backslash separator differential. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-jmj2-9c5q-vw73"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Symlink linkpath containment bypass via entry paths ending in '/.'. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-mhqm-9wj8-w7r4"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Symlink containment bypass via nested symlink + '..' (lexical linkpath check). Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-mpg7-vg3p-wc3m"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Newline injection in PAX extended-header records enables entry-attribute forgery (path overwrite → npm postinstall RCE on Windows). Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-qv2w-fc3h-pm27"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Archive framing differential from PAX size still being applied to GNU/PAX meta entries via ReadEntry and related size/precedence inconsistencies. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-rgjp-p5j7-w36x"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar parses PAX extended headers by newline-splitting instead of length-delimiting, causing record dropping and forged-field injection. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-wpwg-r92p-fjjh"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar: Incomplete NUL-byte truncation in ustar, GNU, and PAX names causes name differentials and async crashes. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."
+[[IgnoredVulns]]
+id = "GHSA-xm6h-2993-3ch9"
+ignoreUntil = 2027-01-26
+source = "contrib/openclaw-bridge/pnpm-lock.yaml"
+package = "tar"
+version = "7.5.24"
+reason = "tar 7.5.24 (fixed in 8.0.0): node-tar PathReservations.getDirs() quadratic memory amplification via unbounded symlink linkpath depth — uncatchable OOM process kill. Accepted until expiry: required by openclaw and bundled inside npm 12.2.1, both on tar's 7.x API; tar 8 is a major release, so no override or patch bump reaches the fix. The bridge's own sources (bridge.mjs, telegram-bridge.mjs, lib/) do not import tar; whether openclaw's iMessage and Telegram connectors reach tar's extraction is not established. Re-check at expiry against the then-current openclaw release."

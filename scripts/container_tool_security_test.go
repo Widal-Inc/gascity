@@ -349,9 +349,11 @@ const mcpMailSitePackages = "usr/local/lib/python3.12/site-packages/"
 // reviewedMCPMailWaivers maps each Python-package waiver for the gc-mcp-mail
 // image to the distribution it covers. Every advisory is fixed only on the
 // lines TestMCPMailImageHoldsFilelockAndGitPythonOnSafeLines keeps the image
-// off. All but the deployment-scoped ones (mcpMailDeploymentScopedWaivers) are
-// unreachable from the image; each statement in .trivyignore.yaml gives the
-// reasoning.
+// off. All but the deployment-scoped ones (mcpMailDeploymentScopedWaivers) and
+// the orjson ones are unreachable from the image; each statement in
+// .trivyignore.yaml gives the reasoning. The orjson advisories have no fixed
+// release on any line, so they are accepted on a short horizon, not judged
+// unreachable.
 var reviewedMCPMailWaivers = map[string]string{
 	"CVE-2026-112940":     "filelock",  // GHSA-v4x8-3wr5-3wq8, ReadWriteLock only
 	"CVE-2026-114145":     "gitpython", // GHSA-83vg-56qc-22m7, submodule clone only
@@ -359,6 +361,8 @@ var reviewedMCPMailWaivers = map[string]string{
 	"GHSA-f9j4-qggq-h239": "gitpython", // Remote.pull only
 	"GHSA-w8jc-g24h-crhw": "gitpython", // Git.ls_remote, Repo.merge_base, IndexFile.move only
 	"GHSA-m64x-33q8-m5h7": "gitpython", // reachable; deployment-scoped, see below
+	"CVE-2026-111182":     "orjson",    // GHSA-8w9h-qcf8-jg86, loads() key collisions; no fixed release
+	"CVE-2026-120506":     "orjson",    // GHSA-x24x-6cph-g679, dumps() heap overflow; no fixed release
 }
 
 // mcpMailDeploymentPath is the shipped manifest that runs the gc-mcp-mail image.
