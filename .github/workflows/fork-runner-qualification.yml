@@ -1,0 +1,123 @@
+name: fork-runner-qualification
+
+# One-off qualification of Widal Inc's disposable fork runner (the factory's
+# deploy/ci-runner fork-up). It runs on the throwaway branch polecat/wgc-cam.6
+# only and is never merged: one job that takes the repository-scoped
+# just-in-time runner with the label widal-fork-linux, checks the host (cores,
+# memory, disk, user namespaces), installs Go and Dolt the way the fork lanes
+# do, runs the Dolt-using tests of internal/beads, then the whole Bazel unit
+# lane (test --config=ci //..., mode local) that hosted runners could not
+# finish. No secrets, read-only token.
+
+on:
+  push:
+    branches: ["polecat/wgc-cam.6"]
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    if: ${{ github.repository == 'Widal-Inc/gascity' }}
+    runs-on: [self-hosted, widal-fork-linux]
+    timeout-minutes: 120
+    env:
+      DOLT_VERSION: "2.6.0"
+      BD_VERSION: "v1.3.4"
+    steps:
+      - name: Host before the job
+        run: |
+          {
+            echo "### Host"
+            echo '```'
+            echo "date: $(date -u +%FT%TZ)"
+            echo "cpus: $(nproc)"
+            grep -E 'MemTotal|MemAvailable|SwapTotal' /proc/meminfo
+            df -h / /tmp "$HOME" 2>/dev/null
+            uname -r
+            . /etc/os-release && echo "$PRETTY_NAME"
+            echo "user: $(id)"
+            echo "sudo: $(sudo -n true && echo yes || echo no)"
+            echo "userns max: $(cat /proc/sys/user/max_user_namespaces 2>/dev/null || echo n/a)"
+            echo "apparmor userns restriction: $(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo n/a)"
+            echo "unshare -Urm: $(unshare -Urm sh -c 'echo ok' 2>&1)"
+            echo "unshare -Urmpn: $(unshare -Urmpn --fork sh -c 'echo ok' 2>&1)"
+            echo "docker: $(docker --version 2>&1)"
+            echo "git: $(git --version)"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Start the host sampler
+        run: |
+          out="$RUNNER_TEMP/host-samples.csv"
+          echo "epoch,mem_used_kib,root_used_kib,load1" > "$out"
+          nohup bash -c '
+            while true; do
+              used=$(awk "/MemTotal/{t=\$2} /MemAvailable/{a=\$2} END{print t-a}" /proc/meminfo)
+              root=$(df -k --output=used / | tail -1 | tr -d " ")
+              echo "$(date +%s),$used,$root,$(cut -d" " -f1 /proc/loadavg)" >> "'"$out"'"
+              sleep 10
+            done' >/dev/null 2>&1 &
+          echo $! > "$RUNNER_TEMP/host-sampler.pid"
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: ./.github/actions/setup-gascity-ubuntu
+        with:
+          dolt-version: ${{ env.DOLT_VERSION }}
+          bd-version: ${{ env.BD_VERSION }}
+          install-claude-cli: "false"
+      - name: Dolt smoke
+        run: |
+          dolt version
+          d=$(mktemp -d)
+          cd "$d"
+          dolt config --global --add user.name qualification
+          dolt config --global --add user.email qualification@example.invalid
+          dolt init
+          dolt sql -q "create table t (id int primary key); insert into t values (1); select * from t"
+      - name: Set up Bazel
+        uses: ./.github/actions/setup-bazel
+      - name: Restore the LLVM archive
+        uses: ./.github/actions/llvm-archive-cache
+      - name: Provide /usr/local/go and the Bazel test tmpdir
+        run: |
+          if [ ! -e /usr/local/go ]; then
+            sudo ln -s "$(go env GOROOT)" /usr/local/go
+          fi
+          mkdir -p /tmp/bt
+      - name: Dolt tests (bazel test //internal/beads/...)
+        run: |
+          set -o pipefail
+          start=$(date +%s)
+          rc=0
+          bazel test --config=ci --keep_going --test_output=errors //internal/beads/... || rc=$?
+          echo "dolt tests: exit $rc, $(( $(date +%s) - start ))s wall" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+      - name: Bazel unit lane (bazel test --config=ci //...)
+        run: |
+          set -o pipefail
+          start=$(date +%s)
+          rc=0
+          bazel test --config=ci --keep_going --test_output=errors \
+            --profile="$RUNNER_TEMP/bazel-profile.json" //... || rc=$?
+          echo "unit lane: exit $rc, $(( $(date +%s) - start ))s wall" | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+      - name: Bazel client heap and sandbox
+        if: always()
+        run: |
+          bazel info peak-heap-size max-heap-size 2>/dev/null | tr '\n' ' ' | tee -a "$GITHUB_STEP_SUMMARY" || true
+          echo | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -c 'linux-sandbox' "$RUNNER_TEMP/bazel-profile.json" 2>/dev/null | sed 's/^/profile lines naming linux-sandbox: /' | tee -a "$GITHUB_STEP_SUMMARY" || true
+      - name: Host after the job
+        if: always()
+        run: |
+          kill "$(cat "$RUNNER_TEMP/host-sampler.pid")" 2>/dev/null || true
+          {
+            echo "### Host peaks"
+            echo '```'
+            awk -F, 'NR>1{ if($2>m)m=$2; if($3>d)d=$3; if($4>l)l=$4; n++ } END{printf "samples %d\npeak memory used %.1f GiB\npeak root disk used %.1f GiB\npeak load1 %.1f\n", n, m/1048576, d/1048576, l}' "$RUNNER_TEMP/host-samples.csv"
+            df -h / | tail -1
+            echo "date: $(date -u +%FT%TZ)"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
