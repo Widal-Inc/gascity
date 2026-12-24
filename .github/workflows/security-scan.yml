@@ -67,7 +67,7 @@ env:
 jobs:
   runner-policy:
     name: Runner policy
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     outputs:
       runner_2vcpu: ${{ steps.policy.outputs.runner_2vcpu }}
       runner_8vcpu: ${{ steps.policy.outputs.runner_8vcpu }}
