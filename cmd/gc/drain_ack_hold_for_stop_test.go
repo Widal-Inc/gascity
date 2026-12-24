@@ -424,7 +424,7 @@ func TestDrainingRoutedAwayClaimWaitsForConfirmedStop(t *testing.T) {
 			e.tick()
 			got = e.bead(work.ID)
 			if got.Status != "open" || got.Assignee != "" || got.Metadata[beadmeta.ReleaseOnStopMetadataKey] != "" || got.Metadata[beadmeta.ReleasedFromMetadataKey] != e.seat.ID {
-				t.Fatalf("confirmed stop did not release and record the claim: %+v", got)
+				t.Fatalf("confirmed stop did not release and record the claim: %+v; journal:\n%s", got, e.out.String())
 			}
 			if _, servable := demandServableForTemplates(e.cfg, got, map[string]struct{}{target: {}}); !servable {
 				t.Fatal("the target pool received no demand after the stop")

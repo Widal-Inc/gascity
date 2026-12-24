@@ -1,7 +1,9 @@
 package main
 
 import (
+	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -86,12 +88,16 @@ func TestReleaseOrphanedPoolAssignments_ReleasesRoutedAwayFromLiveSourceSession(
 
 // stopMarkRaceStore simulates a revisionless list and injects a drain-ack
 // after the final live list or immediately before either kind of release CAS.
-// Disabling the revision writer leaves the assignment-only CAS available.
+// Disabling the revision writer leaves the assignment-only CAS available: the
+// store then models BdStore without --if-revision, which still has the
+// release verb and the guarded update (`bd update --if-status --if-assignee`).
 type stopMarkRaceStore struct {
 	*listWithoutRevisionStore
 	afterLiveList func()
 	beforeRelease func()
 }
+
+var _ beads.AssignmentGuardedUpdater = (*stopMarkRaceStore)(nil)
 
 func (s *stopMarkRaceStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 	rows, err := s.listWithoutRevisionStore.List(q)
@@ -106,6 +112,24 @@ func (s *stopMarkRaceStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 func (s *stopMarkRaceStore) UpdateIfMatch(id string, revision int64, opts beads.UpdateOpts) error {
 	s.injectBeforeRelease()
 	return s.MemStore.UpdateIfMatch(id, revision, opts)
+}
+
+// UpdateIfAssignment is bd's guarded update: the status and assignee fence and
+// the write are one call. A release that class wrappers keep from the
+// ReleaseIfCurrent verb lands through it, as it does on BdStore.
+func (s *stopMarkRaceStore) UpdateIfAssignment(id, expectedStatus, expectedAssignee string, opts beads.UpdateOpts) (bool, error) {
+	s.injectBeforeRelease()
+	current, err := s.MemStore.Get(id)
+	if errors.Is(err, beads.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if current.Status != expectedStatus || strings.TrimSpace(current.Assignee) != expectedAssignee {
+		return false, nil
+	}
+	return true, s.MemStore.Update(id, opts)
 }
 
 func (s *stopMarkRaceStore) ReleaseIfCurrent(id, assignee string) (bool, error) {
