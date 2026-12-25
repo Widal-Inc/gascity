@@ -99,16 +99,24 @@ tsc_bin.tsc_test(
 )
 
 # `npm test`: vitest run (jsdom) over src/**/*.test.{ts,tsx}.
+# Four workers, not vitest's default of about one per CPU: with fifteen
+# workers on sixteen CPUs 9 of 940 tests ran into vitest's 5 s limit and
+# workers failed to start; with four all pass in about the same wall time.
+# The tag tells Bazel to leave four CPUs to it.
 vitest_bin.vitest_test(
     name = "vitest_test",
     size = "medium",
-    args = ["run"],
+    args = [
+        "run",
+        "--maxWorkers=4",
+    ],
     chdir = package_name(),
     data = [
         "vitest.config.ts",
         ":app_srcs",
         ":node_modules",
     ],
+    tags = ["resources:cpu:4"],
 )
 
 # `npm run test:e2e`: the Playwright render smoke (e2e/) in Chromium against

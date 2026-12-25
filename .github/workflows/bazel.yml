@@ -736,14 +736,14 @@ jobs:
           # own single --test_timeout in .bazelrc. A command-line flag, not a
           # .bazelrc line: the setting belongs to this runner, not to the
           # lane everywhere. Twelve of the runner's sixteen CPUs for tests and
-          # the simulator steps (not the cache lookups): sixteen actions at
+          # the simulator steps (not the cache lookups): twelve actions at
           # once ran one simulation range in 474 s, six in 285 s and three in
           # 214 s (alone 180 s), and most of the red tests had missed short
           # waits under that load. Not fewer than twelve: workladder_test is
           # tagged resources:cpu:8, and with only six to hand out Bazel ran
           # each of its 36 parts alone and held everything else back (one
-          # action at a time, three CPUs used). Upstream's Blacksmith runners also report
-          # self-hosted, so the owner id (the same test as runs-on) keeps
+          # action at a time, three CPUs used). Upstream's Blacksmith runners
+          # also report self-hosted, so the owner id (the same test as runs-on) keeps
           # this to a fork's own runner.
           serial_retry=0
           if [ "${RUNNER_ENVIRONMENT:-}" = self-hosted ] && [ "$OWNER_ID" != 255961667 ] && [ "$LANE" = unit ]; then
