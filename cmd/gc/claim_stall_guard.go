@@ -36,9 +36,10 @@ package main
 //     within claimStallWindow, the first and the last at least
 //     claimStallMinSpan apart: one tick's burst of failed creates cannot trip
 //     a stall by itself, only failures that go on.
-//   - Hold: the template's default routed-work demand stops counting, so no
-//     seat is spawned for it, and agent.claims_stalled names the template, its
-//     provider and the hold's end for the operator (the core pack mails it).
+//   - Hold: the template's default routed-work demand stops counting, and its
+//     custom scale_check count drops by as much, so no seat is spawned for
+//     it, and agent.claims_stalled names the template, its provider and the
+//     hold's end for the operator (the core pack mails it).
 //     When the hold runs out, one probe seat is admitted: its bead counts,
 //     pass after pass, until a seat created since wakes, and the claim
 //     deadline then measures it. A probe that fails, or that has not woken
@@ -52,9 +53,14 @@ package main
 // count changes. It draws no conclusion about a provider: a pack that
 // classifies provider errors says so through provider-health.json. Its state is
 // in memory: a controller restart forgets it, and the guard re-learns after
-// claimStallTrip more seats fail. Like the claim-loop guard, it withholds only
-// default routed-work demand: a custom scale_check is a number with no beads
-// behind it. Named sessions and seats no demand spawned are never counted.
+// claimStallTrip more seats fail. Like the claim-loop guard, it withholds
+// default routed-work demand, the beads. A custom scale_check is a number with
+// no beads behind it, but it counts the same routed work, so the demand merge
+// cuts a held template's custom count by the rows the guard held back, never
+// below the rows it kept for the probe (withholdDemand, mergeCollectedDemand).
+// Without the cut, a pool with its own check kept spawning seats through the
+// hold, each with no work named, which the guard then could not count. Named
+// sessions and seats no demand spawned are never counted.
 
 import (
 	"bytes"
@@ -642,7 +648,7 @@ func (g *claimStallGuard) stalledEvent(template string, ep *claimStallEpisode, c
 		Ts:      claimStallLater(at, g.now()).UTC(),
 		Actor:   "controller",
 		Subject: template,
-		Message: fmt.Sprintf("Agent %s stopped claiming its work on %s: %s (since %s). No new seats are spawned for its routed work until %s, then one probe seat; a claim ends the stall (a custom scale_check count is not withheld).",
+		Message: fmt.Sprintf("Agent %s stopped claiming its work on %s: %s (since %s). No new seats are spawned for its routed work until %s, then one probe seat; a claim ends the stall (a custom scale_check count is cut by the work held back).",
 			template, claimStallProviderLabel(ep.provider), what, ep.since.UTC().Format(time.RFC3339), until.Format(time.RFC3339)),
 		Payload: payload,
 	}
@@ -743,6 +749,25 @@ func (g *claimStallGuard) withhold(counts map[string]int, demand map[string]scal
 		return counts, demand
 	}
 	return outCounts, outDemand
+}
+
+// withholdDemand is withhold, and the number of routed rows it held back of
+// each template's demand on this pass; nil when it held none. The demand merge
+// cuts a custom scale_check count by that number (collectedDemand.StallWithheld).
+func (g *claimStallGuard) withholdDemand(counts map[string]int, demand map[string]scaleCheckDemand) (map[string]int, map[string]scaleCheckDemand, map[string]int) {
+	outCounts, outDemand := g.withhold(counts, demand)
+	var held map[string]int
+	for name, entry := range demand {
+		n := len(entry.WorkBeadIDs) - len(outDemand[name].WorkBeadIDs)
+		if n <= 0 {
+			continue
+		}
+		if held == nil {
+			held = make(map[string]int)
+		}
+		held[name] = n
+	}
+	return outCounts, outDemand, held
 }
 
 // recordDemandLocked replaces the waiting work of every template this pass
