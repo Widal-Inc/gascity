@@ -1154,3 +1154,29 @@ func TestReleaseRunsInWidalFork(t *testing.T) {
 		}
 	}
 }
+
+// The advanced CodeQL workflow runs only in the canonical repository. Widal's
+// fork keeps GitHub's default CodeQL setup, which already scans it, and the
+// advanced workflow's SARIF upload is refused there while default setup is on.
+// The Analyze jobs need runner-policy, so its condition skips all four, and
+// they carry no condition of their own: a required check must always run.
+func TestCodeQLRunsOnlyInCanonicalRepository(t *testing.T) {
+	wf := readCriticalPathWorkflow(t, "codeql.yml")
+	policy, ok := wf.Jobs["runner-policy"]
+	if !ok {
+		t.Fatal("codeql workflow has no runner-policy job")
+	}
+	if got, want := policy.If, "github.repository == 'gastownhall/gascity'"; got != want {
+		t.Fatalf("runner-policy job if = %q, want %q", got, want)
+	}
+	analyze, ok := wf.Jobs["analyze"]
+	if !ok {
+		t.Fatal("codeql workflow has no analyze job")
+	}
+	if analyze.If != "" {
+		t.Fatalf("analyze job if = %q, want none (it skips through its runner-policy need)", analyze.If)
+	}
+	if !slices.Contains(analyze.Needs, "runner-policy") {
+		t.Fatal("analyze must need runner-policy to skip with it")
+	}
+}

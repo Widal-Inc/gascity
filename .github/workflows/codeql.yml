@@ -27,6 +27,11 @@ permissions:
 jobs:
   runner-policy:
     name: Runner policy
+    # The advanced workflow runs only in gastownhall/gascity. Widal's fork
+    # keeps GitHub's default CodeQL setup, which already scans it; this
+    # workflow's SARIF upload is refused there while default setup is on, so
+    # its four Analyze jobs, which need this one, skip instead of failing.
+    if: github.repository == 'gastownhall/gascity'
     runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     outputs:
       use_blacksmith: ${{ steps.policy.outputs.use_blacksmith }}
