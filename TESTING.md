@@ -675,8 +675,10 @@ endpoints, credentials, timeouts, download and parallelism policy.
   self-hosted too: the owner id tells them apart) it also passes
   `--test_timeout=180,900,2700,10800`, three times Bazel's default for each
   test size, since tests there share a loaded host (11 tests hit the 300 s
-  limit under load and passed alone), and `--local_resources=cpu=6` (a
-  simulator range took 474 s with twelve actions at once and 285 s with six),
+  limit under load and passed alone), and `--local_resources=cpu=12` (a
+  simulator range took 474 s with sixteen actions at once and 285 s with six;
+  twelve leaves room for a `resources:cpu:8` test such as `workladder_test`
+  and four other actions, where six ran everything else one action at a time),
   and skips the push-to-main `actions/cache` saves, whose upload from such a
   host is too slow. When Bazel exits 3 there (everything built, some tests
   failed), the step lists every first-pass failure in the step summary, runs
