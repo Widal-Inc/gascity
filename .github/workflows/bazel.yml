@@ -721,6 +721,7 @@ jobs:
           CMD: ${{ matrix.cmd }}
           MODE: ${{ needs.rbe.outputs.mode }}
           LANE: ${{ matrix.lane }}
+          OWNER_ID: ${{ github.repository_owner_id }}
           EVIDENCE_ONLY: ${{ matrix.evidence-only == true }}
         run: |
           set -o pipefail
@@ -734,8 +735,10 @@ jobs:
           # Bazel's defaults. Only the unit lane: the tagged lanes set their
           # own single --test_timeout in .bazelrc. A command-line flag, not a
           # .bazelrc line: the setting belongs to this runner, not to the
-          # lane everywhere.
-          if [ "${RUNNER_ENVIRONMENT:-}" = self-hosted ] && [ "$LANE" = unit ]; then
+          # lane everywhere. Upstream's Blacksmith runners also report
+          # self-hosted, so the owner id (the same test as runs-on) keeps
+          # this to a fork's own runner.
+          if [ "${RUNNER_ENVIRONMENT:-}" = self-hosted ] && [ "$OWNER_ID" != 255961667 ] && [ "$LANE" = unit ]; then
             args+=(--test_timeout=180,900,2700,10800)
           fi
           rc=0
@@ -1008,7 +1011,7 @@ jobs:
           [ -f "$LLVM_ARCHIVE_DIR/file" ] && fetched=true
           echo "fetched=$fetched" >> "$GITHUB_OUTPUT"
       - name: Save LLVM archive cache
-        if: always() && matrix.lane == 'unit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && runner.environment != 'self-hosted' && steps.llvm-fetched.outputs.fetched == 'true' && steps.llvm.outputs.cache-hit != 'true'
+        if: always() && matrix.lane == 'unit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && (github.repository_owner_id == '255961667' || runner.environment != 'self-hosted') && steps.llvm-fetched.outputs.fetched == 'true' && steps.llvm.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.llvm.outputs.path }}
@@ -1022,7 +1025,7 @@ jobs:
       # Only a push to main that missed the exact key writes the runner cache
       # (--repository_cache only, never the rc or credentials), from one lane.
       - name: Save Bazel runner cache
-        if: always() && matrix.lane == 'unit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && runner.environment != 'self-hosted' && steps.bazel.outcome == 'success' && steps.bazel.outputs.cache-hit != 'true'
+        if: always() && matrix.lane == 'unit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && (github.repository_owner_id == '255961667' || runner.environment != 'self-hosted') && steps.bazel.outcome == 'success' && steps.bazel.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/bazel-ci-cache
@@ -1032,7 +1035,7 @@ jobs:
       # Bazelisk and Bazel"), from the same lane on the same pushes, so the
       # other lanes download neither.
       - name: Save Bazelisk and Bazel
-        if: always() && matrix.lane == 'unit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && runner.environment != 'self-hosted' && steps.bazel.outcome == 'success' && steps.bazel.outputs.bin-cache-hit != 'true'
+        if: always() && matrix.lane == 'unit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && (github.repository_owner_id == '255961667' || runner.environment != 'self-hosted') && steps.bazel.outcome == 'success' && steps.bazel.outputs.bin-cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/bazel-bin

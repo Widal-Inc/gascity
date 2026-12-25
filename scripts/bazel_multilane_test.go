@@ -2222,7 +2222,7 @@ func TestBazelForkUnitLaneRunner(t *testing.T) {
 		t.Fatal("lane job has no test step")
 	}
 	for _, want := range []string{
-		`[ "${RUNNER_ENVIRONMENT:-}" = self-hosted ] && [ "$LANE" = unit ]`,
+		`[ "${RUNNER_ENVIRONMENT:-}" = self-hosted ] && [ "$OWNER_ID" != ` + gastownhallOwnerID + ` ] && [ "$LANE" = unit ]`,
 		"args+=(--test_timeout=180,900,2700,10800)",
 	} {
 		if !strings.Contains(test.Run, want) {
@@ -2239,8 +2239,8 @@ func TestBazelForkUnitLaneRunner(t *testing.T) {
 			continue
 		}
 		saves++
-		if !strings.Contains(s.If, "runner.environment != 'self-hosted'") {
-			t.Errorf("cache save %q runs on a self-hosted runner (if: %q)", s.Name, s.If)
+		if !strings.Contains(s.If, "(github.repository_owner_id == '"+gastownhallOwnerID+"' || runner.environment != 'self-hosted')") {
+			t.Errorf("cache save %q runs on a fork owner's self-hosted runner (if: %q)", s.Name, s.If)
 		}
 	}
 	if saves != 3 {

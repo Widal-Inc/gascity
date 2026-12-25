@@ -670,12 +670,13 @@ endpoints, credentials, timeouts, download and parallelism policy.
   in the repository (a PR from another fork stays on `ubuntu-24.04`). Set the
   repository variable `FORK_HEAVY_RUNNER` to a runner label such as
   `ubuntu-24.04` to move the lane back without a code change. In a fork the
-  lane's job timeout is 360 minutes (upstream: 90). On a self-hosted runner
-  it also passes `--test_timeout=180,900,2700,10800`, three times Bazel's
-  default for each test size, since tests there share a loaded host (11 tests
-  hit the 300 s limit under load and passed alone), and skips the
-  push-to-main `actions/cache` saves, whose upload from such a host is too
-  slow. The other lanes stay on `ubuntu-24.04`; an owner whose acceptance or
+  lane's job timeout is 360 minutes (upstream: 90). On a fork owner's
+  self-hosted runner (never on upstream's Blacksmith runners, which report
+  self-hosted too: the owner id tells them apart) it also passes
+  `--test_timeout=180,900,2700,10800`, three times Bazel's default for each
+  test size, since tests there share a loaded host (11 tests hit the 300 s
+  limit under load and passed alone), and skips the push-to-main
+  `actions/cache` saves, whose upload from such a host is too slow. The other lanes stay on `ubuntu-24.04`; an owner whose acceptance or
   integration lanes also run short of room moves them by extending the same
   expression in `bazel.yml`'s `lane` job.
 
