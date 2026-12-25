@@ -1032,8 +1032,8 @@ func TestMacRegressionForkLimits(t *testing.T) {
 		{"mac-acceptance", forkOwner, "1", "90"},
 		{"mac-cmd-gc-process", upstreamOwner, "1", "20"},
 		{"mac-cmd-gc-process", upstreamOwner, "3", "90"},
-		{"mac-cmd-gc-process", forkOwner, "1", "120"},
-		{"mac-cmd-gc-process", forkOwner, "3", "120"},
+		{"mac-cmd-gc-process", forkOwner, "1", "180"},
+		{"mac-cmd-gc-process", forkOwner, "3", "180"},
 	}
 	for _, tc := range cases {
 		ctx := map[string]string{"github.repository_owner_id": tc.owner, "inputs.go_test_count": tc.count}

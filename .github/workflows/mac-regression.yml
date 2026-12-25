@@ -328,10 +328,10 @@ jobs:
     if: needs.gate.outputs.run_smoke == 'true'
     runs-on: ${{ needs.runner-policy.outputs.runner_macos }}
     # A soak (go_test_count above 1) runs each shard's tests that many times.
-    # A fork gets 120 minutes for every run: a shard spends about 50 minutes
+    # A fork gets 180 minutes for every run: a shard spends about 50 minutes
     # compiling the cmd/gc test program before its first test (the setup
     # restores no Go build cache), and no shard finished in 20.
-    timeout-minutes: ${{ github.repository_owner_id != '255961667' && 120 || (inputs.go_test_count || '1') == '1' && 20 || 90 }}
+    timeout-minutes: ${{ github.repository_owner_id != '255961667' && 180 || (inputs.go_test_count || '1') == '1' && 20 || 90 }}
     strategy:
       fail-fast: false
       # A fork has few macOS machines at once (11 of 15 jobs got none in 15
