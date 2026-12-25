@@ -576,7 +576,9 @@ docstring-parser==0.18.0 \
 docutils==0.23.2 \
     --hash=sha256:6a1fd7a2f948c0f79c004e7667a1e33a7bd201c3eacdcdede797bf5d5ac23d57 \
     --hash=sha256:fec9e0c783ddf63dd47727924e28382f5ba2ceae089eb68f150781cd8c4a8bee
-    # via rich-rst
+    # via
+    #   -r .github/requirements/mcp-agent-mail.in
+    #   rich-rst
 email-validator==2.3.0 \
     --hash=sha256:80f13f623413e6b197ae73bb10bf4eb0908faf509ad8362c5edeb0be7fd450b4 \
     --hash=sha256:9fc05c37f2f6cf439ff414f8fc46d917929974a82244c20eb10231ba60c54426

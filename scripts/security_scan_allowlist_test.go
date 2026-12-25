@@ -1,12 +1,9 @@
 package scripts_test
 
 import (
-	"encoding/json"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -66,41 +63,6 @@ func trivyPathsNameRelease(paths []string, dist, version string) bool {
 	return false
 }
 
-// npmLockSource reports whether an allowlist source is an npm or pnpm
-// lockfile. Neither is installed into an image, so the image scan's
-// .trivyignore.yaml holds no waiver for what they pin: the entry's own reason
-// is where the risk is documented.
-func npmLockSource(source string) bool {
-	base := path.Base(source)
-	return base == "package-lock.json" || base == "pnpm-lock.yaml"
-}
-
-// npmLockPinsRelease reports whether an npm lockfile (package-lock.json or the
-// pnpm-lock.yaml translation of it) pins pkg at exactly version, in any
-// position of its dependency tree.
-func npmLockPinsRelease(source, lock, pkg, version string) bool {
-	if path.Base(source) == "pnpm-lock.yaml" {
-		// A pnpm lock lists each resolved release as a "pkg@version:" key under
-		// "packages:", quoted when the name is scoped.
-		key := regexp.MustCompile(`(?m)^  ['"]?` + regexp.QuoteMeta(pkg+"@"+version) + `['"]?:`)
-		return key.MatchString(lock)
-	}
-	var doc struct {
-		Packages map[string]struct {
-			Version string `json:"version"`
-		} `json:"packages"`
-	}
-	if err := json.Unmarshal([]byte(lock), &doc); err != nil {
-		return false
-	}
-	for key, entry := range doc.Packages {
-		if (key == "node_modules/"+pkg || strings.HasSuffix(key, "/node_modules/"+pkg)) && entry.Version == version {
-			return true
-		}
-	}
-	return false
-}
-
 // allowlistMirrorErrors reports every allowlist entry that is not a
 // time-boxed, explained mirror of a .trivyignore.yaml waiver for the same
 // release, and every id waived twice. An entry mirrors its waiver when the
@@ -124,17 +86,10 @@ func allowlistMirrorErrors(entries []scanAllowlistEntry, trivy trivyIgnoreDoc, l
 			continue
 		}
 		where := securityScanAllowlistPath + ": " + entry.id
-		// A Trivy-mirrored id is waived once, for one release. An npm lock
-		// entry is one advisory for one release in one lock, so the same id
-		// recurs for another lock or release.
-		key := entry.id
-		if npmLockSource(entry.source) {
-			key += " in " + entry.source + " " + entry.pkg + " " + entry.version
-		}
-		if seen[key] {
+		if seen[entry.id] {
 			errs = append(errs, where+" is listed twice")
 		}
-		seen[key] = true
+		seen[entry.id] = true
 		if entry.until == "" {
 			errs = append(errs, where+" has no ignoreUntil date; every waiver expires")
 		}
@@ -147,19 +102,10 @@ func allowlistMirrorErrors(entries []scanAllowlistEntry, trivy trivyIgnoreDoc, l
 			errs = append(errs, where+" names no source, package and version; a waiver accepts one release in one lock")
 		} else if lock, ok := locks[entry.source]; !ok {
 			errs = append(errs, where+" names source "+entry.source+", which is not a lock file in the repo")
-		} else if npmLockSource(entry.source) {
-			if !npmLockPinsRelease(entry.source, lock, entry.pkg, entry.version) {
-				errs = append(errs, where+" accepts "+release+", but "+entry.source+" does not pin it")
-			}
 		} else if pinned, ok := lockPin(lock, entry.pkg); !ok {
 			errs = append(errs, where+" accepts "+release+", but "+entry.source+" does not pin "+entry.pkg)
 		} else if pinned != entry.version {
 			errs = append(errs, where+" accepts "+release+", but "+entry.source+" pins "+pinned)
-		}
-		if npmLockSource(entry.source) {
-			// No image installs this lock, so there is no Trivy waiver to
-			// mirror; the dated, explained entry is the whole record.
-			continue
 		}
 		waiver, ok := trivyWaivers[entry.id]
 		switch {
@@ -277,90 +223,6 @@ reason = ""
 		securityScanAllowlistPath + ": CVE-2026-1-forever has no reason",
 		securityScanAllowlistPath + ": CVE-2026-1-forever names no source, package and version; a waiver accepts one release in one lock",
 		securityScanAllowlistPath + ": CVE-2026-1-forever mirrors no .trivyignore.yaml waiver; document the risk there first",
-	}
-	if !slices.Equal(got, want) {
-		t.Errorf("allowlistMirrorErrors =\n  %s\nwant\n  %s", strings.Join(got, "\n  "), strings.Join(want, "\n  "))
-	}
-}
-
-// TestSecurityScanAllowlistAcceptsNpmLockWaivers: an entry for an npm or pnpm
-// lock needs no Trivy waiver, because no image installs those locks, but the
-// lock must still pin the exact release it accepts, and the same advisory may
-// be accepted in each lock that carries it.
-func TestSecurityScanAllowlistAcceptsNpmLockWaivers(t *testing.T) {
-	locks := map[string]string{
-		"app/package-lock.json": `{"packages": {"": {}, "node_modules/tar": {"version": "7.5.22"},
-			"node_modules/linkedom/node_modules/domutils": {"version": "3.2.2"}}}`,
-		"app/pnpm-lock.yaml": "packages:\n\n  tar@7.5.22:\n    resolution: {}\n\n  '@scope/pkg@1.0.0':\n    resolution: {}\n",
-	}
-	entries := decodeSecurityScanAllowlist(t, `
-[[IgnoredVulns]]
-id = "GHSA-aaaa-bbbb-cccc"
-ignoreUntil = 2027-01-26
-source = "app/package-lock.json"
-package = "tar"
-version = "7.5.22"
-reason = "pinned in both locks"
-
-[[IgnoredVulns]]
-id = "GHSA-aaaa-bbbb-cccc"
-ignoreUntil = 2027-01-26
-source = "app/pnpm-lock.yaml"
-package = "tar"
-version = "7.5.22"
-reason = "the same advisory in the pnpm lock"
-
-[[IgnoredVulns]]
-id = "GHSA-dddd-eeee-ffff"
-ignoreUntil = 2027-01-26
-source = "app/package-lock.json"
-package = "domutils"
-version = "3.2.2"
-reason = "a nested copy"
-
-[[IgnoredVulns]]
-id = "GHSA-gggg-hhhh-iiii"
-ignoreUntil = 2027-01-26
-source = "app/pnpm-lock.yaml"
-package = "@scope/pkg"
-version = "1.0.0"
-reason = "a scoped package"
-`)
-	if got := allowlistMirrorErrors(entries, trivyIgnoreDoc{}, locks); len(got) != 0 {
-		t.Errorf("allowlistMirrorErrors = %v, want none", got)
-	}
-
-	drifted := decodeSecurityScanAllowlist(t, `
-[[IgnoredVulns]]
-id = "GHSA-aaaa-bbbb-cccc"
-ignoreUntil = 2027-01-26
-source = "app/package-lock.json"
-package = "tar"
-version = "7.5.23"
-reason = "a release the lock does not pin"
-
-[[IgnoredVulns]]
-id = "GHSA-aaaa-bbbb-cccc"
-ignoreUntil = 2027-01-26
-source = "app/package-lock.json"
-package = "tar"
-version = "7.5.23"
-reason = "listed twice for one lock"
-
-[[IgnoredVulns]]
-id = "GHSA-dddd-eeee-ffff"
-ignoreUntil = 2027-01-26
-source = "app/pnpm-lock.yaml"
-package = "domutils"
-version = "3.2.2"
-reason = "a package the pnpm lock does not pin"
-`)
-	got := allowlistMirrorErrors(drifted, trivyIgnoreDoc{}, locks)
-	want := []string{
-		securityScanAllowlistPath + ": GHSA-aaaa-bbbb-cccc accepts tar 7.5.23, but app/package-lock.json does not pin it",
-		securityScanAllowlistPath + ": GHSA-aaaa-bbbb-cccc is listed twice",
-		securityScanAllowlistPath + ": GHSA-aaaa-bbbb-cccc accepts tar 7.5.23, but app/package-lock.json does not pin it",
-		securityScanAllowlistPath + ": GHSA-dddd-eeee-ffff accepts domutils 3.2.2, but app/pnpm-lock.yaml does not pin it",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("allowlistMirrorErrors =\n  %s\nwant\n  %s", strings.Join(got, "\n  "), strings.Join(want, "\n  "))

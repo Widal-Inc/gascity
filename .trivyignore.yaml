@@ -122,24 +122,6 @@ vulnerabilities:
   # not closing fds a live lock owns; a GitPython release without the commit
   # slowdown) that no project has scheduled. At expiry, re-run the regression
   # script and the burst measurement against the then-current releases.
-  # orjson 3.11.8 (gc-mcp-mail lock): two advisories with no fixed orjson release.
-  # 3.13.0, the newest release, is affected by both, and PyPI has nothing newer, so a
-  # bump gains nothing. orjson arrives through mcp-agent-mail (which imports it
-  # directly) and fastmcp-slim. The horizon is 2027-01-07, shorter than the
-  # gc-mcp-mail entries below, because one advisory is rated CRITICAL: at expiry,
-  # look for a fixed release first, and then weigh holding orjson at 3.10.5 (the
-  # newest release the heap overflow does not affect; the key-collision advisory
-  # affects every release from 2.0.10 on) against the three minor lines that move.
-  - id: CVE-2026-111182
-    paths:
-      - "usr/local/lib/python3.12/site-packages/orjson-3.11.8.dist-info/METADATA"
-    expired_at: 2027-01-07
-    statement: GHSA-8w9h-qcf8-jg86 (PYSEC-2026-4403), orjson 3.11.8 (no fixed release; every release from 2.0.10 through 3.13.0 is affected). Hash collisions in orjson.loads() can substitute one JSON object key for another, so a parsed document can differ from what another parser reads from the same bytes. This is accepted for the time being, not judged unreachable, because there is no fixed release to move to and orjson is a direct dependency of mcp-agent-mail and fastmcp-slim. Re-check at expiry for a fixed orjson release.
-  - id: CVE-2026-120506
-    paths:
-      - "usr/local/lib/python3.12/site-packages/orjson-3.11.8.dist-info/METADATA"
-    expired_at: 2027-01-07
-    statement: GHSA-x24x-6cph-g679 (PYSEC-2026-4406), orjson 3.11.8 (CRITICAL; no fixed release; releases 3.10.6 through 3.13.0 are affected, 3.10.5 and earlier 3.10 and 3.9 releases are not). Heap buffer overflow in orjson.dumps() when closing nested arrays. This is accepted for the time being, not judged unreachable, because the only way out today is to hold orjson at 3.10.5 or older, which moves a core serializer back by three minor lines under mcp-agent-mail and fastmcp-slim without a test of either; the key-collision advisory above affects those releases too. Re-check at expiry for a fixed orjson release, and weigh the 3.10.5 hold then.
   - id: CVE-2026-112940
     paths:
       - "usr/local/lib/python3.12/site-packages/filelock-3.29.0.dist-info/METADATA"
