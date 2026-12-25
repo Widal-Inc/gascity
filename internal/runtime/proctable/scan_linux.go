@@ -20,7 +20,7 @@ import (
 // ScanBySessionID returns live agent root processes whose environment carries
 // GC_SESSION_ID equal to id. Empty id is the orphan sweep's scan: the roots
 // with any GC_SESSION_ID that were reparented away from their spawner, to
-// init or the user subreaper ([OrphanCandidate]), the only roots the sweep
+// init or the observed subreaper ([OrphanCandidate]), the only roots the sweep
 // may reap. It reads a process's environment only when its parent makes it
 // a candidate, so a host's other processes cost one stat read each, not an
 // environ read (mc-ygved).
@@ -29,14 +29,19 @@ func ScanBySessionID(id string) ([]runtime.LiveRuntime, error) {
 		return []runtime.LiveRuntime{}, err
 	}
 	if id == "" {
-		return scanOrphanCandidatesWithRoot(scanRoot, detectSubreaper(os.Getpid()))
+		subreaper, err := detectSubreaper()
+		if err != nil {
+			return []runtime.LiveRuntime{}, fmt.Errorf("detecting orphan adopter: %w", err)
+		}
+		return scanOrphanCandidatesWithRoot(scanRoot, subreaper)
 	}
 	return scanWithRoot(scanRoot, id)
 }
 
-// detectSubreaper is the user subreaper the empty-id scan counts as an
-// orphan parent (a systemd --user supervisor); a test sets its fixture's.
-var detectSubreaper = pidutil.DetectUserSubreaperPID
+// detectSubreaper observes the kernel's adopter of this process's orphans.
+// Only that adopter, besides init, makes an empty-id scan candidate; being
+// an ancestor alone does not. Tests inject the adopter of their fixtures.
+var detectSubreaper = pidutil.DetectOrphanSubreaperPID
 
 // ScanBySessionIDSince scans for an exact session incarnation. Inspection
 // failures from processes proven to predate incarnationStartedAt do not make

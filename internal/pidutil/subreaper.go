@@ -97,7 +97,7 @@ func DetectUserSubreaperPIDWith(self int, parentOf func(int) (int, error), commO
 
 // IsReparentedOrphan reports whether ppid identifies a subreaper that would own
 // a process only after its real parent exited: init (pid 1) on a plain host, or
-// the detected `systemd --user` manager under a user session.
+// a detected orphan adopter such as the `systemd --user` manager.
 //
 // subreaperPID of 0 means "none detected", which collapses this to the plain
 // `ppid == 1` rule. A live parent — a still-running supervisor, or the tmux
