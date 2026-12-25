@@ -3317,6 +3317,11 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "scripts/ci_critical_path_test.go"
+resource = "subprocess"
+calls = 2
+
+[[count]]
 path = "scripts/docker_session_protocol_test.go"
 resource = "subprocess"
 calls = 1

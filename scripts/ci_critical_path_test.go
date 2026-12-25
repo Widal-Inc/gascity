@@ -2,8 +2,10 @@ package scripts_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -26,16 +28,18 @@ type ciCriticalPathJob struct {
 	Steps           []ciCriticalPathStep      `yaml:"steps"`
 	Strategy        ciCriticalPathJobStrategy `yaml:"strategy"`
 	ContinueOnError bool                      `yaml:"continue-on-error"`
+	TimeoutMinutes  string                    `yaml:"timeout-minutes"`
 }
 
 type ciCriticalPathJobStrategy struct {
-	FailFast *bool                   `yaml:"fail-fast"`
-	Matrix   ciCriticalPathJobMatrix `yaml:"matrix"`
+	FailFast    *bool                   `yaml:"fail-fast"`
+	MaxParallel string                  `yaml:"max-parallel"`
+	Matrix      ciCriticalPathJobMatrix `yaml:"matrix"`
 }
 
 type ciCriticalPathJobMatrix struct {
 	Include []ciCriticalPathMatrixEntry `yaml:"include"`
-	Shard   []int                       `yaml:"shard"`
+	Shard   yaml.Node                   `yaml:"shard"`
 	Keys    []string                    `yaml:"-"`
 }
 
@@ -200,8 +204,8 @@ func TestProductMetricsTesthookProfileIsFocusedAndRequired(t *testing.T) {
 			macTaggedSteps = append(macTaggedSteps, step)
 		}
 	}
-	if len(macTaggedSteps) != 1 || macTaggedSteps[0].If != "${{ matrix.shard == 6 }}" {
-		t.Errorf("Mac tagged profile steps = %v, want one execution on historical shard 6", macTaggedSteps)
+	if len(macTaggedSteps) != 1 || macTaggedSteps[0].If != "${{ matrix.shard == (github.repository_owner_id != '255961667' && 2 || 6) }}" {
+		t.Errorf("Mac tagged profile steps = %v, want one execution on historical shard 6 (shard 2 in a fork's two shards)", macTaggedSteps)
 	}
 }
 
@@ -1010,5 +1014,265 @@ func TestNotifyImageRebuildsRunsOnlyInCanonicalRepository(t *testing.T) {
 	}
 	if got, want := notify.If, "github.repository == 'gastownhall/gascity'"; got != want {
 		t.Fatalf("notify job if = %q, want %q", got, want)
+	}
+}
+
+// TestMacRegressionForkLimits keeps the smoke tier's longer limits and its
+// two-shard cap to a fork, and upstream's own limits unchanged.
+func TestMacRegressionForkLimits(t *testing.T) {
+	jobs := readCriticalPathWorkflow(t, "mac-regression.yml").Jobs
+	const upstreamOwner, forkOwner = "255961667", "424242"
+	cases := []struct {
+		job, owner, count, want string
+	}{
+		{"mac-quality", upstreamOwner, "1", "35"},
+		{"mac-quality", forkOwner, "1", "180"},
+		{"mac-unit", upstreamOwner, "1", "35"},
+		{"mac-unit", forkOwner, "1", "90"},
+		{"mac-acceptance", upstreamOwner, "1", "25"},
+		{"mac-acceptance", forkOwner, "1", "90"},
+		{"mac-cmd-gc-process", upstreamOwner, "1", "20"},
+		{"mac-cmd-gc-process", upstreamOwner, "3", "90"},
+		{"mac-cmd-gc-process", forkOwner, "1", "180"},
+		{"mac-cmd-gc-process", forkOwner, "3", "180"},
+	}
+	for _, tc := range cases {
+		ctx := map[string]string{"github.repository_owner_id": tc.owner, "inputs.go_test_count": tc.count}
+		if got := interpolateGH(t, jobs[tc.job].TimeoutMinutes, ctx); got != tc.want {
+			t.Errorf("%s timeout-minutes for owner %s, count %s = %q, want %s", tc.job, tc.owner, tc.count, got, tc.want)
+		}
+	}
+
+	shards := jobs["mac-cmd-gc-process"]
+	for owner, want := range map[string]string{upstreamOwner: "12", forkOwner: "2"} {
+		ctx := map[string]string{"github.repository_owner_id": owner}
+		if got := interpolateGH(t, shards.Strategy.MaxParallel, ctx); got != want {
+			t.Errorf("max-parallel for owner %s = %q, want %s", owner, got, want)
+		}
+	}
+	// The matrix is fromJSON of one list per owner. The shard step's total, its
+	// job name and the tagged profile's shard follow the same two counts, and
+	// the tagged profile's shard must be one that exists.
+	matrixExpr := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(shards.Strategy.Matrix.Shard.Value), "${{ fromJSON("), ") }}")
+	for owner, want := range map[string]struct {
+		shards []int
+		total  string
+		tagged int
+	}{
+		upstreamOwner: {[]int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, "12", 6},
+		forkOwner:     {[]int{1, 2}, "2", 2},
+	} {
+		ctx := map[string]string{"github.repository_owner_id": owner, "matrix.shard": "1"}
+		var got []int
+		if err := json.Unmarshal([]byte(interpolateGH(t, "${{ "+matrixExpr+" }}", ctx)), &got); err != nil {
+			t.Fatalf("process shard matrix for owner %s: %v", owner, err)
+		}
+		if fmt.Sprint(got) != fmt.Sprint(want.shards) {
+			t.Errorf("process shards for owner %s = %v, want %v", owner, got, want.shards)
+		}
+		if name := interpolateGH(t, shards.Name, ctx); !strings.HasSuffix(name, " of "+want.total) {
+			t.Errorf("process shard job name for owner %s = %q, want it to end in \"of %s\"", owner, name, want.total)
+		}
+		for _, step := range shards.Steps {
+			if strings.TrimSpace(step.Run) == "make test-productmetrics-testhook" {
+				for _, shard := range want.shards {
+					ctx["matrix.shard"] = fmt.Sprint(shard)
+					if evalGHIf(t, step.If, ctx) != (shard == want.tagged) {
+						t.Errorf("tagged profile for owner %s, shard %d of %v: wrong decision (want it on shard %d only)", owner, shard, want.shards, want.tagged)
+					}
+				}
+			}
+			if step.Name == "Run cmd/gc process shard" && !strings.Contains(step.Run, "CMD_GC_PROCESS_TOTAL=${{ github.repository_owner_id != '255961667' && 2 || 12 }}") {
+				t.Errorf("shard step does not take its total from the owner:\n%s", step.Run)
+			}
+		}
+	}
+
+	var shardEnv map[string]string
+	for _, step := range shards.Steps {
+		if step.Name == "Run cmd/gc process shard" {
+			shardEnv = step.Env
+			if !strings.Contains(step.Run, `[ "$FORK_REPO" = true ]`) {
+				t.Errorf("shard step does not raise its go test timeout for a fork:\n%s", step.Run)
+			}
+		}
+	}
+	for owner, want := range map[string]string{upstreamOwner: "false", forkOwner: "true"} {
+		ctx := map[string]string{"github.repository_owner_id": owner}
+		if got := interpolateGH(t, shardEnv["FORK_REPO"], ctx); got != want {
+			t.Errorf("FORK_REPO for owner %s = %q, want %s", owner, got, want)
+		}
+	}
+
+	for _, step := range jobs["mac-acceptance"].Steps {
+		if step.Name != "Run acceptance tests (Tier A)" {
+			continue
+		}
+		for owner, want := range map[string]string{upstreamOwner: "20m", forkOwner: "75m"} {
+			ctx := map[string]string{"github.repository_owner_id": owner}
+			if got := interpolateGH(t, step.Env["ACCEPTANCE_TIMEOUT"], ctx); got != want {
+				t.Errorf("ACCEPTANCE_TIMEOUT for owner %s = %q, want %s", owner, got, want)
+			}
+		}
+	}
+}
+
+// TestReleaseRunsInWidalFork walks release.yml's conditions for a tag push in
+// the canonical repository, in Widal Inc's fork and in another fork. The
+// evaluator has no functions, so the two tag tests are resolved by hand.
+func TestReleaseRunsInWidalFork(t *testing.T) {
+	job := readCriticalPathWorkflow(t, "release.yml").Jobs["release"]
+	cases := []struct {
+		repo, ref, refName string
+		want               bool
+	}{
+		{"gastownhall/gascity", "refs/tags/v1.6.0", "v1.6.0", true},
+		{"Widal-Inc/gascity", "refs/tags/v1.6.0", "v1.6.0", true},
+		{"Widal-Inc/gascity", "refs/tags/v1.6.0-widal.1", "v1.6.0-widal.1", true},
+		{"Widal-Inc/gascity", "refs/tags/v1.6.0-rc1", "v1.6.0-rc1", false},
+		{"gastownhall/gascity", "refs/tags/v1.6.0-widal.1", "v1.6.0-widal.1", false},
+		{"someone/gascity", "refs/tags/v1.6.0-widal.1", "v1.6.0-widal.1", false},
+		{"Widal-Inc/gascity", "refs/heads/main", "main", false},
+		{"someone/gascity", "refs/tags/v1.6.0", "v1.6.0", false},
+	}
+	for _, tc := range cases {
+		cond := strings.NewReplacer(
+			"startsWith(github.ref, 'refs/tags/v')", fmt.Sprint(strings.HasPrefix(tc.ref, "refs/tags/v")),
+			"!contains(github.ref_name, '-')", fmt.Sprint(!strings.Contains(tc.refName, "-")),
+			"contains(github.ref_name, '-widal.')", fmt.Sprint(strings.Contains(tc.refName, "-widal.")),
+		).Replace(job.If)
+		ctx := map[string]string{"github.repository": tc.repo}
+		if got := evalGHIf(t, cond, ctx); got != tc.want {
+			t.Errorf("release job for %s at %s runs = %v, want %v", tc.repo, tc.ref, got, tc.want)
+		}
+	}
+
+	for _, repo := range []string{"gastownhall/gascity", "Widal-Inc/gascity"} {
+		for _, name := range []string{"attest-release", "update-homebrew-formula"} {
+			other := readCriticalPathWorkflow(t, "release.yml").Jobs[name]
+			cond := strings.NewReplacer(
+				"startsWith(github.ref, 'refs/tags/v')", "true",
+				"!contains(github.ref_name, '-')", "true",
+			).Replace(other.If)
+			want := repo == "gastownhall/gascity"
+			if got := evalGHIf(t, cond, map[string]string{"github.repository": repo}); got != want {
+				t.Errorf("%s for %s runs = %v, want %v", name, repo, got, want)
+			}
+		}
+	}
+
+	var replaceIf, tagsIf, goreleaserArgs, tagPattern string
+	for _, step := range job.Steps {
+		switch step.Name {
+		case "Verify release tag is stable":
+			tagPattern = step.Env["RELEASE_TAG_EXTRA_PATTERN"]
+		case "Reject replace directives in go.mod":
+			replaceIf = step.If
+		case "Ignore other tags on the release commit":
+			tagsIf = step.If
+		}
+		if strings.HasPrefix(step.Uses, "goreleaser/goreleaser-action@") {
+			goreleaserArgs = step.With["args"]
+		}
+	}
+	for repo, want := range map[string]struct {
+		replaceCheck, dropTags bool
+		args                   string
+	}{
+		"gastownhall/gascity": {true, false, "release --clean"},
+		"Widal-Inc/gascity":   {false, true, "release --clean --skip=announce"},
+		"someone/gascity":     {true, false, "release --clean --skip=publish --skip=announce"},
+	} {
+		wantPattern := ""
+		if repo == "Widal-Inc/gascity" {
+			wantPattern = "^v[0-9]+[.][0-9]+[.][0-9]+-widal[.][0-9]+$"
+		}
+		if got := interpolateGH(t, tagPattern, map[string]string{"github.repository": repo}); got != wantPattern {
+			t.Errorf("extra release tag pattern for %s = %q, want %q", repo, got, wantPattern)
+		}
+		ctx := map[string]string{"github.repository": repo}
+		if got := evalGHIf(t, replaceIf, ctx); got != want.replaceCheck {
+			t.Errorf("go.mod replace check for %s runs = %v, want %v", repo, got, want.replaceCheck)
+		}
+		if got := evalGHIf(t, tagsIf, ctx); got != want.dropTags {
+			t.Errorf("other-tag cleanup for %s runs = %v, want %v", repo, got, want.dropTags)
+		}
+		if got := strings.Join(strings.Fields(interpolateGH(t, goreleaserArgs, ctx)), " "); got != want.args {
+			t.Errorf("GoReleaser args for %s = %q, want %q", repo, got, want.args)
+		}
+	}
+}
+
+// TestCheckVersionTagExtraPattern runs the Makefile's tag check on a scratch
+// repository. Without RELEASE_TAG_EXTRA_PATTERN it keeps accepting only
+// vX.Y.Z; with the fork's pattern it also accepts vX.Y.Z-widal.N and still
+// refuses every other suffix.
+func TestCheckVersionTagExtraPattern(t *testing.T) {
+	const forkPattern = "^v[0-9]+[.][0-9]+[.][0-9]+-widal[.][0-9]+$"
+	makefile := filepath.Join(repoRoot(t), "Makefile")
+	cases := []struct {
+		tag            string
+		upstream, fork bool
+	}{
+		{"v1.6.0", true, true},
+		{"v1.6.0-widal.1", false, true},
+		{"v1.6.0-widal.12", false, true},
+		{"v1.6.0-rc1", false, false},
+		{"v1.6.0-widal", false, false},
+		{"v1.6.0-widal.1-x", false, false},
+		{"v1.6.0-xwidal.1", false, false},
+	}
+	for _, tc := range cases {
+		dir := t.TempDir()
+		for _, args := range [][]string{
+			{"init", "-q"},
+			{"-c", "user.email=ci@example.invalid", "-c", "user.name=ci", "commit", "-q", "--allow-empty", "-m", "release"},
+			{"tag", tc.tag},
+		} {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		for mode, want := range map[string]bool{"upstream": tc.upstream, "fork": tc.fork} {
+			pattern := ""
+			if mode == "fork" {
+				pattern = forkPattern
+			}
+			cmd := exec.Command("make", "--no-print-directory", "-f", makefile, "check-version-tag")
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "RELEASE_TAG_EXTRA_PATTERN="+pattern)
+			out, err := cmd.CombinedOutput()
+			if got := err == nil; got != want {
+				t.Errorf("check-version-tag on %s (%s) accepted = %v, want %v\n%s", tc.tag, mode, got, want, out)
+			}
+		}
+	}
+}
+
+// The advanced CodeQL workflow runs only in the canonical repository. Widal's
+// fork keeps GitHub's default CodeQL setup, which already scans it, and the
+// advanced workflow's SARIF upload is refused there while default setup is on.
+// The Analyze jobs need runner-policy, so its condition skips all four, and
+// they carry no condition of their own: a required check must always run.
+func TestCodeQLRunsOnlyInCanonicalRepository(t *testing.T) {
+	wf := readCriticalPathWorkflow(t, "codeql.yml")
+	policy, ok := wf.Jobs["runner-policy"]
+	if !ok {
+		t.Fatal("codeql workflow has no runner-policy job")
+	}
+	if got, want := policy.If, "github.repository == 'gastownhall/gascity'"; got != want {
+		t.Fatalf("runner-policy job if = %q, want %q", got, want)
+	}
+	analyze, ok := wf.Jobs["analyze"]
+	if !ok {
+		t.Fatal("codeql workflow has no analyze job")
+	}
+	if analyze.If != "" {
+		t.Fatalf("analyze job if = %q, want none (it skips through its runner-policy need)", analyze.If)
+	}
+	if !slices.Contains(analyze.Needs, "runner-policy") {
+		t.Fatal("analyze must need runner-policy to skip with it")
 	}
 }
