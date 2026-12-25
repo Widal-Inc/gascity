@@ -38,7 +38,7 @@ type ciCriticalPathJobStrategy struct {
 
 type ciCriticalPathJobMatrix struct {
 	Include []ciCriticalPathMatrixEntry `yaml:"include"`
-	Shard   []int                       `yaml:"shard"`
+	Shard   yaml.Node                   `yaml:"shard"`
 	Keys    []string                    `yaml:"-"`
 }
 
@@ -203,8 +203,8 @@ func TestProductMetricsTesthookProfileIsFocusedAndRequired(t *testing.T) {
 			macTaggedSteps = append(macTaggedSteps, step)
 		}
 	}
-	if len(macTaggedSteps) != 1 || macTaggedSteps[0].If != "${{ matrix.shard == 6 }}" {
-		t.Errorf("Mac tagged profile steps = %v, want one execution on historical shard 6", macTaggedSteps)
+	if len(macTaggedSteps) != 1 || macTaggedSteps[0].If != "${{ matrix.shard == (github.repository_owner_id != '255961667' && 2 || 6) }}" {
+		t.Errorf("Mac tagged profile steps = %v, want one execution on historical shard 6 (shard 2 in a fork's two shards)", macTaggedSteps)
 	}
 }
 
@@ -1025,15 +1025,15 @@ func TestMacRegressionForkLimits(t *testing.T) {
 		job, owner, count, want string
 	}{
 		{"mac-quality", upstreamOwner, "1", "35"},
-		{"mac-quality", forkOwner, "1", "60"},
+		{"mac-quality", forkOwner, "1", "180"},
 		{"mac-unit", upstreamOwner, "1", "35"},
 		{"mac-unit", forkOwner, "1", "90"},
 		{"mac-acceptance", upstreamOwner, "1", "25"},
 		{"mac-acceptance", forkOwner, "1", "90"},
 		{"mac-cmd-gc-process", upstreamOwner, "1", "20"},
 		{"mac-cmd-gc-process", upstreamOwner, "3", "90"},
-		{"mac-cmd-gc-process", forkOwner, "1", "90"},
-		{"mac-cmd-gc-process", forkOwner, "3", "90"},
+		{"mac-cmd-gc-process", forkOwner, "1", "120"},
+		{"mac-cmd-gc-process", forkOwner, "3", "120"},
 	}
 	for _, tc := range cases {
 		ctx := map[string]string{"github.repository_owner_id": tc.owner, "inputs.go_test_count": tc.count}
@@ -1049,8 +1049,43 @@ func TestMacRegressionForkLimits(t *testing.T) {
 			t.Errorf("max-parallel for owner %s = %q, want %s", owner, got, want)
 		}
 	}
-	if len(shards.Strategy.Matrix.Shard) != 12 {
-		t.Errorf("process shards = %v, want all twelve kept", shards.Strategy.Matrix.Shard)
+	// The matrix is fromJSON of one list per owner. The shard step's total, its
+	// job name and the tagged profile's shard follow the same two counts, and
+	// the tagged profile's shard must be one that exists.
+	matrixExpr := strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(shards.Strategy.Matrix.Shard.Value), "${{ fromJSON("), ") }}")
+	for owner, want := range map[string]struct {
+		shards []int
+		total  string
+		tagged int
+	}{
+		upstreamOwner: {[]int{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, "12", 6},
+		forkOwner:     {[]int{1, 2}, "2", 2},
+	} {
+		ctx := map[string]string{"github.repository_owner_id": owner, "matrix.shard": "1"}
+		var got []int
+		if err := json.Unmarshal([]byte(interpolateGH(t, "${{ "+matrixExpr+" }}", ctx)), &got); err != nil {
+			t.Fatalf("process shard matrix for owner %s: %v", owner, err)
+		}
+		if fmt.Sprint(got) != fmt.Sprint(want.shards) {
+			t.Errorf("process shards for owner %s = %v, want %v", owner, got, want.shards)
+		}
+		if name := interpolateGH(t, shards.Name, ctx); !strings.HasSuffix(name, " of "+want.total) {
+			t.Errorf("process shard job name for owner %s = %q, want it to end in \"of %s\"", owner, name, want.total)
+		}
+		for _, step := range shards.Steps {
+			switch strings.TrimSpace(step.Run) {
+			case "make test-productmetrics-testhook":
+				for _, shard := range want.shards {
+					ctx["matrix.shard"] = fmt.Sprint(shard)
+					if evalGHIf(t, step.If, ctx) != (shard == want.tagged) {
+						t.Errorf("tagged profile for owner %s, shard %d of %v: wrong decision (want it on shard %d only)", owner, shard, want.shards, want.tagged)
+					}
+				}
+			}
+			if step.Name == "Run cmd/gc process shard" && !strings.Contains(step.Run, "CMD_GC_PROCESS_TOTAL=${{ github.repository_owner_id != '255961667' && 2 || 12 }}") {
+				t.Errorf("shard step does not take its total from the owner:\n%s", step.Run)
+			}
+		}
 	}
 
 	var shardEnv map[string]string

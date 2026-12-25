@@ -239,8 +239,9 @@ jobs:
     if: needs.gate.outputs.run_smoke == 'true'
     runs-on: ${{ needs.runner-policy.outputs.runner_macos }}
     # A fork's macOS machines are GitHub's free ones, which compile slower than
-    # upstream's Blacksmith runners: 60 minutes there (upstream keeps 35).
-    timeout-minutes: ${{ github.repository_owner_id != '255961667' && 60 || 35 }}
+    # upstream's Blacksmith runners: golangci-lint was cut at 60 minutes while
+    # still linting, so a fork gets 180 (upstream keeps 35).
+    timeout-minutes: ${{ github.repository_owner_id != '255961667' && 180 || 35 }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
@@ -320,25 +321,27 @@ jobs:
   # cmd-gc-process matrix in ci.yml. cmd/gc is excluded from mac-unit's
   # make test-mac sweep; coverage is preserved here across all 12 shards.
   mac-cmd-gc-process:
-    name: Mac / cmd-gc process / shard ${{ matrix.shard }} of 12
+    name: Mac / cmd-gc process / shard ${{ matrix.shard }} of ${{ github.repository_owner_id != '255961667' && 2 || 12 }}
     needs:
       - runner-policy
       - gate
     if: needs.gate.outputs.run_smoke == 'true'
     runs-on: ${{ needs.runner-policy.outputs.runner_macos }}
     # A soak (go_test_count above 1) runs each shard's tests that many times.
-    # A fork gets the soak's 90 minutes for every run: a shard spends about 18
-    # minutes compiling the cmd/gc test program before its first test (the
-    # setup restores no Go build cache), and no shard finished in 20.
-    timeout-minutes: ${{ github.repository_owner_id != '255961667' && 90 || (inputs.go_test_count || '1') == '1' && 20 || 90 }}
+    # A fork gets 120 minutes for every run: a shard spends about 50 minutes
+    # compiling the cmd/gc test program before its first test (the setup
+    # restores no Go build cache), and no shard finished in 20.
+    timeout-minutes: ${{ github.repository_owner_id != '255961667' && 120 || (inputs.go_test_count || '1') == '1' && 20 || 90 }}
     strategy:
       fail-fast: false
       # A fork has few macOS machines at once (11 of 15 jobs got none in 15
-      # minutes, and a job that gets none fails). Two shards beside the quality,
-      # unit and acceptance jobs ask for five at most. Upstream keeps twelve.
+      # minutes, and a job that gets none fails), and every shard compiles the
+      # cmd/gc test program again (about 50 minutes of a 55 minute shard). A
+      # fork runs two shards, which ask for five machines with the quality,
+      # unit and acceptance jobs. Upstream keeps twelve.
       max-parallel: ${{ github.repository_owner_id != '255961667' && 2 || 12 }}
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        shard: ${{ fromJSON(github.repository_owner_id != '255961667' && '[1,2]' || '[1,2,3,4,5,6,7,8,9,10,11,12]') }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
@@ -361,10 +364,11 @@ jobs:
           esac
           timeout=20m
           if [ "$GO_TEST_COUNT_INPUT" != 1 ] || [ "$FORK_REPO" = true ]; then timeout=80m; fi
-          make test-cmd-gc-process-shard CMD_GC_PROCESS_SHARD=${{ matrix.shard }} CMD_GC_PROCESS_TOTAL=12 \
+          make test-cmd-gc-process-shard CMD_GC_PROCESS_SHARD=${{ matrix.shard }} CMD_GC_PROCESS_TOTAL=${{ github.repository_owner_id != '255961667' && 2 || 12 }} \
             CMD_GC_PROCESS_COUNT="$GO_TEST_COUNT_INPUT" CMD_GC_PROCESS_TIMEOUT="$timeout"
       - name: Run product metrics testhook profile
-        if: ${{ matrix.shard == 6 }}
+        # Shard 6 upstream; a fork has two shards, so shard 2 runs it.
+        if: ${{ matrix.shard == (github.repository_owner_id != '255961667' && 2 || 6) }}
         run: make test-productmetrics-testhook
 
   # Tier A acceptance — smoke-level gate on every PR.
