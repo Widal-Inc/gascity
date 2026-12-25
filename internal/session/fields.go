@@ -521,7 +521,11 @@ var registry = slices.Concat([]Field{
 	same(ClassAdvisory, true, sites(legacy("cmd/gc/execution_backstop.go", "poolExecutionBackstop.exhausted")), "execution_claim_nudge_stalled",
 		"execution_claim_nudge_stalled_token"),
 	same(ClassAdvisory, true, sites(legacy("cmd/gc/execution_backstop.go", "poolExecutionBackstop.observeHold")), "execution_claim_hold"),
-	same(ClassAdvisory, true, sites(legacy("cmd/gc/execution_backstop.go", "poolExecutionBackstop.markStarted")), "execution_claim_started"),
+	// The started stamp: the backstop's, and the hook's own where the store
+	// has no conditional writes for work_started (stampClaimStarted), which
+	// its unwind clears (forgetClaimStarted).
+	same(ClassAdvisory, true, sites(legacy("cmd/gc/execution_backstop.go", "poolExecutionBackstop.markStarted"),
+		op("cmd/gc/hook_session_claim.go", "stampClaimStarted"), op("cmd/gc/hook_session_claim.go", "forgetClaimStarted")), "execution_claim_started"),
 	same(ClassAdvisory, false, sites(legacy("cmd/gc/drain_reminder.go", "writeDrainReminderMarker")), "drain_reminder_at", "drain_reminder_count",
 		"drain_reminder_drain"),
 	same(ClassAdvisory, false, sites(legacy("cmd/gc/drain_reminder.go", "writeDrainReminderMarker"), legacy("cmd/gc/drain_reminder.go", "settleLastDrainReminder")),

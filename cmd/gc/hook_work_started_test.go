@@ -561,6 +561,227 @@ func TestHookClaimFailsOpenWhenTheStartedWriteFails(t *testing.T) {
 	}
 }
 
+// stampCountingStore is a store with no conditional writes, as a city's is
+// when its bd has no --if-revision: a MemStore stamped with no
+// conditional-writes mode, read and written blind. It counts the blind writes
+// of the execution backstop's started stamp.
+type stampCountingStore struct {
+	*beads.MemStore
+	stampWrites int
+}
+
+func (s *stampCountingStore) SetMetadata(id, key, value string) error {
+	if key == executionClaimStartedKey {
+		s.stampWrites++
+	}
+	return s.MemStore.SetMetadata(id, key, value)
+}
+
+// unfencedRow is one open session row of incarnation 7 under startedToken on
+// a stampCountingStore: the hook's started write cannot fence it.
+type unfencedRow struct {
+	store *stampCountingStore
+	front *session.Store
+	id    string
+}
+
+func newUnfencedRow(t *testing.T) *unfencedRow {
+	t.Helper()
+	return newUnfencedRowOn(t, beads.NewMemStore())
+}
+
+// newRequireModeRow is newUnfencedRow on a store stamped with
+// conditional_writes = "require" that cannot make conditional writes: its
+// fenced write is refused with the typed ConditionalWritesRequiredError, not
+// beads.ErrConditionalWriteUnsupported.
+func newRequireModeRow(t *testing.T) *unfencedRow {
+	t.Helper()
+	m := beads.NewMemStore()
+	if err := beads.StampOpenedStore(m, "MemStore", gate.Require, false, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	m.DisableConditionalWrites = true
+	return newUnfencedRowOn(t, m)
+}
+
+// newUnfencedRowOn is newUnfencedRow on m.
+func newUnfencedRowOn(t *testing.T, m *beads.MemStore) *unfencedRow {
+	t.Helper()
+	m.HonorExplicitIDs = true
+	b, err := m.Create(sessionRow(startedSessionID, "session_name", "worker-1", "state", "active", "generation", "7", "instance_token", startedToken))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &stampCountingStore{MemStore: m}
+	return &unfencedRow{store: s, front: session.NewStore(beads.SessionStore{Store: s}), id: b.ID}
+}
+
+func (r *unfencedRow) meta(t *testing.T, key string) string {
+	t.Helper()
+	b, err := r.store.Get(r.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b.Metadata[key]
+}
+
+// ops is startedLog.ops with the started write and its removal on this row.
+func (r *unfencedRow) ops(l *startedLog, output string) hookClaimOps {
+	ops := l.ops(output, nil, func(sessionID string, fence hookStartedFence, key hookStartedKey, via string) (hookStartedResult, error) {
+		return recordWorkStarted(r.front, sessionID, fence, key, via, time.Date(2026, 12, 6, 15, 0, 0, 0, time.UTC))
+	})
+	ops.ForgetWorkStarted = func(sessionID string, key hookStartedKey) error {
+		l.add("forget:" + key.Bead)
+		return forgetWorkStarted(r.front, sessionID, key)
+	}
+	return ops
+}
+
+// TestHookClaimStampsStartedWhereTheRowCannotBeFenced: on a store with no
+// conditional writes the work_started cell cannot be written, so the hook
+// records the claim it hands to a turn by the execution backstop's started
+// stamp, under its own token, before the result line, and reports nothing
+// unrecorded. Re-adopting the claim on later turns writes nothing more. Kills
+// a hook that records nothing there (the backstop then drains a quiet seat
+// that holds a slung bead as one that never started it), and a stamp written
+// again on every turn.
+func TestHookClaimStampsStartedWhereTheRowCannotBeFenced(t *testing.T) {
+	row := newUnfencedRow(t)
+	l := &startedLog{}
+	stdout := &orderedWriter{l: l}
+	var stderr bytes.Buffer
+	if code := doHookClaim("q", "/rig", startedOpts(startedEnv(startedToken, "7")), row.ops(l, startedRoutedWork), stdout, &stderr); code != 0 {
+		t.Fatalf("code %d; stderr=%s", code, stderr.String())
+	}
+	if got := decodeTurnBoundResult(t, stdout.buf.String()); got.Action != "work" || got.BeadID != "work-1" {
+		t.Fatalf("result %+v, want work-1 handed out", got)
+	}
+	if rec, res := l.index("record:work-1:claim"), l.index("result"); rec < 0 || res < 0 || rec > res {
+		t.Fatalf("effects %v: want the started record before the result line", l.log)
+	}
+	if got := row.meta(t, executionClaimStartedKey); got != startedToken+"|work-1" {
+		t.Fatalf("%s = %q, want %q", executionClaimStartedKey, got, startedToken+"|work-1")
+	}
+	if len(l.unrecorded) != 0 || strings.Contains(stderr.String(), "delivering it anyway") {
+		t.Fatalf("unrecorded %v, stderr %q; want the stamped claim reported as recorded", l.unrecorded, stderr.String())
+	}
+
+	for i := 0; i < 2; i++ {
+		l := &startedLog{}
+		stdout := &orderedWriter{l: l}
+		var stderr bytes.Buffer
+		if code := doHookClaim("q", "/rig", startedOpts(startedEnv(startedToken, "7")), row.ops(l, startedAssignedWork), stdout, &stderr); code != 0 {
+			t.Fatalf("adoption %d: code %d; stderr=%s", i, code, stderr.String())
+		}
+		if got := decodeTurnBoundResult(t, stdout.buf.String()); got.Reason != "existing_assignment" || l.index("record:work-1:adopt") < 0 || len(l.unrecorded) != 0 {
+			t.Fatalf("adoption %d: result %+v, effects %v, unrecorded %v; want the adoption recorded", i, got, l.log, l.unrecorded)
+		}
+	}
+	if row.store.stampWrites != 1 {
+		t.Fatalf("started stamp writes = %d over a claim and two adoptions, want 1", row.store.stampWrites)
+	}
+}
+
+// TestHookClaimStampsOnlyItsOwnOpenRow: the started stamp on a row that cannot
+// be fenced is written blind, so the hook reads the row first and stamps only
+// an open row of its own incarnation. A row it may not stamp leaves the claim
+// delivered, as before, and reported unrecorded once. Kills a stamp under
+// another incarnation's token or on a closed row. A store in
+// conditional_writes = "require" mode that cannot make conditional writes
+// gets no blind write either: the mode forbids one, and the hook reports the
+// refusal and still delivers the claim. Kills a change that lets the typed
+// refusal match beads.ErrConditionalWriteUnsupported (an Unwrap on
+// ConditionalWritesRequiredError, say) and so turns on blind writes there.
+func TestHookClaimStampsOnlyItsOwnOpenRow(t *testing.T) {
+	for name, c := range map[string]struct {
+		env     []string
+		close   bool
+		require bool
+	}{
+		"another token":      {env: startedEnv("tok-0", "7")},
+		"another generation": {env: startedEnv(startedToken, "6")},
+		"a closed row":       {env: startedEnv(startedToken, "7"), close: true},
+		"require mode":       {env: startedEnv(startedToken, "7"), require: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			row := newUnfencedRow(t)
+			if c.require {
+				row = newRequireModeRow(t)
+			}
+			if c.close {
+				if err := row.store.Close(row.id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			l := &startedLog{}
+			stdout := &orderedWriter{l: l}
+			var stderr bytes.Buffer
+			doHookClaim("q", "/rig", startedOpts(c.env), row.ops(l, startedRoutedWork), stdout, &stderr)
+
+			if got := decodeTurnBoundResult(t, stdout.buf.String()); got.Action != "work" || got.BeadID != "work-1" {
+				t.Fatalf("result %+v, want work-1 delivered, as before the stamp", got)
+			}
+			if row.store.stampWrites != 0 || row.meta(t, executionClaimStartedKey) != "" {
+				t.Fatalf("stamp writes %d, stamp %q; want none", row.store.stampWrites, row.meta(t, executionClaimStartedKey))
+			}
+			if len(l.unrecorded) != 1 || strings.Count(stderr.String(), "delivering it anyway") != 1 {
+				t.Fatalf("unrecorded %v, stderr %q; want one event and one line", l.unrecorded, stderr.String())
+			}
+			if c.require && !strings.Contains(stderr.String(), "conditional_writes refused") {
+				t.Fatalf("stderr %q; want the require mode's refusal named", stderr.String())
+			}
+		})
+	}
+
+	// Only the missing conditional writes take the stamp: a fenced write that
+	// fails for another reason records nothing, blind or not.
+	row := newStartedRow(t, nil)
+	front := session.NewStore(beads.SessionStore{Store: failingCASStore{row.store}})
+	res, err := recordWorkStarted(front, startedSessionID, hookStartedFence{Token: startedToken, Gen: 7, HasGen: true}, hookStartedKey{Bead: "work-1"}, session.WorkStartedViaClaim, time.Now())
+	if err == nil || res != hookStartedUnrecorded || row.meta(t, executionClaimStartedKey) != "" || row.meta(t, session.WorkStartedKey) != "" {
+		t.Fatalf("record on a failing fenced store = %v, %v, stamp %q; want unrecorded, an error and no stamp", res, err, row.meta(t, executionClaimStartedKey))
+	}
+}
+
+// failingCASStore fails every conditional write with a store fault.
+type failingCASStore struct{ *casCountingStore }
+
+func (s failingCASStore) UpdateIfMatch(string, int64, beads.UpdateOpts) error {
+	return errors.New("sessions store unavailable")
+}
+
+// TestUndeliveredClaimForgetsItsStartedStamp: the F-C unwind of a minted
+// claim whose result could not be written (EPIPE), on a row that cannot be
+// fenced, clears the started stamp the hook wrote before it gives the claim
+// back, so a released claim never reads as started. A stamp that names
+// another claim stays. Kills an unwind that leaves the stamp.
+func TestUndeliveredClaimForgetsItsStartedStamp(t *testing.T) {
+	row := newUnfencedRow(t)
+	l := &startedLog{}
+	stdout := &orderedWriter{l: l, err: syscall.EPIPE}
+	var stderr bytes.Buffer
+	code := doHookClaim("q", "/rig", startedOpts(startedEnv(startedToken, "7")), row.ops(l, startedRoutedWork), stdout, &stderr)
+
+	rec, forget, release := l.index("record:work-1"), l.index("forget:work-1"), l.index("release:work-1")
+	if code != 1 || rec < 0 || forget < 0 || release < 0 || rec >= forget || forget >= release {
+		t.Fatalf("code %d, effects %v; want record, then forget, then release", code, l.log)
+	}
+	if got := row.meta(t, executionClaimStartedKey); got != "" {
+		t.Fatalf("%s = %q after the claim was given back, want it cleared", executionClaimStartedKey, got)
+	}
+
+	other := startedToken + "|work-0"
+	if err := row.store.MemStore.SetMetadata(row.id, executionClaimStartedKey, other); err != nil {
+		t.Fatal(err)
+	}
+	if err := forgetWorkStarted(row.front, startedSessionID, hookStartedKey{Store: startedStoreRef, Bead: "work-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := row.meta(t, executionClaimStartedKey); got != other {
+		t.Fatalf("%s = %q, want the other claim's stamp %q left alone", executionClaimStartedKey, got, other)
+	}
+}
+
 // TestUnrecordedClaimOutsideTheDrainAckFence pins what keeps a claim the
 // started write failed open on (recordHookWorkStarted): re-served, the next
 // hand-over re-attempts the record through the adopt door; not re-served (its

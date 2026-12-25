@@ -149,6 +149,85 @@ func TestExecutionBackstopReadsTheWorkStartedCell(t *testing.T) {
 	}
 }
 
+// TestExecutionBackstopHoldsAPlainClaimItsHookRecordedWithoutCAS: a pool seat
+// holds a plain bead its `gc hook --claim` handed it (a slung bead, not a
+// graph step, so no step_started of it can exist), on a store with no
+// conditional writes (bd without --if-revision). The hook cannot write its
+// work_started entry there, so it records the claim by the backstop's own
+// started stamp. The quiet seat then gets the held-claim nudge and is held as
+// executing, never drained. Kills a hook that records nothing on such a
+// store: the seat was drained as execution-stalled and woken fresh on the
+// same bead, again and again, its work in progress lost each time. A stamp
+// of an earlier incarnation is no evidence: that seat drains as before.
+func TestExecutionBackstopHoldsAPlainClaimItsHookRecordedWithoutCAS(t *testing.T) {
+	const token = "incarnation-2"
+	for _, tc := range []struct {
+		name string
+		// wokeAfter re-mints the row's token after the hook ran, as a wake
+		// does, with no hook of the new incarnation run yet.
+		wokeAfter bool
+	}{
+		{name: "stamped by this incarnation's hook"},
+		{name: "stamped by an earlier incarnation's hook", wokeAfter: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newExecutionBackstopFixture(t)
+			// A slung bead: no graph-step stamps, so it is no lifecycle
+			// candidate. The hook still stamps the session on it.
+			if err := f.store.SetMetadataBatch(f.work.ID, map[string]string{
+				beadmeta.RootBeadIDMetadataKey: "", beadmeta.StepIDMetadataKey: "",
+			}); err != nil {
+				t.Fatalf("stripping the claim's graph-step stamps: %v", err)
+			}
+			f.setSessionMeta(t, map[string]string{
+				"instance_token": token,
+				"generation":     "2",
+				"last_woke_at":   f.now.Add(-20 * time.Minute).Format(time.RFC3339),
+			})
+
+			// The seat's hook hands it the bead. The fixture's MemStore is
+			// not stamped with a conditional-writes mode, so the row cannot
+			// be written by a CAS, as on a city whose bd has no --if-revision.
+			front := sessionpkg.NewStore(beads.SessionStore{Store: f.store})
+			fence := hookStartedFence{Token: token, Gen: 2, HasGen: true}
+			if _, err := recordWorkStarted(front, f.session.ID, fence, hookStartedKey{Bead: f.work.ID}, sessionpkg.WorkStartedViaClaim, f.now); err != nil {
+				t.Fatalf("the hook's started record on a store without conditional writes: %v; want the claim recorded by the started stamp", err)
+			}
+			if got := f.sessionMeta(t, executionClaimStartedKey); got != token+"|"+f.work.ID {
+				t.Fatalf("%s = %q after the hook ran, want %q", executionClaimStartedKey, got, token+"|"+f.work.ID)
+			}
+			if tc.wokeAfter {
+				f.setSessionMeta(t, map[string]string{"instance_token": "incarnation-3", "generation": "3"})
+			}
+
+			f.idleFor(t, 10*time.Minute)
+			f.tick(t) // first sighting: the grace clock starts
+			f.now = f.now.Add(idleClaimNudgeGrace + time.Second)
+			f.idleFor(t, 10*time.Minute)
+			f.tick(t) // the grace has run
+			f.tickStale(t)
+
+			if tc.wokeAfter {
+				if len(f.drained) != 1 {
+					t.Fatalf("drains %v; want the earlier incarnation's stamp to hold nothing, and one drain; stdout=%s", f.drained, f.stdout.String())
+				}
+				return
+			}
+			want := fmt.Sprintf(defaultHeldClaimNudge, f.work.ID)
+			if got := f.nudgesDelivered(); len(got) == 0 || got[0] != want {
+				t.Fatalf("nudges delivered = %q, want the held-claim nudge %q first; stdout=%s", got, want, f.stdout.String())
+			}
+			if len(f.drained) != 0 || f.stalledEvents() != 0 {
+				t.Fatalf("drains %v, step_stalled %d; want neither for a seat whose hook stamped its claim started; stdout=%s",
+					f.drained, f.stalledEvents(), f.stdout.String())
+			}
+			if got := f.sessionMeta(t, executionClaimHoldKey); !strings.HasPrefix(got, executionHoldExecuting) {
+				t.Fatalf("hold breadcrumb = %q, want %s", got, executionHoldExecuting)
+			}
+		})
+	}
+}
+
 // TestExecutionBackstopAnAnswerToTheLastNudgeIsNotDrained (ga-uns4sw): a seat
 // that answers its last claim nudge by running its claim hook lands its
 // work_started entry inside that nudge's backoff. The entry vetoes the drain,

@@ -137,7 +137,8 @@ type stalledClaim struct {
 // execution_claim_started at the row's current instance token (startedValue),
 // the stamp that already vetoes its drain, written from a step_started of
 // the claim or from its work_started entry at the row's current generation
-// (workStartedAtGen). Only that keeps the claim: work_started read whole
+// (workStartedAtGen), or by the seat's hook where the store cannot hold
+// work_started (stampClaimStarted). Only that keeps the claim: work_started read whole
 // names every claim the hook handed out, at any generation, and a stamp from
 // an earlier incarnation names one the seat was woken on and never ran, so
 // keeping either would leave the seat asleep holding the claim, the

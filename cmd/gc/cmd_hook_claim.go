@@ -1747,9 +1747,12 @@ func writeHookClaimWorkResultForBead(result hookClaimJSONResult, bead beads.Bead
 }
 
 // recordHookWorkStarted records bead in this session's work_started cell, as
-// minted ("claim") or adopted ("adopt"), and reports what the write found. A
-// run with no session row records nothing. Every failure, and a seat with no
-// instance token to fence the write by, fails OPEN: the claim is delivered,
+// minted ("claim") or adopted ("adopt"), and reports what the write found. On
+// a store with no conditional writes, which cannot hold the cell, it records
+// the claim by the execution backstop's started stamp instead
+// (stampClaimStarted), which the backstop's drain veto and the drain-ack keep
+// (D5) read. A run with no session row records nothing. Every failure, and a
+// seat with no instance token to fence the write by, fails OPEN: the claim is delivered,
 // one stderr line names the fault, and work.started_unrecorded records it off
 // the pane. An unrecorded claim is outside the drain-ack fence: the next
 // hand-over of the claim re-attempts the record (the adopt door), and with
