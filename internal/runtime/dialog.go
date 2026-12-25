@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -1942,11 +1943,11 @@ func ContainsFeedbackSurveyModal(content string) bool {
 }
 
 // ContainsProviderRateLimitScreen reports whether pane content has
-// high-confidence provider rate-limit screen evidence.
+// high-confidence provider rate-limit screen evidence: a line that shows one
+// on its own (ProviderRateLimitLine), Claude's spend-limit modal, or a
+// rate-limit menu offering Keep trying and Stop.
 func ContainsProviderRateLimitScreen(content string) bool {
-	if strings.Contains(content, "Usage limit reached") ||
-		strings.Contains(content, "You've hit your limit") ||
-		strings.Contains(content, "/rate-limit-options") {
+	if ProviderRateLimitLine(content) != "" {
 		return true
 	}
 	if containsClaudeSpendLimitModal(content) {
@@ -1955,6 +1956,89 @@ func ContainsProviderRateLimitScreen(content string) bool {
 	return strings.Contains(strings.ToLower(content), "rate limit") &&
 		strings.Contains(content, "Keep trying") &&
 		strings.Contains(content, "Stop")
+}
+
+// providerRateLimitLineMax bounds the line ProviderRateLimitLine and
+// ProviderRateLimitNow return, in bytes: a log line quotes it, never more of
+// the pane.
+const providerRateLimitLineMax = 200
+
+// hitYourLimitLine matches the line Claude Code prints when its provider
+// refuses a turn for a usage limit, and Codex's line of the same shape:
+// "You've hit your limit · resets 3am (UTC)", "You've hit your weekly limit
+// · resets 10pm (UTC)", "You've hit your session limit · resets 8:40am",
+// "You've hit your usage limit." The phrase must open the line: only marks,
+// spaces and box edges may stand before it (Claude Code's ⎿ and ●, Codex's
+// ■, a border's │), never a letter, a digit or a quote, and at most one word
+// may stand between "your" and "limit". So a line of code, of a diff or of a
+// log that quotes the phrase does not match, nor does prose that has "You've
+// hit your" and "limit" on one line. A diff of a screen copied as it is (a
+// test fixture) still matches.
+var hitYourLimitLine = regexp.MustCompile(`^[^\pL\pN"'\x60\x{2018}-\x{201F}]*You['\x{2019}]ve hit your (?:\pL+ )?limit\b`)
+
+// ProviderRateLimitLine is the newest line of pane content that shows, on its
+// own, a provider refusing turns with a usage or rate limit: "Usage limit
+// reached", the /rate-limit-options command, or the "You've hit your …
+// limit" line (hitYourLimitLine). The line is trimmed of surrounding space
+// and cut at providerRateLimitLineMax bytes. It is "" when no line shows one,
+// including for a limit screen spread over several lines (Claude's
+// spend-limit modal, a Keep trying / Stop menu), which
+// ContainsProviderRateLimitScreen also reads.
+func ProviderRateLimitLine(content string) string {
+	return newestLineWhere(content, lineShowsProviderRateLimit)
+}
+
+// providerRateLimitTailLines is how many of a live screen's newest non-blank
+// lines ProviderRateLimitNow reads. A limit answer sits just above the agent's
+// input box and status lines; an older one, further up the scrollback, is not
+// what the provider answers now.
+const providerRateLimitTailLines = 20
+
+// ProviderRateLimitNow is the line in a live session's newest lines
+// (providerRateLimitTailLines) that shows its provider refusing every turn
+// for a usage limit, or "" when none does. It reads only the "You've hit your
+// … limit" line (hitYourLimitLine) that Claude Code and Codex print in answer
+// to each turn. It does not read Gemini's "Usage limit reached for <model>",
+// which the CLI can print and then go on with another model, nor a menu or a
+// modal: those are read on a session that died
+// (ContainsProviderRateLimitScreen). The screen cannot tell when the limit
+// resets: an agent at its prompt keeps the answer above it until something
+// is typed.
+func ProviderRateLimitNow(content string) string {
+	return newestLineWhere(lastNonBlankLines(content, providerRateLimitTailLines), hitYourLimitLine.MatchString)
+}
+
+// newestLineWhere is the newest line of content, trimmed of surrounding space,
+// for which shows is true, cut at providerRateLimitLineMax bytes, or "" when
+// none is.
+func newestLineWhere(content string, shows func(line string) bool) string {
+	lines := strings.Split(content, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if shows(line) {
+			return cutAtRune(line, providerRateLimitLineMax)
+		}
+	}
+	return ""
+}
+
+// lineShowsProviderRateLimit reports whether one line, trimmed of surrounding
+// space, shows a provider's usage or rate limit (ProviderRateLimitLine).
+func lineShowsProviderRateLimit(line string) bool {
+	return strings.Contains(line, "Usage limit reached") ||
+		strings.Contains(line, "/rate-limit-options") ||
+		hitYourLimitLine.MatchString(line)
+}
+
+// cutAtRune cuts s to at most n bytes without splitting a rune.
+func cutAtRune(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
 }
 
 // spendLimitModalWindowLines bounds how many consecutive lines the Claude

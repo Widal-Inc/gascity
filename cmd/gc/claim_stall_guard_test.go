@@ -355,6 +355,80 @@ func TestClaimStallGuardNeutralSeats(t *testing.T) {
 	}
 }
 
+// limitHold is a notification of s's session bead carrying the claim
+// backstop's hold for a screen that shows its provider's limit.
+func (h *claimStallHarness) limitHold(s stallSeat) {
+	h.t.Helper()
+	h.seatEvent(events.BeadUpdated, s.id, s.template, s.created, map[string]string{
+		beadmeta.TriggerBeadIDMetadataKey: s.trigger, "state": "awake",
+		idleClaimNudgeHoldKey: claimHoldProviderLimit + " " + h.now.UTC().Format(time.RFC3339),
+	})
+}
+
+// A seat whose claim nudge is held because its screen shows its provider's
+// limit (HER-671) fails at once: it cannot claim before the limit resets, so
+// the guard does not wait for the claim deadline, and a seat drained before
+// that deadline still counts. It counts once, and only while its trigger
+// waits.
+func TestClaimStallGuardCountsAProviderLimitAtOnce(t *testing.T) {
+	h := newClaimStallHarness(t)
+	h.demand[stallTemplate] = []string{"step-1", "step-2", "step-3"}
+	h.pass(stallTemplate)
+	h.limitHold(h.spawn(stallTemplate, "step-9")) // step-9 does not wait
+	for i, trigger := range h.demand[stallTemplate] {
+		s := h.spawn(stallTemplate, trigger)
+		h.advance(30 * time.Second)
+		h.wake(s)
+		woke := h.now
+		h.advance(idleClaimNudgeGrace)
+		h.limitHold(s)
+		h.limitHold(s) // a later write carries the hold again
+		h.close(s, "drained", woke)
+		if i < claimStallTrip-1 && len(h.stalls()) != 0 {
+			t.Fatalf("stalled after %d seat(s), want a stall only at %d", i+1, claimStallTrip)
+		}
+	}
+	stalls := h.stalls()
+	if len(stalls) != 1 {
+		t.Fatalf("stalls = %d, want one from %d seats that showed their provider's limit", len(stalls), claimStallTrip)
+	}
+	if p := stallPayload(t, stalls[0]); p.Seats != claimStallTrip {
+		t.Fatalf("payload %+v, want %d seats", p, claimStallTrip)
+	}
+}
+
+// A seat held for its provider's limit that claims later (the limit reset, or
+// its person typed into it) answers its own failure: the claim takes it out
+// of the streak, so two more held seats do not trip a stall, and the third
+// after the claim does.
+func TestClaimStallGuardAClaimAfterAProviderLimitAnswersIt(t *testing.T) {
+	h := newClaimStallHarness(t)
+	h.demand[stallTemplate] = []string{"step-1", "step-2", "step-3", "step-4", "step-5"}
+	h.pass(stallTemplate)
+	held := func(trigger string) stallSeat {
+		s := h.spawn(stallTemplate, trigger)
+		h.advance(30 * time.Second)
+		h.wake(s)
+		h.advance(idleClaimNudgeGrace)
+		h.limitHold(s)
+		return s
+	}
+	held("step-1")
+	reset := held("step-2")
+	h.advance(idleClaimNudgeBusyHoldLimit)
+	h.claim(reset)
+	h.demand[stallTemplate] = []string{"step-1", "step-3", "step-4", "step-5"}
+	held("step-3")
+	held("step-4")
+	if stalls := h.stalls(); len(stalls) != 0 {
+		t.Fatalf("stalls %v, want none: the claim answered the holds before it", stalls)
+	}
+	held("step-5")
+	if stalls := h.stalls(); len(stalls) != 1 {
+		t.Fatalf("stalls = %d, want one at the third held seat after the claim", len(stalls))
+	}
+}
+
 // The work ladder's trigger escalation is a failure on its own while the
 // trigger waits; an escalation about work that no longer waits is not.
 func TestClaimStallGuardCountsTheLaddersEscalation(t *testing.T) {

@@ -19,8 +19,13 @@ package main
 //   - its session bead closes failed-create;
 //   - the work ladder escalates its trigger (work.escalated
 //     trigger_unanswered: a nudge about it went unanswered a base later);
-//   - it has been awake claimStallDeadline without claiming; or
-//   - its session bead closes unclaimed after being awake that long.
+//   - it has been awake claimStallDeadline without claiming;
+//   - its session bead closes unclaimed after being awake that long; or
+//   - its session bead shows the claim backstop holding its nudge for a
+//     provider's limit (idle_claim_nudge_hold provider_limit: the backstop
+//     read the provider's "You've hit your … limit" answer on its screen).
+//     It cannot claim before the limit resets, so it fails then, not at the
+//     claim deadline.
 //     A seat CLAIMED each time its session bead's work_started cell names a
 //     newer claim, and each time a work bead it was waiting on moves to
 //     in_progress under its session id. A claim answers the failures dated at
@@ -49,8 +54,12 @@ package main
 //
 // It holds no judgment: the thresholds are constants, the comparisons are
 // counts and times, and it never touches a bead; only the controller's spawn
-// count changes. It draws no conclusion about a provider: a pack that
-// classifies provider errors says so through provider-health.json. Its state is
+// count changes. It reads no screen itself. One of its failures comes from a
+// screen read all the same: the claim backstop's provider_limit hold, which
+// the backstop sets from runtime.ProviderRateLimitNow, a screen matcher in
+// core. The guard counts that hold as one seat's failure, as it counts an
+// overdue seat. It pauses nothing by provider: a pack that classifies provider
+// errors says so through provider-health.json. Its state is
 // in memory: a controller restart forgets it, and the guard re-learns after
 // claimStallTrip more seats fail. Like the claim-loop guard, it withholds only
 // default routed-work demand: a custom scale_check is a number with no beads
@@ -358,6 +367,9 @@ func (g *claimStallGuard) observeSeat(b beads.Bead, closed bool, at time.Time) [
 		}
 		alerts = append(alerts, g.claimedLocked(seat, claimedAt)...)
 	}
+	if !seat.claimed && claimStallProviderLimitHeld(b.Metadata) && g.templateFor(template).waits(seat.trigger) {
+		alerts = append(alerts, g.failedLocked(seat, at)...)
+	}
 	if closed && !seat.closed {
 		seat.closed = true
 		failedCreate := strings.TrimSpace(b.Metadata["state"]) == "failed-create"
@@ -367,6 +379,14 @@ func (g *claimStallGuard) observeSeat(b beads.Bead, closed bool, at time.Time) [
 		}
 	}
 	return alerts
+}
+
+// claimStallProviderLimitHeld reports whether a session bead's metadata shows
+// the claim backstop holding its nudge for a provider's limit on its screen
+// (claimHoldProviderLimit, poolClaimBackstop.providerLimitHolds).
+func claimStallProviderLimitHeld(md map[string]string) bool {
+	reason, _ := parseClaimHold(md[idleClaimNudgeHoldKey])
+	return reason == claimHoldProviderLimit
 }
 
 // observeWork folds a notification about a bead some template's demand waits

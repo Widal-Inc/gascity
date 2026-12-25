@@ -1754,6 +1754,14 @@ func TestContainsProviderRateLimitScreen(t *testing.T) {
 	}{
 		{name: "gemini usage limit", content: "Usage limit reached for gemini-3-flash-preview.", want: true},
 		{name: "claude hit limit", content: "You've hit your limit, Pro plan", want: true},
+		// HER-671: a coder's screen on 5 Dec 2026, its account at its weekly
+		// limit. Only the limit's own line was on the screen.
+		{name: "claude weekly limit", content: claudeWeeklyLimitPane, want: true},
+		{name: "claude session limit", content: "You've hit your session limit · resets 8:40am", want: true},
+		{name: "claude hit limit with a curly apostrophe", content: "You’ve hit your limit · resets 2pm (America/Los_Angeles)", want: true},
+		{name: "hit your words with no limit after them", content: "Limit reached? No. You've hit your stride", want: false},
+		{name: "codex usage limit", content: "■ You've hit your usage limit. Visit https://chatgpt.com/codex/settings/usage to purchase more credits", want: true},
+		{name: "a limit line in a box", content: "│ You've hit your weekly limit · resets 10pm (UTC) │", want: true},
 		{name: "claude rate limit options", content: "/rate-limit-options", want: true},
 		{name: "provider menu shape", content: "Rate limit reached\n1. Keep trying\n2. Stop", want: true},
 		{name: "claude spend limit modal", content: claudeSpendLimitModal, want: true},
@@ -1763,10 +1771,88 @@ func TestContainsProviderRateLimitScreen(t *testing.T) {
 		{name: "generic lower-case mention", content: "rate limit exceeded", want: false},
 		{name: "normal output", content: "Hello world", want: false},
 	}
+	// A coder at work on this code shows these lines (HER-671 review): none
+	// is a provider's answer.
+	for _, line := range notALimitLines {
+		tests = append(tests, struct {
+			name    string
+			content string
+			want    bool
+		}{name: "not a limit: " + line, content: line})
+	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := ContainsProviderRateLimitScreen(tt.content); got != tt.want {
 				t.Errorf("ContainsProviderRateLimitScreen(%q) = %v, want %v", tt.content, got, tt.want)
+			}
+		})
+	}
+}
+
+// claudeWeeklyLimitPane is the bottom of a Claude Code screen whose account
+// is at its weekly limit: the answer to a claim nudge (HER-671, 5 Dec 2026).
+const claudeWeeklyLimitPane = `> Run gc hook --claim --drain-ack --json now; if it returns work, execute it immediately.
+  ⎿  You've hit your weekly limit · resets 10pm (UTC)
+
+╭──────────────────────────────────────────────────────────────────╮
+│ >                                                                │
+╰──────────────────────────────────────────────────────────────────╯
+  ⏵⏵ bypass permissions on (shift+tab to cycle)`
+
+// notALimitLines are lines a coder at work on this code can show, a diff, a
+// line of code, a log or prose, that quote the limit's words or share them.
+// None of them is a provider refusing a turn.
+var notALimitLines = []string{
+	`+ {name: "claude session limit", content: "You've hit your session limit · resets 8:40am", want: true},`,
+	`content: "You've hit your weekly limit · resets 10pm (UTC)",`,
+	`if strings.Contains(out, "You've hit your weekly limit") {`,
+	`2026-12-05T13:56:50Z idle-claim-nudge: session-a shows its provider's limit ("You've hit your weekly limit")`,
+	`● The coder showed "You've hit your weekly limit · resets 10pm (UTC)" after each nudge.`,
+	"- `You've hit your session limit` is Claude Code's wording.",
+	"Claude Code's \"You've hit your weekly limit\" does not match before this change.",
+	"You've hit your stride; the rate limit is fine.",
+	"You've hit your target for the week, so the limit stays.",
+}
+
+func TestProviderRateLimitNow(t *testing.T) {
+	t.Parallel()
+	padded := claudeWeeklyLimitPane + strings.Repeat("\n", 40)
+	for _, tt := range []struct {
+		name, content, want string
+	}{
+		{name: "the answer above the prompt, the screen padded below", content: padded, want: "⎿  You've hit your weekly limit · resets 10pm (UTC)"},
+		{name: "codex usage limit", content: "■ You've hit your usage limit. Visit https://chatgpt.com/codex/settings/usage to purchase more credits\n\n› ", want: "■ You've hit your usage limit. Visit https://chatgpt.com/codex/settings/usage to purchase more credits"},
+		{name: "an old answer far up the scrollback", content: claudeWeeklyLimitPane + strings.Repeat("\n● Edited src/a.ts", providerRateLimitTailLines)},
+		{name: "gemini usage limit: the CLI may go on with another model", content: "Usage limit reached for gemini-3-flash-preview.\n> "},
+		{name: "a modal is read on a session that died, not on a live one", content: claudeSpendLimitModal},
+		{name: "a rate-limit menu is read on a session that died, not on a live one", content: "Rate limit reached\n1. Keep trying\n2. Stop"},
+		{name: "a coder's diff and summary of this code", content: strings.Join(notALimitLines, "\n")},
+		{name: "normal output", content: "Reading the ticket.\nEditing src/a.ts"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ProviderRateLimitNow(tt.content); got != tt.want {
+				t.Errorf("ProviderRateLimitNow() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestProviderRateLimitLine(t *testing.T) {
+	t.Parallel()
+	long := "You've hit your weekly limit · resets 10pm (UTC) " + strings.Repeat("x", 300)
+	for _, tt := range []struct {
+		name, content, want string
+	}{
+		{name: "claude weekly limit", content: claudeWeeklyLimitPane, want: "⎿  You've hit your weekly limit · resets 10pm (UTC)"},
+		{name: "the newest of two", content: "Usage limit reached for gemini-3-flash-preview.\nworking\n  You've hit your session limit · resets 8:40am  \n", want: "You've hit your session limit · resets 8:40am"},
+		{name: "curly apostrophe kept as written", content: "You’ve hit your limit · resets 2pm", want: "You’ve hit your limit · resets 2pm"},
+		{name: "a modal has no one line", content: claudeSpendLimitModal, want: ""},
+		{name: "normal output", content: "Reading the ticket.\nEditing src/a.ts", want: ""},
+		{name: "a long line is cut", content: long, want: long[:providerRateLimitLineMax]},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ProviderRateLimitLine(tt.content); got != tt.want {
+				t.Errorf("ProviderRateLimitLine(%q) = %q, want %q", tt.content, got, tt.want)
 			}
 		})
 	}
