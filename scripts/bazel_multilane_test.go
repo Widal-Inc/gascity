@@ -2223,7 +2223,7 @@ func TestBazelForkUnitLaneRunner(t *testing.T) {
 	}
 	for _, want := range []string{
 		`[ "${RUNNER_ENVIRONMENT:-}" = self-hosted ] && [ "$OWNER_ID" != ` + gastownhallOwnerID + ` ] && [ "$LANE" = unit ]`,
-		"args+=(--test_timeout=180,900,2700,10800)",
+		"args+=(--test_timeout=180,900,2700,10800 --local_resources=cpu=6)",
 	} {
 		if !strings.Contains(test.Run, want) {
 			t.Errorf("test step run lacks %q", want)

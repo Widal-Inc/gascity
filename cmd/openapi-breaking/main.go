@@ -35,8 +35,10 @@ const (
 	defaultRevision = "internal/api/openapi.json"
 	defaultPolicy   = "internal/api/openapi-breaking.toml"
 	defaultUpstream = "origin/main"
-	// oasdiffTimeout bounds one oasdiff run; the full spec diffs in ~5s.
-	oasdiffTimeout = 5 * time.Minute
+	// oasdiffTimeout bounds one oasdiff run (pinned 1.33.0): the full spec
+	// diffs in seconds on a quiet host, but a run on a loaded runner at
+	// under one core has needed minutes of CPU, so the limit only stops a hang.
+	oasdiffTimeout = 20 * time.Minute
 )
 
 type options struct {

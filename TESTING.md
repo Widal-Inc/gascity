@@ -675,10 +675,12 @@ endpoints, credentials, timeouts, download and parallelism policy.
   self-hosted too: the owner id tells them apart) it also passes
   `--test_timeout=180,900,2700,10800`, three times Bazel's default for each
   test size, since tests there share a loaded host (11 tests hit the 300 s
-  limit under load and passed alone), and skips the push-to-main
-  `actions/cache` saves, whose upload from such a host is too slow. The other lanes stay on `ubuntu-24.04`; an owner whose acceptance or
-  integration lanes also run short of room moves them by extending the same
-  expression in `bazel.yml`'s `lane` job.
+  limit under load and passed alone), and `--local_resources=cpu=6` (a
+  simulator range took 474 s with twelve actions at once and 285 s with six),
+  and skips the push-to-main `actions/cache` saves, whose upload from such a
+  host is too slow. The other lanes stay on `ubuntu-24.04`; an owner whose
+  acceptance or integration lanes also run short of room moves them by
+  extending the same expression in `bazel.yml`'s `lane` job.
 
 **Pre-push.** `.githooks/pre-push` runs the suite through
 `.githooks/lib/push-suite.sh` when a push changes Go sources. Mode by

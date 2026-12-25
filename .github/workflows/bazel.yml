@@ -735,11 +735,16 @@ jobs:
           # Bazel's defaults. Only the unit lane: the tagged lanes set their
           # own single --test_timeout in .bazelrc. A command-line flag, not a
           # .bazelrc line: the setting belongs to this runner, not to the
-          # lane everywhere. Upstream's Blacksmith runners also report
+          # lane everywhere. Six CPUs for tests and the simulator steps (not
+          # the cache lookups): twelve actions at once ran one simulation
+          # range in 474 s, six in 285 s and three in 214 s (alone 180 s),
+          # so six halves each test's time for about 17 percent of the
+          # throughput, and most of the red tests had missed short waits
+          # under that load. Upstream's Blacksmith runners also report
           # self-hosted, so the owner id (the same test as runs-on) keeps
           # this to a fork's own runner.
           if [ "${RUNNER_ENVIRONMENT:-}" = self-hosted ] && [ "$OWNER_ID" != 255961667 ] && [ "$LANE" = unit ]; then
-            args+=(--test_timeout=180,900,2700,10800)
+            args+=(--test_timeout=180,900,2700,10800 --local_resources=cpu=6)
           fi
           rc=0
           start=$(date +%s)
