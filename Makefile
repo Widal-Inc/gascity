@@ -318,7 +318,9 @@ check-dolt:
 ## check-version-tag: verify HEAD's release tag (if any) is a clean stable vX.Y.Z
 ## No-op on untagged HEADs, so safe to run on every checkout. Used by release.yml
 ## to reject pre-release tags (vX.Y.Z-rc1, -beta, etc.) — the release workflow
-## publishes stable releases only.
+## publishes stable releases only. RELEASE_TAG_EXTRA_PATTERN (an extended
+## regex, unset upstream) names one more accepted shape; only a fork's
+## release.yml sets it.
 check-version-tag:
 	@TAG=$$(git describe --tags --exact-match HEAD 2>/dev/null || true); \
 	if [ -z "$$TAG" ]; then \
@@ -327,6 +329,10 @@ check-version-tag:
 	fi; \
 	if echo "$$TAG" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+$$'; then \
 		echo "check-version-tag: OK ($$TAG is a stable release tag)"; \
+		exit 0; \
+	fi; \
+	if [ -n "$$RELEASE_TAG_EXTRA_PATTERN" ] && echo "$$TAG" | grep -qE "$$RELEASE_TAG_EXTRA_PATTERN"; then \
+		echo "check-version-tag: OK ($$TAG matches the extra release tag pattern)"; \
 		exit 0; \
 	fi; \
 	if echo "$$TAG" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+-'; then \

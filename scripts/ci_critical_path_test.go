@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -1127,7 +1128,10 @@ func TestReleaseRunsInWidalFork(t *testing.T) {
 	}{
 		{"gastownhall/gascity", "refs/tags/v1.6.0", "v1.6.0", true},
 		{"Widal-Inc/gascity", "refs/tags/v1.6.0", "v1.6.0", true},
-		{"Widal-Inc/gascity", "refs/tags/v1.6.0-widal.1", "v1.6.0-widal.1", false},
+		{"Widal-Inc/gascity", "refs/tags/v1.6.0-widal.1", "v1.6.0-widal.1", true},
+		{"Widal-Inc/gascity", "refs/tags/v1.6.0-rc1", "v1.6.0-rc1", false},
+		{"gastownhall/gascity", "refs/tags/v1.6.0-widal.1", "v1.6.0-widal.1", false},
+		{"someone/gascity", "refs/tags/v1.6.0-widal.1", "v1.6.0-widal.1", false},
 		{"Widal-Inc/gascity", "refs/heads/main", "main", false},
 		{"someone/gascity", "refs/tags/v1.6.0", "v1.6.0", false},
 	}
@@ -1135,6 +1139,7 @@ func TestReleaseRunsInWidalFork(t *testing.T) {
 		cond := strings.NewReplacer(
 			"startsWith(github.ref, 'refs/tags/v')", fmt.Sprint(strings.HasPrefix(tc.ref, "refs/tags/v")),
 			"!contains(github.ref_name, '-')", fmt.Sprint(!strings.Contains(tc.refName, "-")),
+			"contains(github.ref_name, '-widal.')", fmt.Sprint(strings.Contains(tc.refName, "-widal.")),
 		).Replace(job.If)
 		ctx := map[string]string{"github.repository": tc.repo}
 		if got := evalGHIf(t, cond, ctx); got != tc.want {
@@ -1156,9 +1161,11 @@ func TestReleaseRunsInWidalFork(t *testing.T) {
 		}
 	}
 
-	var replaceIf, tagsIf, goreleaserArgs string
+	var replaceIf, tagsIf, goreleaserArgs, tagPattern string
 	for _, step := range job.Steps {
 		switch step.Name {
+		case "Verify release tag is stable":
+			tagPattern = step.Env["RELEASE_TAG_EXTRA_PATTERN"]
 		case "Reject replace directives in go.mod":
 			replaceIf = step.If
 		case "Ignore other tags on the release commit":
@@ -1176,6 +1183,13 @@ func TestReleaseRunsInWidalFork(t *testing.T) {
 		"Widal-Inc/gascity":   {false, true, "release --clean --skip=announce"},
 		"someone/gascity":     {true, false, "release --clean --skip=publish --skip=announce"},
 	} {
+		wantPattern := ""
+		if repo == "Widal-Inc/gascity" {
+			wantPattern = "^v[0-9]+[.][0-9]+[.][0-9]+-widal[.][0-9]+$"
+		}
+		if got := interpolateGH(t, tagPattern, map[string]string{"github.repository": repo}); got != wantPattern {
+			t.Errorf("extra release tag pattern for %s = %q, want %q", repo, got, wantPattern)
+		}
 		ctx := map[string]string{"github.repository": repo}
 		if got := evalGHIf(t, replaceIf, ctx); got != want.replaceCheck {
 			t.Errorf("go.mod replace check for %s runs = %v, want %v", repo, got, want.replaceCheck)
@@ -1185,6 +1199,54 @@ func TestReleaseRunsInWidalFork(t *testing.T) {
 		}
 		if got := strings.Join(strings.Fields(interpolateGH(t, goreleaserArgs, ctx)), " "); got != want.args {
 			t.Errorf("GoReleaser args for %s = %q, want %q", repo, got, want.args)
+		}
+	}
+}
+
+// TestCheckVersionTagExtraPattern runs the Makefile's tag check on a scratch
+// repository. Without RELEASE_TAG_EXTRA_PATTERN it keeps accepting only
+// vX.Y.Z; with the fork's pattern it also accepts vX.Y.Z-widal.N and still
+// refuses every other suffix.
+func TestCheckVersionTagExtraPattern(t *testing.T) {
+	const forkPattern = "^v[0-9]+[.][0-9]+[.][0-9]+-widal[.][0-9]+$"
+	makefile := filepath.Join(repoRoot(t), "Makefile")
+	cases := []struct {
+		tag            string
+		upstream, fork bool
+	}{
+		{"v1.6.0", true, true},
+		{"v1.6.0-widal.1", false, true},
+		{"v1.6.0-widal.12", false, true},
+		{"v1.6.0-rc1", false, false},
+		{"v1.6.0-widal", false, false},
+		{"v1.6.0-widal.1-x", false, false},
+		{"v1.6.0-xwidal.1", false, false},
+	}
+	for _, tc := range cases {
+		dir := t.TempDir()
+		for _, args := range [][]string{
+			{"init", "-q"},
+			{"-c", "user.email=ci@example.invalid", "-c", "user.name=ci", "commit", "-q", "--allow-empty", "-m", "release"},
+			{"tag", tc.tag},
+		} {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		for mode, want := range map[string]bool{"upstream": tc.upstream, "fork": tc.fork} {
+			pattern := ""
+			if mode == "fork" {
+				pattern = forkPattern
+			}
+			cmd := exec.Command("make", "--no-print-directory", "-f", makefile, "check-version-tag")
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "RELEASE_TAG_EXTRA_PATTERN="+pattern)
+			out, err := cmd.CombinedOutput()
+			if got := err == nil; got != want {
+				t.Errorf("check-version-tag on %s (%s) accepted = %v, want %v\n%s", tc.tag, mode, got, want, out)
+			}
 		}
 	}
 }
