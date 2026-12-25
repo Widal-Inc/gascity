@@ -1073,8 +1073,7 @@ func TestMacRegressionForkLimits(t *testing.T) {
 			t.Errorf("process shard job name for owner %s = %q, want it to end in \"of %s\"", owner, name, want.total)
 		}
 		for _, step := range shards.Steps {
-			switch strings.TrimSpace(step.Run) {
-			case "make test-productmetrics-testhook":
+			if strings.TrimSpace(step.Run) == "make test-productmetrics-testhook" {
 				for _, shard := range want.shards {
 					ctx["matrix.shard"] = fmt.Sprint(shard)
 					if evalGHIf(t, step.If, ctx) != (shard == want.tagged) {
