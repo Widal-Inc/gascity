@@ -20,6 +20,10 @@ go_binary(
 
 go_test(
     name = "openapi-breaking_test",
+    # Large: one oasdiff run of the full spec has taken over 170 s of CPU
+    # with nothing else running and gets under one core in a loaded lane,
+    # more than a medium test's limit (300 s).
+    size = "large",
     srcs = [
         "committed_spec_test.go",
         "gate_test.go",
@@ -34,10 +38,6 @@ go_test(
         "@openapi_base_spec//:source.txt",
     ],
     embed = [":openapi-breaking_lib"],
-    # Large: one oasdiff run of the full spec has taken over 170 s of CPU
-    # with nothing else running and gets under one core in a loaded lane,
-    # more than a medium test's limit (300 s).
-    size = "large",
     # The pinned oasdiff (MODULE.bazel), required so the end-to-end proof
     # never skips into a cached pass, and the gate's base spec
     # (tools/bazel/rules/openapi_base_spec.bzl): TestCommittedSpecAgainstBase
