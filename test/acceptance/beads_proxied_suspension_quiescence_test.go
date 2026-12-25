@@ -245,7 +245,7 @@ func newQuiescenceCity(t *testing.T) *quiescenceCity {
 		if !t.Failed() {
 			return
 		}
-		t.Logf("all rig-targeted shim calls:\n%s", strings.Join(scopeCallsUnder(shim.read(t), rigDir), "\n"))
+		t.Logf("all rig-targeted shim calls:\n%s", strings.Join(shim.callsUnder(t, rigDir), "\n"))
 		if data, err := os.ReadFile(bdTrace.Path); err == nil {
 			for _, line := range strings.Split(string(data), "\n") {
 				// The Go trace also captures bd calls whose scope-specific
