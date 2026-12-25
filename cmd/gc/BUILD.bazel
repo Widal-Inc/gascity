@@ -2988,6 +2988,10 @@ SIM_RANGES = ["%s_%d" % (name, i) for name in SIM_CORPORA for i in range(16)]
 
 [go_test_run(
     name = "%s_%d_run" % (name, i),
+    # A range's 64 seeds take 580-815 s on a host shared with other work (a
+    # fork's self-hosted runner), against the rule's 300 s default; the
+    # limit only stops a hang. --test_timeout does not reach a build action.
+    timeout = 1800,
     testonly = True,
     outs = {"GC_V2_SIM_COVERAGE": "%s_%d.census.json" % (name, i)},
     args = ["-test.run=^%s$" % test],

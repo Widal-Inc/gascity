@@ -262,3 +262,30 @@ func readFixture(t *testing.T, name string) []byte {
 	}
 	return data
 }
+
+// TestCheckSkipsOasdiffForIdenticalSpecs: byte-identical base and revision
+// specs cannot break a client, and oasdiff takes minutes of CPU on the full
+// spec, so the gate answers without running it. A binary that fails when it
+// is run proves it is not.
+func TestCheckSkipsOasdiffForIdenticalSpecs(t *testing.T) {
+	dir := t.TempDir()
+	spec := filepath.Join(dir, "openapi.json")
+	if err := os.WriteFile(spec, []byte(`{"openapi":"3.0.3"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fake := filepath.Join(dir, "oasdiff")
+	if err := os.WriteFile(fake, []byte("#!/bin/sh\necho 'oasdiff must not run' >&2\nexit 3\n"), 0o700); err != nil { //nolint:gosec // a test script must be executable
+		t.Fatal(err)
+	}
+	policy := filepath.Join(dir, "policy.toml")
+	if err := os.WriteFile(policy, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	v, err := check(context.Background(), options{Oasdiff: fake, BaseFile: spec, Revision: spec, Policy: policy})
+	if err != nil {
+		t.Fatalf("check on identical specs: %v", err)
+	}
+	if len(v.Unwaived) != 0 || len(v.Waived) != 0 {
+		t.Errorf("identical specs produced findings: %+v", v)
+	}
+}

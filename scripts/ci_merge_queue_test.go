@@ -258,11 +258,12 @@ var mergeQueueEventExprs = map[string]string{
 	"bazel.yml jobs.lane.steps[OpenAPI breaking-change base spec].if":                      "true",
 	"bazel.yml jobs.lane.steps[OpenAPI breaking-change base spec].env.BASE_SHA":            mergeQueueBaseSHA,
 	"bazel.yml jobs.lane.steps[ci-analytics].env.PR_HINT":                                  "0",
-	"bazel.yml jobs.lane.steps[Save LLVM archive cache].if":                                "false",       // push to main saves
-	"bazel.yml jobs.lane.steps[Save Bazel runner cache].if":                                "false",       // push to main saves
-	"bazel.yml jobs.lane.steps[Save Bazelisk and Bazel].if":                                "false",       // push to main saves
-	"bazel.yml jobs.gate.steps[Evaluate].env.EVENT":                                        "merge_group", // logged only
-	"bazel.yml jobs.coverage.if":                                                           "false",       // nightly/dispatch only
+	"bazel.yml jobs.lane.runs-on":                                                          "blacksmith-8vcpu-ubuntu-2404", // upstream's unit lane on Blacksmith (a fork's own merge group would pick its owner's self-hosted runner instead)
+	"bazel.yml jobs.lane.steps[Save LLVM archive cache].if":                                "false",                        // push to main saves
+	"bazel.yml jobs.lane.steps[Save Bazel runner cache].if":                                "false",                        // push to main saves
+	"bazel.yml jobs.lane.steps[Save Bazelisk and Bazel].if":                                "false",                        // push to main saves
+	"bazel.yml jobs.gate.steps[Evaluate].env.EVENT":                                        "merge_group",                  // logged only
+	"bazel.yml jobs.coverage.if":                                                           "false",                        // nightly/dispatch only
 	"bazel.yml jobs.coverage.steps[worker-env].env.DEFAULT_BRANCH":                         "main",
 	"bazel.yml jobs.sync-check.steps[pin].env.DEFAULT_BRANCH":                              "main",
 	"bazel.yml jobs.coverage.steps[ci-analytics].env.PR_HINT":                              "0",

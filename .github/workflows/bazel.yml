@@ -472,9 +472,25 @@ jobs:
     # measurements per lane (ga-vnycm2.8, seeded runner cache) took 34-58 s
     # on 2 vCPU, 23-34 s on 4 and 15-19 s on 8. Unit and acceptance are the
     # critical lanes (ga-vnycm2.12). A fork repository's own CI (mode local)
-    # has no Blacksmith: ubuntu-24.04.
-    runs-on: ${{ github.repository_owner_id != '255961667' && 'ubuntu-24.04' || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}
-    timeout-minutes: 90
+    # has no Blacksmith: ubuntu-24.04, except the unit lane. GitHub's free
+    # hosted runner (4 vCPU, 16 GB) shuts the unit lane down after 14-39
+    # minutes (compiling cmd/gc's tests alone needs ~11 GiB), so in a fork
+    # it runs on the fork owner's self-hosted runner, the label
+    # widal-fork-linux (ephemeral Docker runners on the owner's host, one
+    # container per job: the city's docs/fork-ci-runners.md). A single label
+    # string, not a list: the runner has it besides self-hosted, linux and
+    # x64, and no hosted runner does. The repository variable
+    # FORK_HEAVY_RUNNER names the label instead: set it to ubuntu-24.04 to
+    # move the lane back to the hosted runner without a code change. Only a
+    # run whose head is in this repository gets the self-hosted runner (a
+    # repo-level runner takes any job that asks for its label, so a pull
+    # request from a fork of the fork never runs there); every other event
+    # (push, merge group, dispatch, schedule) has its head here. The unit
+    # lane's timeout is 360 minutes there (and in a fork's hosted fallback,
+    # whose own limit is 360 too): under the host's load it ran past two
+    # hours. Upstream's own runs keep 90.
+    runs-on: ${{ github.repository_owner_id != '255961667' && (matrix.lane == 'unit' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.FORK_HEAVY_RUNNER || 'widal-fork-linux') || 'ubuntu-24.04') || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}
+    timeout-minutes: ${{ github.repository_owner_id != '255961667' && matrix.lane == 'unit' && 360 || 90 }}
     permissions:
       contents: read
       issues: read # worker-env drift issues (tools/rbe/worker-env-drift)
@@ -705,10 +721,35 @@ jobs:
           CMD: ${{ matrix.cmd }}
           MODE: ${{ needs.rbe.outputs.mode }}
           LANE: ${{ matrix.lane }}
+          OWNER_ID: ${{ github.repository_owner_id }}
           EVIDENCE_ONLY: ${{ matrix.evidence-only == true }}
         run: |
           set -o pipefail
           read -r -a args <<<"$CMD"
+          # On the fork owner's self-hosted runner the unit lane shares the
+          # host with the owner's other work: on 20 Dec, 11 tests hit their
+          # size's default limit (300 s for a medium test, which is most of
+          # them) under that load and all passed alone in 111-296 s. Three
+          # times each size's default (short, moderate, long, eternal:
+          # 60, 300, 900, 3600 s) there; the hosted and upstream runs keep
+          # Bazel's defaults. Only the unit lane: the tagged lanes set their
+          # own single --test_timeout in .bazelrc. A command-line flag, not a
+          # .bazelrc line: the setting belongs to this runner, not to the
+          # lane everywhere. Twelve of the runner's sixteen CPUs for tests and
+          # the simulator steps (not the cache lookups): twelve actions at
+          # once ran one simulation range in 474 s, six in 285 s and three in
+          # 214 s (alone 180 s), and most of the red tests had missed short
+          # waits under that load. Not fewer than twelve: workladder_test is
+          # tagged resources:cpu:8, and with only six to hand out Bazel ran
+          # each of its 36 parts alone and held everything else back (one
+          # action at a time, three CPUs used). Upstream's Blacksmith runners
+          # also report self-hosted, so the owner id (the same test as runs-on) keeps
+          # this to a fork's own runner.
+          serial_retry=0
+          if [ "${RUNNER_ENVIRONMENT:-}" = self-hosted ] && [ "$OWNER_ID" != 255961667 ] && [ "$LANE" = unit ]; then
+            args+=(--test_timeout=180,900,2700,10800 --local_resources=cpu=12)
+            serial_retry=1
+          fi
           rc=0
           start=$(date +%s)
           bazel "${args[@]}" \
@@ -716,6 +757,44 @@ jobs:
             --build_event_json_file="$RUNNER_TEMP/bazel-bep.json" \
             --execution_log_compact_file="$RUNNER_TEMP/bazel-exec.log.zst" \
             --experimental_build_event_upload_strategy=local || rc=$?
+          # One serial retry of the tests that failed, on the fork owner's
+          # own runner only. Even with twelve CPUs the host is shared and the
+          # container's CPU quota throttles it, and most tests that failed
+          # missed short waits under that load. Every first-pass failure is
+          # listed in the step summary and as a warning; the lane is green
+          # only if all of them pass on the retry, one test at a time
+          # (--local_test_jobs=1). Only when Bazel exited 3 (every target
+          # built, some tests failed): a build failure, or a test that did
+          # not build, is never retried and keeps the lane red.
+          if [ "$rc" -eq 3 ] && [ "$serial_retry" = 1 ]; then
+            failed="$RUNNER_TEMP/first-pass-failed.txt"
+            jq -r 'select(.id.testSummary != null and (.testSummary.overallStatus // "") != "" and (.testSummary.overallStatus | IN("PASSED", "FLAKY", "NO_STATUS") | not)) | .id.testSummary.label' "$RUNNER_TEMP/bazel-bep.json" | sort -u > "$failed" || : > "$failed"
+            if [ -s "$failed" ] && ! jq -e 'select(.id.testSummary != null and .testSummary.overallStatus == "FAILED_TO_BUILD")' "$RUNNER_TEMP/bazel-bep.json" >/dev/null; then
+              {
+                echo "### bazel / $LANE: first-pass test failures ($(wc -l < "$failed" | tr -d ' '))"
+                sed 's/^/- `/; s/$/`/' "$failed"
+                echo "Retrying them once, one test at a time (--local_test_jobs=1)."
+              } | tee -a "$GITHUB_STEP_SUMMARY"
+              while read -r label; do
+                echo "::warning title=first-pass failure::$label"
+              done < "$failed"
+              retry_args=("${args[0]}")
+              for word in "${args[@]:1}"; do
+                case "$word" in -*) retry_args+=("$word") ;; esac
+              done
+              retry_rc=0
+              bazel "${retry_args[@]}" --local_test_jobs=1 \
+                --build_event_json_file="$RUNNER_TEMP/bazel-bep-retry.json" \
+                --experimental_build_event_upload_strategy=local -- $(cat "$failed") || retry_rc=$?
+              if [ "$retry_rc" -eq 0 ]; then
+                echo "All first-pass failures passed on the serial retry." | tee -a "$GITHUB_STEP_SUMMARY"
+                rc=0
+              else
+                echo "The serial retry exited $retry_rc: the lane stays red." | tee -a "$GITHUB_STEP_SUMMARY"
+                rc=$retry_rc
+              fi
+            fi
+          fi
           echo "bazel / $LANE: exit $rc, $(( $(date +%s) - start ))s wall, mode $MODE" | tee -a "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ] && [ "$EVIDENCE_ONLY" = true ]; then
             echo "::warning title=$LANE is evidence-only::bazel exited $rc; not gating (integration until G3)"
@@ -979,7 +1058,7 @@ jobs:
           [ -f "$LLVM_ARCHIVE_DIR/file" ] && fetched=true
           echo "fetched=$fetched" >> "$GITHUB_OUTPUT"
       - name: Save LLVM archive cache
-        if: always() && matrix.lane == 'unit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.llvm-fetched.outputs.fetched == 'true' && steps.llvm.outputs.cache-hit != 'true'
+        if: always() && matrix.lane == 'unit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && (github.repository_owner_id == '255961667' || runner.environment != 'self-hosted') && steps.llvm-fetched.outputs.fetched == 'true' && steps.llvm.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ steps.llvm.outputs.path }}
@@ -993,7 +1072,7 @@ jobs:
       # Only a push to main that missed the exact key writes the runner cache
       # (--repository_cache only, never the rc or credentials), from one lane.
       - name: Save Bazel runner cache
-        if: always() && matrix.lane == 'unit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bazel.outcome == 'success' && steps.bazel.outputs.cache-hit != 'true'
+        if: always() && matrix.lane == 'unit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && (github.repository_owner_id == '255961667' || runner.environment != 'self-hosted') && steps.bazel.outcome == 'success' && steps.bazel.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/bazel-ci-cache
@@ -1003,7 +1082,7 @@ jobs:
       # Bazelisk and Bazel"), from the same lane on the same pushes, so the
       # other lanes download neither.
       - name: Save Bazelisk and Bazel
-        if: always() && matrix.lane == 'unit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.bazel.outcome == 'success' && steps.bazel.outputs.bin-cache-hit != 'true'
+        if: always() && matrix.lane == 'unit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && (github.repository_owner_id == '255961667' || runner.environment != 'self-hosted') && steps.bazel.outcome == 'success' && steps.bazel.outputs.bin-cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/bazel-bin
