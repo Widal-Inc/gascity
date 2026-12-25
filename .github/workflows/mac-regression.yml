@@ -238,7 +238,9 @@ jobs:
       - gate
     if: needs.gate.outputs.run_smoke == 'true'
     runs-on: ${{ needs.runner-policy.outputs.runner_macos }}
-    timeout-minutes: 35
+    # A fork's macOS machines are GitHub's free ones, which compile slower than
+    # upstream's Blacksmith runners: 60 minutes there (upstream keeps 35).
+    timeout-minutes: ${{ github.repository_owner_id != '255961667' && 60 || 35 }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
@@ -296,7 +298,9 @@ jobs:
       - gate
     if: needs.gate.outputs.run_smoke == 'true'
     runs-on: ${{ needs.runner-policy.outputs.runner_macos }}
-    timeout-minutes: 35
+    # 90 minutes in a fork (upstream keeps 35); make test-mac's own 15 minute
+    # limit per test program is not changed.
+    timeout-minutes: ${{ github.repository_owner_id != '255961667' && 90 || 35 }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
@@ -323,9 +327,16 @@ jobs:
     if: needs.gate.outputs.run_smoke == 'true'
     runs-on: ${{ needs.runner-policy.outputs.runner_macos }}
     # A soak (go_test_count above 1) runs each shard's tests that many times.
-    timeout-minutes: ${{ (inputs.go_test_count || '1') == '1' && 20 || 90 }}
+    # A fork gets the soak's 90 minutes for every run: a shard spends about 18
+    # minutes compiling the cmd/gc test program before its first test (the
+    # setup restores no Go build cache), and no shard finished in 20.
+    timeout-minutes: ${{ github.repository_owner_id != '255961667' && 90 || (inputs.go_test_count || '1') == '1' && 20 || 90 }}
     strategy:
       fail-fast: false
+      # A fork has few macOS machines at once (11 of 15 jobs got none in 15
+      # minutes, and a job that gets none fails). Two shards beside the quality,
+      # unit and acceptance jobs ask for five at most. Upstream keeps twelve.
+      max-parallel: ${{ github.repository_owner_id != '255961667' && 2 || 12 }}
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
     steps:
@@ -342,13 +353,14 @@ jobs:
       - name: Run cmd/gc process shard
         env:
           GO_TEST_COUNT_INPUT: ${{ inputs.go_test_count || '1' }}
+          FORK_REPO: ${{ github.repository_owner_id != '255961667' }}
         run: |
           case "$GO_TEST_COUNT_INPUT" in
             [1-9] | 10) ;;
             *) echo "go_test_count must be 1 to 10, got '$GO_TEST_COUNT_INPUT'" >&2; exit 1 ;;
           esac
           timeout=20m
-          if [ "$GO_TEST_COUNT_INPUT" != 1 ]; then timeout=80m; fi
+          if [ "$GO_TEST_COUNT_INPUT" != 1 ] || [ "$FORK_REPO" = true ]; then timeout=80m; fi
           make test-cmd-gc-process-shard CMD_GC_PROCESS_SHARD=${{ matrix.shard }} CMD_GC_PROCESS_TOTAL=12 \
             CMD_GC_PROCESS_COUNT="$GO_TEST_COUNT_INPUT" CMD_GC_PROCESS_TIMEOUT="$timeout"
       - name: Run product metrics testhook profile
@@ -363,7 +375,9 @@ jobs:
       - gate
     if: needs.gate.outputs.run_smoke == 'true'
     runs-on: ${{ needs.runner-policy.outputs.runner_macos }}
-    timeout-minutes: 25
+    # 90 minutes in a fork, with the go test limit below it (upstream keeps
+    # 25 and 20).
+    timeout-minutes: ${{ github.repository_owner_id != '255961667' && 90 || 25 }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
@@ -380,7 +394,7 @@ jobs:
           # Mac runs acceptance ~3-4x slower than Linux because launchd
           # mediates the supervisor lifecycle; bump the go-test timeout
           # so the whole binary doesn't panic mid-test.
-          ACCEPTANCE_TIMEOUT: 20m
+          ACCEPTANCE_TIMEOUT: ${{ github.repository_owner_id != '255961667' && '75m' || '20m' }}
         run: make test-acceptance-go
       # The bd contract steps run after a Tier A failure too, so one red step
       # does not hide the others.

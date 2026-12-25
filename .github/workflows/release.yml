@@ -17,7 +17,10 @@ permissions: {}
 jobs:
   release:
     name: Release
-    if: ${{ github.repository == 'gastownhall/gascity' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+    # Runs in the canonical repository and in Widal Inc's fork, which builds
+    # and publishes its own release files from a v* tag; never in other forks.
+    # Attestation, SBOM and the Homebrew formula below stay canonical-only.
+    if: ${{ (github.repository == 'gastownhall/gascity' || github.repository == 'Widal-Inc/gascity') && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -31,6 +34,9 @@ jobs:
           go-version-file: go.mod
 
       - name: Reject replace directives in go.mod
+        # The fork's go.mod replaces the beads module with Widal Inc's fork of
+        # it on purpose, so a release built there cannot be refused for it.
+        if: ${{ github.repository != 'Widal-Inc/gascity' }}
         run: |
           if grep -qE '^replace\s' go.mod; then
             echo "ERROR: go.mod contains replace directives — aborting release."
@@ -38,6 +44,16 @@ jobs:
             grep -n '^replace' go.mod
             exit 1
           fi
+
+      # make check-version-tag reads `git describe --exact-match HEAD`, which
+      # may name another tag on the same commit (the fork also tags the release
+      # commit widal-<sha>) and then fails. Drop the other local tags that
+      # point at HEAD, in the runner's own clone only, so the check reads the
+      # pushed tag.
+      - name: Ignore other tags on the release commit
+        if: ${{ github.repository == 'Widal-Inc/gascity' }}
+        run: |
+          { git tag --points-at HEAD | grep -vxF "${GITHUB_REF_NAME}" || true; } | xargs -r git tag -d
 
       - name: Verify release tag is stable
         run: make check-version-tag
@@ -51,7 +67,7 @@ jobs:
           version: "~> v2"
           args: >
             release --clean
-            ${{ github.repository != 'gastownhall/gascity' && '--skip=publish --skip=announce' || '' }}
+            ${{ github.repository == 'Widal-Inc/gascity' && '--skip=announce' || (github.repository != 'gastownhall/gascity' && '--skip=publish --skip=announce' || '') }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
