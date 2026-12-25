@@ -220,13 +220,15 @@ type multiLaneStep struct {
 }
 
 type multiLaneJob struct {
-	Name        string            `yaml:"name"`
-	If          string            `yaml:"if"`
-	Needs       any               `yaml:"needs"`
-	RunsOn      string            `yaml:"runs-on"`
-	Permissions map[string]string `yaml:"permissions"`
-	Outputs     map[string]string `yaml:"outputs"`
-	Env         map[string]string `yaml:"env"`
+	Name   string `yaml:"name"`
+	If     string `yaml:"if"`
+	Needs  any    `yaml:"needs"`
+	RunsOn string `yaml:"runs-on"`
+	// A string: the lane job sets it from an expression.
+	TimeoutMinutes string            `yaml:"timeout-minutes"`
+	Permissions    map[string]string `yaml:"permissions"`
+	Outputs        map[string]string `yaml:"outputs"`
+	Env            map[string]string `yaml:"env"`
 	// A string: some jobs set it from an expression.
 	ContinueOnError string `yaml:"continue-on-error"`
 	Strategy        struct {
@@ -608,7 +610,11 @@ func TestBazelMultiLaneWorkflowShape(t *testing.T) {
 	// repository's own CI has no Blacksmith: ubuntu-24.04 (ubuntu-latest moves to
 	// an image that cannot load the pinned LLVM runtime)
 	// (TestBazelForkRepositoryFromEventContext).
-	if want := "${{ github.repository_owner_id != '" + gastownhallOwnerID + "' && 'ubuntu-24.04' || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}"; lane.RunsOn != want {
+	// The fork's unit lane alone runs on its owner's self-hosted runner
+	// (label widal-fork-linux, overridable by vars.FORK_HEAVY_RUNNER) for a
+	// run whose head is in the repository, with a 360-minute timeout
+	// (TestBazelForkUnitLaneRunner).
+	if want := "${{ github.repository_owner_id != '" + gastownhallOwnerID + "' && (matrix.lane == 'unit' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.FORK_HEAVY_RUNNER || 'widal-fork-linux') || 'ubuntu-24.04') || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}"; lane.RunsOn != want {
 		t.Errorf("lane runs-on = %q, want %q", lane.RunsOn, want)
 	}
 
@@ -1141,6 +1147,9 @@ var forkRepoEventCases = []struct {
 	extra    map[string]any
 	mode     string // bazel.yml decide (mint answering ro)
 	rfMode   string // review-formulas.yml's mode step
+	// forkUnitRunner: the label the bazel.yml lane job's unit lane runs on
+	// in a fork's own CI ("" where it is not on the self-hosted runner).
+	forkUnitRunner string
 }{
 	{
 		name: "fork PR into gastownhall/gascity", upstream: true,
@@ -1163,17 +1172,30 @@ var forkRepoEventCases = []struct {
 		mode:   "remote", rfMode: "remote",
 	},
 	{
-		name: "PR within a fork", upstream: false,
+		name: "PR within a fork from another fork of it", upstream: false,
 		github: map[string]any{"event_name": "pull_request", "repository": "someone/gascity", "repository_owner": "someone", "repository_owner_id": "31337", "actor": "someone", "ref": "refs/pull/12/merge"},
-		event:  `{"action": "opened", "number": 6969, "pull_request": {"number": 6969, "user": {"login": "someone"}, "head": {"ref": "fix", "repo": {"full_name": "someone/gascity", "fork": true}}, "base": {"ref": "main", "repo": {"full_name": "someone/gascity", "fork": true}}}, "repository": {"full_name": "someone/gascity", "fork": true, "default_branch": "main", "owner": {"login": "someone", "id": 31337}}}`,
-		mode:   "local", rfMode: "local",
+		event:  `{"action": "opened", "number": 6969, "pull_request": {"number": 6969, "user": {"login": "someone"}, "head": {"ref": "fix", "repo": {"full_name": "stranger/gascity", "fork": true}}, "base": {"ref": "main", "repo": {"full_name": "someone/gascity", "fork": true}}}, "repository": {"full_name": "someone/gascity", "fork": true, "default_branch": "main", "owner": {"login": "someone", "id": 31337}}}`,
+		mode:   "local", rfMode: "local", forkUnitRunner: "ubuntu-24.04",
+	},
+	{
+		name: "PR within a fork from a branch of the fork itself", upstream: false,
+		github: map[string]any{"event_name": "pull_request", "repository": "someone/gascity", "repository_owner": "someone", "repository_owner_id": "31337", "actor": "someone", "ref": "refs/pull/12/merge"},
+		event:  `{"action": "opened", "number": 12, "pull_request": {"number": 12, "user": {"login": "someone"}, "head": {"ref": "fix", "repo": {"full_name": "someone/gascity", "fork": true}}, "base": {"ref": "main", "repo": {"full_name": "someone/gascity", "fork": true}}}, "repository": {"full_name": "someone/gascity", "fork": true, "default_branch": "main", "owner": {"login": "someone", "id": 31337}}}`,
+		mode:   "local", rfMode: "local", forkUnitRunner: "widal-fork-linux",
+	},
+	{
+		name: "PR within a fork, repository variable moves the unit lane back", upstream: false,
+		github: map[string]any{"event_name": "pull_request", "repository": "someone/gascity", "repository_owner": "someone", "repository_owner_id": "31337", "actor": "someone", "ref": "refs/pull/12/merge"},
+		event:  `{"action": "opened", "number": 12, "pull_request": {"number": 12, "user": {"login": "someone"}, "head": {"ref": "fix", "repo": {"full_name": "someone/gascity", "fork": true}}, "base": {"ref": "main", "repo": {"full_name": "someone/gascity", "fork": true}}}, "repository": {"full_name": "someone/gascity", "fork": true, "default_branch": "main", "owner": {"login": "someone", "id": 31337}}}`,
+		extra:  map[string]any{"vars.FORK_HEAVY_RUNNER": "ubuntu-24.04"},
+		mode:   "local", rfMode: "local", forkUnitRunner: "ubuntu-24.04",
 	},
 	{
 		name: "push to a fork's main, a gastownhall-named owner", upstream: false,
 		github: map[string]any{"event_name": "push", "repository": "gastownhall/gascity-fork", "repository_owner": "gastownhall", "repository_owner_id": "31337", "actor": "someone", "ref": "refs/heads/main"},
 		event:  `{"ref": "refs/heads/main", "repository": {"full_name": "gastownhall/gascity-fork", "fork": true, "default_branch": "main", "owner": {"login": "gastownhall", "id": 31337}}}`,
 		extra:  map[string]any{"vars.RBE_WEST_WORKERS": "true", "secrets.RBE_WEST_EXECUTOR": "grpcs://executor.invalid"},
-		mode:   "local", rfMode: "local",
+		mode:   "local", rfMode: "local", forkUnitRunner: "widal-fork-linux",
 	},
 }
 
@@ -1242,8 +1264,14 @@ func TestBazelForkRepositoryFromEventContext(t *testing.T) {
 				if c.upstream && !strings.HasPrefix(got, "blacksmith-") {
 					t.Errorf("%s: job %s (lane %s) runs-on %q, want a Blacksmith label upstream", c.name, id, lane, got)
 				}
-				if !c.upstream && got != "ubuntu-24.04" {
-					t.Errorf("%s: job %s (lane %s) runs-on %q in mode %s, want ubuntu-24.04 (no Blacksmith in a fork)", c.name, id, lane, got, mode)
+				// The fork's unit lane runs on the owner's self-hosted
+				// runner when the run's head is in the repository.
+				wantFork := "ubuntu-24.04"
+				if id == "lane" && lane == "unit" && c.forkUnitRunner != "" {
+					wantFork = c.forkUnitRunner
+				}
+				if !c.upstream && got != wantFork {
+					t.Errorf("%s: job %s (lane %s) runs-on %q in mode %s, want %s (no Blacksmith in a fork)", c.name, id, lane, got, mode, wantFork)
 				}
 			}
 		}
@@ -2154,5 +2182,68 @@ func TestBazelSplitStrictLaneGates(t *testing.T) {
 	}
 	if len(alert.Steps) != 1 || !strings.Contains(alert.Steps[0].Run, `endswith("bazel / split-strict")`) {
 		t.Errorf("split-strict-alert must find the lane leg by its job name (bazel / split-strict)")
+	}
+}
+
+// TestBazelForkUnitLaneRunner: the fork's unit lane runs on its owner's
+// self-hosted runner, where GitHub's free hosted runner shuts it down. The
+// lane gets a 360-minute job timeout in a fork (upstream keeps 90), bazel
+// gets three times each size's default test timeout on a self-hosted runner
+// (the unit lane only: the tagged lanes set their own in .bazelrc), and the
+// push-to-main cache saves, which upload from that host at about 200 KiB/s,
+// do not run there.
+func TestBazelForkUnitLaneRunner(t *testing.T) {
+	wf := readMultiLaneWorkflow(t)
+	lane := wf.Jobs["lane"]
+
+	for _, c := range []struct {
+		owner, lane string
+		want        string
+	}{
+		{"31337", "unit", "360"},
+		{"31337", "acceptance", "90"},
+		{"31337", "integration-packages", "90"},
+		{gastownhallOwnerID, "unit", "90"},
+		{gastownhallOwnerID, "acceptance", "90"},
+	} {
+		ctx := map[string]any{"github.repository_owner_id": c.owner, "matrix.lane": c.lane}
+		if got := interpolateGHTyped(t, lane.TimeoutMinutes, ctx); got != c.want {
+			t.Errorf("owner %s lane %s: timeout-minutes %q, want %s", c.owner, c.lane, got, c.want)
+		}
+	}
+
+	var test *multiLaneStep
+	for i, s := range lane.Steps {
+		if s.ID == "test" {
+			test = &lane.Steps[i]
+		}
+	}
+	if test == nil {
+		t.Fatal("lane job has no test step")
+	}
+	for _, want := range []string{
+		`[ "${RUNNER_ENVIRONMENT:-}" = self-hosted ] && [ "$LANE" = unit ]`,
+		"args+=(--test_timeout=180,900,2700,10800)",
+	} {
+		if !strings.Contains(test.Run, want) {
+			t.Errorf("test step run lacks %q", want)
+		}
+	}
+	if strings.Index(test.Run, "--test_timeout=") > strings.Index(test.Run, `bazel "${args[@]}"`) {
+		t.Error("the test step adds --test_timeout after it has run bazel")
+	}
+
+	saves := 0
+	for _, s := range lane.Steps {
+		if !strings.HasPrefix(s.Uses, "actions/cache/save@") {
+			continue
+		}
+		saves++
+		if !strings.Contains(s.If, "runner.environment != 'self-hosted'") {
+			t.Errorf("cache save %q runs on a self-hosted runner (if: %q)", s.Name, s.If)
+		}
+	}
+	if saves != 3 {
+		t.Errorf("lane job has %d actions/cache/save steps, want 3 (LLVM archive, Bazel runner cache, Bazelisk and Bazel)", saves)
 	}
 }
