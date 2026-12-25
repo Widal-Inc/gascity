@@ -2233,6 +2233,29 @@ func TestBazelForkUnitLaneRunner(t *testing.T) {
 		t.Error("the test step adds --test_timeout after it has run bazel")
 	}
 
+	// The serial retry of first-pass test failures: only where the
+	// self-hosted block turned it on, only after Bazel exited 3 (tests
+	// failed, everything built), one test at a time, and the lane's result
+	// becomes the retry's.
+	for _, want := range []string{
+		"serial_retry=1",
+		`[ "$rc" -eq 3 ] && [ "$serial_retry" = 1 ]`,
+		"--local_test_jobs=1",
+		"first-pass-failed.txt",
+		`.testSummary.overallStatus == "FAILED_TO_BUILD"`,
+		"rc=$retry_rc",
+	} {
+		if !strings.Contains(test.Run, want) {
+			t.Errorf("test step run lacks the serial retry piece %q", want)
+		}
+	}
+	if strings.Count(test.Run, "serial_retry=1") != 1 || strings.Index(test.Run, "serial_retry=1") > strings.Index(test.Run, `bazel "${args[@]}"`) {
+		t.Error("serial_retry is not set once, inside the self-hosted block, before the first bazel run")
+	}
+	if strings.Index(test.Run, "--local_test_jobs=1") < strings.Index(test.Run, `bazel "${args[@]}"`) {
+		t.Error("the serial retry runs before the first bazel run")
+	}
+
 	saves := 0
 	for _, s := range lane.Steps {
 		if !strings.HasPrefix(s.Uses, "actions/cache/save@") {

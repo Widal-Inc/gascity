@@ -678,7 +678,11 @@ endpoints, credentials, timeouts, download and parallelism policy.
   limit under load and passed alone), and `--local_resources=cpu=6` (a
   simulator range took 474 s with twelve actions at once and 285 s with six),
   and skips the push-to-main `actions/cache` saves, whose upload from such a
-  host is too slow. The other lanes stay on `ubuntu-24.04`; an owner whose
+  host is too slow. When Bazel exits 3 there (everything built, some tests
+  failed), the step lists every first-pass failure in the step summary, runs
+  those tests once more one at a time (`--local_test_jobs=1`), and the lane is
+  green only if all of them pass on the retry; a build failure is never
+  retried. The other lanes stay on `ubuntu-24.04`; an owner whose
   acceptance or integration lanes also run short of room moves them by
   extending the same expression in `bazel.yml`'s `lane` job.
 

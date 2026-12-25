@@ -743,8 +743,10 @@ jobs:
           # under that load. Upstream's Blacksmith runners also report
           # self-hosted, so the owner id (the same test as runs-on) keeps
           # this to a fork's own runner.
+          serial_retry=0
           if [ "${RUNNER_ENVIRONMENT:-}" = self-hosted ] && [ "$OWNER_ID" != 255961667 ] && [ "$LANE" = unit ]; then
             args+=(--test_timeout=180,900,2700,10800 --local_resources=cpu=6)
+            serial_retry=1
           fi
           rc=0
           start=$(date +%s)
@@ -753,6 +755,44 @@ jobs:
             --build_event_json_file="$RUNNER_TEMP/bazel-bep.json" \
             --execution_log_compact_file="$RUNNER_TEMP/bazel-exec.log.zst" \
             --experimental_build_event_upload_strategy=local || rc=$?
+          # One serial retry of the tests that failed, on the fork owner's
+          # own runner only. Even with six CPUs the host is shared and the
+          # container's CPU quota throttles it, and most tests that failed
+          # missed short waits under that load. Every first-pass failure is
+          # listed in the step summary and as a warning; the lane is green
+          # only if all of them pass on the retry, one test at a time
+          # (--local_test_jobs=1). Only when Bazel exited 3 (every target
+          # built, some tests failed): a build failure, or a test that did
+          # not build, is never retried and keeps the lane red.
+          if [ "$rc" -eq 3 ] && [ "$serial_retry" = 1 ]; then
+            failed="$RUNNER_TEMP/first-pass-failed.txt"
+            jq -r 'select(.id.testSummary != null and (.testSummary.overallStatus // "") != "" and (.testSummary.overallStatus | IN("PASSED", "FLAKY", "NO_STATUS") | not)) | .id.testSummary.label' "$RUNNER_TEMP/bazel-bep.json" | sort -u > "$failed" || : > "$failed"
+            if [ -s "$failed" ] && ! jq -e 'select(.id.testSummary != null and .testSummary.overallStatus == "FAILED_TO_BUILD")' "$RUNNER_TEMP/bazel-bep.json" >/dev/null; then
+              {
+                echo "### bazel / $LANE: first-pass test failures ($(wc -l < "$failed" | tr -d ' '))"
+                sed 's/^/- `/; s/$/`/' "$failed"
+                echo "Retrying them once, one test at a time (--local_test_jobs=1)."
+              } | tee -a "$GITHUB_STEP_SUMMARY"
+              while read -r label; do
+                echo "::warning title=first-pass failure::$label"
+              done < "$failed"
+              retry_args=("${args[0]}")
+              for word in "${args[@]:1}"; do
+                case "$word" in -*) retry_args+=("$word") ;; esac
+              done
+              retry_rc=0
+              bazel "${retry_args[@]}" --local_test_jobs=1 \
+                --build_event_json_file="$RUNNER_TEMP/bazel-bep-retry.json" \
+                --experimental_build_event_upload_strategy=local -- $(cat "$failed") || retry_rc=$?
+              if [ "$retry_rc" -eq 0 ]; then
+                echo "All first-pass failures passed on the serial retry." | tee -a "$GITHUB_STEP_SUMMARY"
+                rc=0
+              else
+                echo "The serial retry exited $retry_rc: the lane stays red." | tee -a "$GITHUB_STEP_SUMMARY"
+                rc=$retry_rc
+              fi
+            fi
+          fi
           echo "bazel / $LANE: exit $rc, $(( $(date +%s) - start ))s wall, mode $MODE" | tee -a "$GITHUB_STEP_SUMMARY"
           if [ "$rc" -ne 0 ] && [ "$EVIDENCE_ONLY" = true ]; then
             echo "::warning title=$LANE is evidence-only::bazel exited $rc; not gating (integration until G3)"
