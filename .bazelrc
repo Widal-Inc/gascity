@@ -34,6 +34,7 @@ test --sandbox_writable_path=/tmp/bt
 # GOROOT is resolved hermetically from runfiles (@go_sdk//:srcs) by
 # internal/bazeltest; no client export is required.
 test --test_env=GC_TEST_REPO_ROOT
+test --test_env=TZ=America/Los_Angeles
 
 
 # Action-key parity: pre-push, PR and main runs reuse each other's results
