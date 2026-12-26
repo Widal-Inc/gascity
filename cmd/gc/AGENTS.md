@@ -27,6 +27,31 @@ Keep cache primes, reconciles, journal reads and row refreshes counted until
 their logical operation finishes, including gaps between bd calls: retiring
 a pair during such a gap lets the remaining read restart it after suspension.
 
+# Control dispatcher reads
+
+A control-ready scan never cuts the ready list: neither the in-process leg read
+nor the shell fallback (`--limit=0`) carries a row limit, because the rows
+dropped first are the newest control steps. The per-name and per-route limit
+applies after the pick, not to the read.
+
+Before it reads the list, a scan over a scope that has a ledger token asks the
+scope's database one small question (`controlReadyOpenItemsQuery`): the id,
+assignee, type and metadata of every open, unblocked item, in `issues` and
+`wisps`. The picking stays in Go, with the same names and routes as
+`evaluateControlReady`. The question may show too much, never too little: do
+not filter it by anything the full read can remove later without also proving
+that the full read returns nothing the question dropped (deferral, labels and
+the half-made mark are deliberately not in it). Nothing shown means an empty
+queue; something shown, a failed question or a scope without a token means the
+full read. The epic type is skipped, as both pickings skip it, and no other
+type. bd's ready list also holds items in a custom status of the "active"
+category, which the question does not read: gc creates none, and such an item
+is found by the ten-minute read and named in the log. One look in ten minutes
+reads the full list whatever the question shows, works on any item the question
+missed (asking the question once more first, so a step that became ready during
+the read is no miss) and says so in the log. Do not ask `bd` once per name or
+route: that costs more than one full read.
+
 # Native Beads preflight
 
 A provider-owned direct Dolt scope can enter the native store with an

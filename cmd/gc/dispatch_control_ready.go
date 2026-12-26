@@ -514,11 +514,14 @@ var controlReadyLegSourcesFn = controlReadyLegSources
 // legacy/bare route aliasing, and the instantiating-metadata dedup filter are
 // reproduced exactly by evaluateControlReady.
 //
-// A scan reads the ledger afresh in every case but one: the scope's database
-// reports the working set under which an earlier scan found this dispatcher's
-// queue empty, and that scan is younger than controlReadyUnchangedCeiling
-// (dispatch_control_ready_unchanged.go). The queue is then still empty, and
-// the scan says so without loading the config or opening a store.
+// A scan reads the ledger's whole ready list afresh in every case but two. The
+// scope's database reports the working set under which an earlier scan found
+// this dispatcher's queue empty, and that scan is younger than
+// controlReadyUnchangedCeiling (dispatch_control_ready_unchanged.go): the queue
+// is then still empty, and the scan says so without loading the config or
+// opening a store. Or the database, asked for the open items a dispatcher could
+// own, shows none of its own and a whole read is not due
+// (dispatch_control_ready_own.go).
 func tryControlReadyScan(workQuery, dir string, env map[string]string) (queue []hookBead, handled bool, err error) {
 	parsed, ok := parseControlReadyQuery(workQuery)
 	if !ok {
@@ -543,6 +546,26 @@ func tryControlReadyScan(workQuery, dir string, env map[string]string) (queue []
 	emptyQueue := false
 	defer func() { controlReadyIdle.settle(key, reading, emptyQueue) }()
 
+	// The small question comes before the whole list: only a scope with a
+	// token has a database this process can ask, and every other scope reads
+	// the whole list as it always did.
+	var shown map[string]struct{}
+	now := controlReadyNow()
+	if reading.token != "" && controlReadyIdle.ownQuestionWanted(key, now) {
+		items, err := controlReadyOpenItemsFn(reading.ledger)
+		controlReadyIdle.noteOwnQuestion(key, now, err != nil)
+		if err != nil {
+			workflowTracef("control-ready scan own-items=failed dir=%s reason=%v", dir, err)
+		} else {
+			shown = controlReadyShownIDs(items, parsed, envList)
+			if len(shown) == 0 && !controlReadyIdle.fullReadDue(key, now) {
+				emptyQueue = true
+				workflowTracef("control-ready scan source=own items=%d queue=0 dur=%s", len(items), time.Since(asked))
+				return []hookBead{}, true, nil
+			}
+		}
+	}
+
 	cfg, _ := loadCityConfig(cityPath, io.Discard)
 	start := time.Now()
 	ready, opened, err := controlReadyLegsReady(dir, cityPath, cfg)
@@ -558,6 +581,23 @@ func tryControlReadyScan(workQuery, dir string, env map[string]string) (queue []
 		}
 	}
 	queue = beadsToHookBeads(evaluateControlReady(ready, parsed, envList))
+	controlReadyIdle.noteFullRead(key, now)
+	if shown != nil {
+		missed := controlReadyMissedIDs(queue, shown)
+		if len(missed) > 0 {
+			// A step that became ready while the whole list was being read is
+			// not a gap: the question is asked again, and only what its second
+			// answer does not show either is reported.
+			missed = controlReadyStillMissed(missed, reading.ledger, parsed, envList)
+		}
+		if len(missed) > 0 {
+			// The queue is returned whole: the dispatcher works on what the
+			// question did not show too. Saying so is what keeps a gap in the
+			// question visible.
+			log.Printf("control-ready scan: the own-items question for %s did not show %d item(s) that the full ready read returned for this dispatcher (%s); they are worked on now, and the question's rules need a look", dir, len(missed), strings.Join(missed, ", "))
+			workflowTracef("control-ready scan own-items=missed dir=%s ids=%s", dir, strings.Join(missed, ","))
+		}
+	}
 	// An empty queue is remembered whatever the length of the ready list it was
 	// drawn from: no read is cut short, so an empty answer is a whole one.
 	emptyQueue = len(queue) == 0
