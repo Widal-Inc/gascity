@@ -1,0 +1,109 @@
+name: tests-alone
+
+# Throwaway. Builds gc against another version of the beads library (LIB_MODULE at LIB_COMMIT, by a replace line in go.mod) and runs the
+# tests that could notice: the ones that pin the library's own source, the packages that use the library, and the script tests.
+# The branch that carries this file is deleted afterwards.
+on:
+  push:
+    branches:
+      - probe/tests-alone
+
+permissions:
+  contents: read
+
+env:
+  CGO_ENABLED: "1"
+  LIB_MODULE: github.com/Widal-Inc/beads
+  LIB_COMMIT: 66dbb80dc0d652cce57e1f2778497c8927297023
+
+jobs:
+  part:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [pins and scripts, internal/beads whole, other packages]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: ./.github/actions/go-mod-download
+
+      - name: Tools the tests start
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tmux lsof openssh-client jq g++ libicu-dev
+
+      - name: Fetch the pinned Dolt
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/dolt.tgz" https://github.com/dolthub/dolt/releases/download/v2.6.0/dolt-linux-amd64.tar.gz
+          echo "a8d4c2e2e94b85fd3592cb80748044f846ccfd03d25a536ed1f754baf7da6401  $RUNNER_TEMP/dolt.tgz" | sha256sum -c
+          mkdir -p "$RUNNER_TEMP/dolt"
+          tar xzf "$RUNNER_TEMP/dolt.tgz" -C "$RUNNER_TEMP/dolt"
+
+      - name: Put the other library in
+        run: |
+          set -euo pipefail
+          go mod edit -replace "github.com/steveyegge/beads=$LIB_MODULE@$LIB_COMMIT"
+          go mod tidy
+          git diff -- go.mod go.sum
+          go list -m github.com/steveyegge/beads
+          dir=$(go list -m -f '{{.Dir}}' github.com/steveyegge/beads)
+          mkdir -p "$RUNNER_TEMP/rf"
+          ln -s "$dir" "$RUNNER_TEMP/rf/go_deps+com_github_steveyegge_beads"
+          ls "$RUNNER_TEMP/rf/go_deps+com_github_steveyegge_beads/internal/storage/schema/migrations" | tail -n 3
+
+      - name: Tests that pin the library's source, read from the library that is built in
+        if: matrix.part == 'pins and scripts'
+        run: |
+          set +e
+          bad=0
+          RUNFILES_DIR="$RUNNER_TEMP/rf" go test -count=1 -v -run 'Pinned|Drift|H1Claim|Sentinel' ./internal/beads ./internal/beads/contract ./internal/beads/proxyendpoint > "$RUNNER_TEMP/pins.txt" 2>&1 || bad=1
+          grep -E '^(--- |ok|FAIL|panic)' "$RUNNER_TEMP/pins.txt" | sort | uniq -c | sort -rn | head -n 70
+          grep -n -A 14 -E '^ *--- FAIL' "$RUNNER_TEMP/pins.txt" | head -n 160
+          exit $bad
+
+      - name: The rule for replace lines, and the script tests about versions
+        if: ${{ !cancelled() && matrix.part == 'pins and scripts' }}
+        run: |
+          set +e
+          bash scripts/check-gomod-replace.sh go.mod; echo "check-gomod-replace: exit $?"
+          bash scripts/check-native-dependency-surface.sh; echo "check-native-dependency-surface: exit $?"
+          go test -count=1 -v -run 'BD|Bd|Beads|Replace|GoMod|Dependency|Release|Version|Pin' ./scripts > "$RUNNER_TEMP/scripts.txt" 2>&1
+          echo "script tests: exit $?, passed $(grep -c '^--- PASS' "$RUNNER_TEMP/scripts.txt"), failed $(grep -c '^--- FAIL' "$RUNNER_TEMP/scripts.txt"), skipped $(grep -c '^--- SKIP' "$RUNNER_TEMP/scripts.txt")"
+          grep -n -B 12 -E '^--- FAIL' "$RUNNER_TEMP/scripts.txt" | head -n 120
+          exit 0
+
+      - name: The whole package internal/beads
+        if: matrix.part == 'internal/beads whole'
+        run: |
+          set +e
+          go test -c -o "$RUNNER_TEMP/own.test" ./internal/beads
+          cd internal/beads
+          "$RUNNER_TEMP/own.test" -test.count=1 -test.timeout=40m -test.v > "$RUNNER_TEMP/all.txt" 2>&1
+          rc=$?
+          echo "exit $rc; top-level tests passed: $(grep -c '^--- PASS' "$RUNNER_TEMP/all.txt"), failed: $(grep -c '^--- FAIL' "$RUNNER_TEMP/all.txt"), skipped: $(grep -c '^--- SKIP' "$RUNNER_TEMP/all.txt")"
+          grep -A 1 -E '^--- SKIP' "$RUNNER_TEMP/all.txt" | grep -vE '^(--- SKIP|--$)' | sed -E 's/^ *[a-zA-Z0-9_]+\.go:[0-9]+: //' | sort | uniq -c | sort -rn | awk 'NR <= 12'
+          grep -n -B 25 -A 4 -E '^--- FAIL' "$RUNNER_TEMP/all.txt" | awk 'NR <= 300'
+          exit "$rc"
+
+      - name: The other packages that use the library
+        if: matrix.part == 'other packages'
+        run: |
+          set +e
+          GC_TEST_TOOL_PATHS="$RUNNER_TEMP/dolt/dolt-linux-amd64/bin/dolt"
+          export GC_TEST_TOOL_PATHS
+          go test -count=1 -timeout 40m ./internal/beads/... ./internal/dispatch ./internal/orders ./internal/sling ./internal/eventfact ./internal/readywork ./internal/storebinding ./internal/sourceworkflow ./internal/coordclass > "$RUNNER_TEMP/rest.txt" 2>&1
+          rc=$?
+          grep -E '^(ok|FAIL|---|panic|\?)' "$RUNNER_TEMP/rest.txt" | head -n 80
+          grep -n -B 25 -A 4 -E '^--- FAIL' "$RUNNER_TEMP/rest.txt" | awk 'NR <= 200'
+          exit "$rc"
