@@ -115,6 +115,12 @@ type controlReadyIdleMemo struct {
 	// noTokenAt is when the ledger last had no token to give, and zero once it
 	// has given one.
 	noTokenAt time.Time
+	// fullAt is when a look last read the whole ready list, and zero before the
+	// first (dispatch_control_ready_own.go).
+	fullAt time.Time
+	// ownFailedAt is when the small question last failed, and zero once it has
+	// answered.
+	ownFailedAt time.Time
 }
 
 // controlReadyScanKey names everything a scan's queue is computed from other
@@ -142,6 +148,7 @@ func (m *controlReadyIdleMemo) reading(key, dir, cityPath string, now time.Time)
 	defer m.mu.Unlock()
 	if m.key != key {
 		m.key, m.empty, m.noTokenAt = key, controlReadyLedgerReading{}, time.Time{}
+		m.fullAt, m.ownFailedAt = time.Time{}, time.Time{}
 	}
 	if !m.noTokenAt.IsZero() && withinControlReadyCeiling(now, m.noTokenAt) {
 		return controlReadyLedgerReading{}, false
@@ -217,6 +224,53 @@ func (m *controlReadyIdleMemo) settle(key string, reading controlReadyLedgerRead
 func withinControlReadyCeiling(now, since time.Time) bool {
 	age := now.Sub(since)
 	return age >= 0 && age < controlReadyUnchangedCeiling
+}
+
+// ownQuestionWanted reports whether the scan named key may ask the ledger the
+// small question: not for controlReadyUnchangedCeiling after one that failed,
+// so a scope whose database cannot answer it costs no more than one failed
+// asking per ceiling.
+func (m *controlReadyIdleMemo) ownQuestionWanted(key string, now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.key != key || m.ownFailedAt.IsZero() || !withinControlReadyCeiling(now, m.ownFailedAt)
+}
+
+// noteOwnQuestion records how the small question came out for the scan named
+// key: failed, or answered.
+func (m *controlReadyIdleMemo) noteOwnQuestion(key string, now time.Time, failed bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.key != key {
+		return
+	}
+	if failed {
+		m.ownFailedAt = now
+		return
+	}
+	m.ownFailedAt = time.Time{}
+}
+
+// fullReadDue reports whether the scan named key must read the whole ready
+// list whatever the small question shows: no look has yet, or the last one is
+// controlReadyFullReadCeiling old, or the clock went backwards.
+func (m *controlReadyIdleMemo) fullReadDue(key string, now time.Time) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.key != key || m.fullAt.IsZero() {
+		return true
+	}
+	age := now.Sub(m.fullAt)
+	return age < 0 || age >= controlReadyFullReadCeiling
+}
+
+// noteFullRead records that the scan named key read the whole ready list.
+func (m *controlReadyIdleMemo) noteFullRead(key string, now time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.key == key {
+		m.fullAt = now
+	}
 }
 
 // controlReadyScopeLedger resolves the database dir's scope keeps its beads

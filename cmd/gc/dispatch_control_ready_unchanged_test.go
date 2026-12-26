@@ -30,13 +30,18 @@ import (
 // remembers nothing yet. The returned clock is the test's to advance.
 func installControlReadyLedgerToken(t *testing.T, token func(dir, cityPath string) (string, error)) *time.Time {
 	t.Helper()
-	prevLedger, prevToken, prevNow, prevIdle := controlReadyScopeLedgerFn, controlReadyLedgerTokenFn, controlReadyNow, controlReadyIdle
+	prevLedger, prevToken, prevNow, prevIdle, prevItems := controlReadyScopeLedgerFn, controlReadyLedgerTokenFn, controlReadyNow, controlReadyIdle, controlReadyOpenItemsFn
 	now := time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)
 	setControlReadyLedgerToken(token)
 	controlReadyNow = func() time.Time { return now }
 	controlReadyIdle = &controlReadyIdleMemo{}
+	// The stand-in database answers no SQL: a test of the own-items question
+	// installs its own (installControlReadyOpenItems).
+	controlReadyOpenItemsFn = func(contract.DoltConnectionTarget) ([]controlReadyOpenItem, error) {
+		return nil, errors.New("the test ledger answers no own-items question")
+	}
 	t.Cleanup(func() {
-		controlReadyScopeLedgerFn, controlReadyLedgerTokenFn, controlReadyNow, controlReadyIdle = prevLedger, prevToken, prevNow, prevIdle
+		controlReadyScopeLedgerFn, controlReadyLedgerTokenFn, controlReadyNow, controlReadyIdle, controlReadyOpenItemsFn = prevLedger, prevToken, prevNow, prevIdle, prevItems
 	})
 	return &now
 }
