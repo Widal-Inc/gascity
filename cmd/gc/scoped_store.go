@@ -58,6 +58,9 @@ func beadsCommandRunnerWithContextForHostedCity(ctx context.Context, cityPath st
 	}
 	// Store opens degrade rather than refuse: see pinBdGCEnvironmentBestEffort.
 	pinBdGCEnvironmentBestEffort(env)
+	if runner, err := providerOwnedDirectCommandRunner(ctx, cityPath, env); err != nil || runner != nil {
+		return runner, err
+	}
 	selected, err := citySelectsHostedBeadsCredentialProvider(cityPath)
 	if err != nil {
 		return nil, err

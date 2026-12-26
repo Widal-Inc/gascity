@@ -1285,7 +1285,7 @@ func initDirectCity(t *testing.T, env *helpers.Env) string {
 // still produces a bd-owned direct server, and that gc stop retires it.
 func TestBeadsProxiedDefaultDirectEscapeHatch(t *testing.T) {
 	bdPath, doltPath := requireProxiedTooling(t)
-	env, _ := proxiedEnvRecordingBD(t, bdPath, doltPath)
+	env, recorder := proxiedEnvRecordingBD(t, bdPath, doltPath)
 	directRoot := initDirectCity(t, env)
 
 	var metadata proxiedBeadsMetadata
@@ -1305,6 +1305,30 @@ func TestBeadsProxiedDefaultDirectEscapeHatch(t *testing.T) {
 	}
 	if procs := doltProcessesUnder(t, directRoot); len(procs) != 1 {
 		t.Errorf("direct city = %d dolt process(es), want 1:\n%s", len(procs), strings.Join(procs, "\n"))
+	}
+
+	// Direct-local metadata need not carry a persisted endpoint. Even while
+	// native admission is refused, the running bd-owned listener must serve
+	// the normal CLI fallback through its local port mirror.
+	const title = "direct local fallback fixture"
+	if out, err := helpers.RunGC(env, directRoot, "bd", "create", title, "--json"); err != nil {
+		t.Fatalf("create on direct-local scope: %v\n%s", err, out)
+	}
+	metadataPath := filepath.Join(directRoot, ".beads", "metadata.json")
+	var legacyMetadata map[string]any
+	readJSONFile(t, metadataPath, &legacyMetadata)
+	delete(legacyMetadata, "dolt_server_port")
+	incomplete, err := json.Marshal(legacyMetadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metadataPath, incomplete, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recorder.Reset()
+	out, err := helpers.RunGC(env, directRoot, "ready", "--json")
+	if err != nil || !strings.Contains(out, title) || recorder.Count("ready") == 0 {
+		t.Fatalf("direct-local fallback failed: %v\n%s\n%s", err, out, recorder.Describe())
 	}
 
 	if out, err := helpers.RunGC(env, directRoot, "stop", directRoot); err != nil {

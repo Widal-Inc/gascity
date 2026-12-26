@@ -1939,6 +1939,10 @@ func openStoreResultAtForCityScoped(storePath, cityPath string, cfg *config.City
 			if err != nil {
 				return nil, fmt.Errorf("project native store env %s: %w", scopeRoot, err)
 			}
+			proof, err := verifyProviderOwnedDirectNativeOpen(context.Background(), runtimeCityPath, scopeRoot, env, nil)
+			if err != nil {
+				return nil, err
+			}
 			// Reopen hook for the native read-path reconnect: the store's cached
 			// open env pins the managed Dolt port as of open time, which is dead
 			// after a hard-kill/rebind. Re-resolve the CURRENT env on every
@@ -1946,12 +1950,13 @@ func openStoreResultAtForCityScoped(storePath, cityPath string, cfg *config.City
 			// triggers managed-Dolt recovery/restart when the server is down
 			// (allowRecovery=true), mirroring how each bd subprocess re-resolves
 			// the port per command — then re-open against the live server via the
-			// direct native path (which bypasses the factory preflight/identity
-			// gate, so an absent scope project_id cannot block the reconnect).
+			// direct native path. Managed stores can recover their live port
+			// without factory preflight. Provider-owned direct stores must
+			// retain their proven binding and independently verify identity and
+			// schema before every open.
 			// This reopen passes a nil config, so the fresh env re-reads the
 			// city's current beads.allow_schema_behind_migrate decision rather
-			// than keeping the one in force at open, and the reconnect does not
-			// re-run the preflight's version_compat gate. The controller's
+			// than keeping the one in force at open. The controller's
 			// rig-store reopen (api_state.go) instead reuses the config it
 			// opened with.
 			reopen := func(ctx context.Context) (beads.NativeStorage, error) {
@@ -1964,6 +1969,9 @@ func openStoreResultAtForCityScoped(storePath, cityPath string, cfg *config.City
 				}
 				if rerr != nil {
 					return nil, fmt.Errorf("re-resolve native store env %s: %w", scopeRoot, rerr)
+				}
+				if _, err := verifyProviderOwnedDirectNativeOpen(ctx, runtimeCityPath, scopeRoot, freshEnv, proof); err != nil {
+					return nil, err
 				}
 				return beads.OpenNativeStorage(ctx, scopeRoot, freshEnv)
 			}

@@ -413,16 +413,9 @@ func BeadsTopologies() []BeadsTopology {
 	directExternalScope := ScopeShape{
 		DoltMode: "server", Journaled: true, Proxies: 0, Servers: 0, Owner: OwnerUpstream,
 	}
-	// A scope bd initialized carries the project identity bd minted, in
-	// metadata.json. gc's preflight confirms identity with a direct SQL probe
-	// for `metadata._project_id`, a row v1.3.0's `bd init --server` does not
-	// write, so the check cannot confirm what it is asked to confirm and the
-	// scope stays on the bd CLI front door.
-	//
-	// That is the same place every proxied scope lives by design (decision D2),
-	// where the proxied_provider gate reports it as expected rather than
-	// degraded. The direct transports have no equivalent yet, which is a
-	// reporting gap worth closing separately — not a store that does not work.
+	// Direct-local stores still lack an independently resolved external
+	// binding for native preflight. Direct-external stores can use the native
+	// lane when their SQL project identity and schema are verified.
 	bdOwnedDirectStoreWarning := map[string]string{"beads-store": "BdStore fallback"}
 	// The one doctor check the matrix cannot give a bigger budget.
 	//
@@ -484,14 +477,13 @@ func BeadsTopologies() []BeadsTopology {
 			},
 		},
 		{
-			Name:                     "M3b-direct-external-selector",
-			Doc:                      "the transport/target selector against the same upstream: provider-owned, journaled",
-			Upstream:                 true,
-			City:                     directExternalScope,
-			Rig:                      directExternalScope,
-			CityStore:                bdFrontDoorStore,
-			ExpectedTopologyWarnings: bdOwnedDirectStoreWarning,
-			DoctorGaps:               directExternalDoctorGaps,
+			Name:       "M3b-direct-external-selector",
+			Doc:        "the transport/target selector against the same upstream: provider-owned, journaled",
+			Upstream:   true,
+			City:       directExternalScope,
+			Rig:        directExternalScope,
+			CityStore:  BeadsStoreExpectation{Store: "NativeDoltStore", RefuseProxiedAccount: true},
+			DoctorGaps: directExternalDoctorGaps,
 			InitArgs: func(up *ExternalDolt) []string {
 				return []string{
 					"--beads-transport", "direct", "--beads-target", "external",

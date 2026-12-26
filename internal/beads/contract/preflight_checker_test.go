@@ -403,6 +403,28 @@ func TestPreflightDefersIdentityToNativeOpenForExternalEndpoint(t *testing.T) {
 	assertCheckState(t, result, PreflightCheckVersionCompat, PreflightCheckPass)
 }
 
+// Context unavailability needs independent identity proof even if the ordinary
+// external-endpoint path can defer identity and schema until native open.
+func TestPreflightUnreachableContextCannotUseDeferredIdentity(t *testing.T) {
+	checker := testPreflightChecker(preflightMetadataJSON(`{"backend":"dolt","dolt_mode":"server","dolt_database":"db","project_id":"project"}`), PreflightBDContext{}, "")
+	checker.BDContext = func(string) (PreflightBDContext, error) {
+		return PreflightBDContext{}, errors.New("not a git repository")
+	}
+	checker.DatabaseProjectID = func(string) (string, bool, error) { return "", false, errors.New("access denied") }
+	checker.DatabaseSchemaCursors = func(string) (PreflightSchemaCursors, bool, error) {
+		return PreflightSchemaCursors{}, false, errors.New("access denied")
+	}
+	checker.DeferIdentityToNativeOpen = func(string) bool { return true }
+	result, err := checker.Check("/city")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertPreflightVerdict(t, result, PreflightVerdictDegraded, false)
+	if result.NativeEligibleViaIdentityFallback {
+		t.Fatal("deferred identity was treated as independently verified")
+	}
+}
+
 // TestPreflightExternalEndpointStillBlocksOnProbeMismatch guards the deferral:
 // deferring to native-open verification only applies when the direct probe is
 // UNAVAILABLE. If the probe does reach the database and reports a project_id that
@@ -1205,6 +1227,40 @@ func TestComparableReleaseVersion(t *testing.T) {
 		t.Run(tt.version, func(t *testing.T) {
 			if got := comparableReleaseVersion(tt.version); got != tt.want {
 				t.Fatalf("comparableReleaseVersion(%q) = %v, want %v", tt.version, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestVerifyDirectDatabaseRequiresIndependentProof(t *testing.T) {
+	const metadata = `{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_database":"hq","project_id":"scope"}`
+	for _, tc := range []struct {
+		name        string
+		projectID   string
+		cursors     PreflightSchemaCursors
+		allowBehind bool
+		want        bool
+	}{
+		{name: "matching", projectID: "scope", cursors: PreflightSchemaCursors{Main: 1, Ignored: 1, IgnoredChecked: true}, want: true},
+		{name: "missing identity", cursors: PreflightSchemaCursors{Main: 1, Ignored: 1, IgnoredChecked: true}},
+		{name: "wrong identity", projectID: "different", cursors: PreflightSchemaCursors{Main: 1, Ignored: 1, IgnoredChecked: true}},
+		{name: "unchecked ignored lane", projectID: "scope", cursors: PreflightSchemaCursors{Main: 1, Ignored: 1}},
+		{name: "ahead ignored lane", projectID: "scope", cursors: PreflightSchemaCursors{Main: 1, Ignored: 2, IgnoredChecked: true}},
+		{name: "behind main lane", projectID: "scope", cursors: PreflightSchemaCursors{Main: 0, Ignored: 1, IgnoredChecked: true}},
+		{name: "behind with consent", projectID: "scope", cursors: PreflightSchemaCursors{Main: 0, Ignored: 1, IgnoredChecked: true}, allowBehind: true, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checker := testPreflightChecker(metadata, PreflightBDContext{}, tc.projectID)
+			checker.BDContext = func(string) (PreflightBDContext, error) {
+				t.Fatal("direct database verification must not start bd context")
+				return PreflightBDContext{}, nil
+			}
+			checker.DeferIdentityToNativeOpen = func(string) bool { return true }
+			checker.DatabaseSchemaCursors = func(string) (PreflightSchemaCursors, bool, error) { return tc.cursors, true, nil }
+			checker.AllowSchemaBehindMigrate = func(string) bool { return tc.allowBehind }
+			id, err := checker.VerifyDirectDatabase("/city")
+			if (err == nil) != tc.want || (tc.want && id != "scope") {
+				t.Fatalf("VerifyDirectDatabase = %q, %v; want success=%v", id, err, tc.want)
 			}
 		})
 	}

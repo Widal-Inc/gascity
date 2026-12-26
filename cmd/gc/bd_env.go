@@ -1489,6 +1489,9 @@ func resolvedRuntimeCityDoltTargetContext(ctx context.Context, cityPath string, 
 	} else if ok {
 		return target, true, nil
 	}
+	if target, ok, err := providerOwnedDirectProbeTarget(cityPath, cityPath); err == nil && ok {
+		return target, true, nil
+	}
 	if host, port, ok, invalid := resolveConfiguredCityDoltTarget(cityPath); invalid {
 		return contract.DoltConnectionTarget{}, false, fmt.Errorf("invalid canonical city endpoint state")
 	} else if ok {
@@ -1497,6 +1500,12 @@ func resolvedRuntimeCityDoltTargetContext(ctx context.Context, cityPath string, 
 
 	if target, ok := externalDoltEnvOverrideTarget(); ok {
 		return target, true, nil
+	}
+	// A provider-owned direct scope whose native target could not be proven
+	// still has a usable bd binding. Its local selectors belong to bd, and it
+	// must not enter GC's managed-Dolt recovery ladder.
+	if owned, err := scopeUsesProviderOwnedDirectEnv(cityPath, cityPath); err != nil || owned {
+		return contract.DoltConnectionTarget{}, false, err
 	}
 
 	if port := recoveredManagedDoltPort(); port != "" {
@@ -1560,6 +1569,9 @@ func managedBDRecoveryAllowed(cityPath, scopeRoot string, env map[string]string)
 		return contract.IsManagedRuntimeUnavailable(err) && managedLocalDoltEnv(env)
 	} else if ok {
 		return !target.External && managedLocalDoltHost(target.Host)
+	}
+	if owned, err := scopeUsesProviderOwnedDirectEnv(cityPath, scopeRoot); err != nil || owned {
+		return false
 	}
 	return managedLocalDoltEnv(env)
 }
@@ -1743,8 +1755,7 @@ func bdCommandRunnerWithManagedRetryErr(cityPath string, envFn func(dir string) 
 		}
 		// Legacy managed path: best effort. See pinBdGCEnvironmentBestEffort.
 		pinBdGCEnvironmentBestEffort(env)
-		ensureProjectedDoltEnvExplicit(env)
-		runner, runnerErr := beadsCommandRunnerForHostedCity(cityPath, env)
+		runner, runnerErr := bdCommandRunnerForProjectedEnv(cityPath, env)
 		if runnerErr != nil {
 			return nil, runnerErr
 		}
@@ -1769,13 +1780,37 @@ func bdCommandRunnerWithManagedRetryErr(cityPath string, envFn func(dir string) 
 			retryEnv = map[string]string{}
 		}
 		pinBdGCEnvironmentBestEffort(retryEnv)
-		ensureProjectedDoltEnvExplicit(retryEnv)
-		retryRunner, runnerErr := beadsCommandRunnerForHostedCity(cityPath, retryEnv)
+		retryRunner, runnerErr := bdCommandRunnerForProjectedEnv(cityPath, retryEnv)
 		if runnerErr != nil {
 			return nil, runnerErr
 		}
 		return retryRunner(dir, name, args...)
 	}
+}
+
+func bdCommandRunnerForProjectedEnv(cityPath string, env map[string]string) (beads.CommandRunner, error) {
+	if runner, err := providerOwnedDirectCommandRunner(context.Background(), cityPath, env); err != nil || runner != nil {
+		return runner, err
+	}
+	ensureProjectedDoltEnvExplicit(env)
+	return beadsCommandRunnerForHostedCity(cityPath, env)
+}
+
+// providerOwnedDirectCommandRunner uses an exact scoped environment for a
+// provider-owned direct store. Empty generated overrides would suppress bd's
+// .beads/.env loader. Preserve the raw inherited inputs credential commands
+// received from the legacy BdStore runner while scrubbing scope selectors.
+// A nil runner means this scope uses the ordinary or hosted binding path.
+func providerOwnedDirectCommandRunner(ctx context.Context, cityPath string, env map[string]string) (beads.CommandRunner, error) {
+	scopeRoot := env["GC_RIG_ROOT"]
+	if scopeRoot == "" {
+		scopeRoot = cityPath
+	}
+	if owned, err := scopeUsesProviderOwnedDirectEnv(cityPath, scopeRoot); err != nil || !owned {
+		return nil, err
+	}
+	environ := mergeScopedRuntimeEnv(processEnvSnapshotExcludingNativeDoltOpen(), env)
+	return beads.ExecCommandRunnerWithExactEnvContext(ctx, runtimeEnvEntriesToMap(environ)), nil
 }
 
 func applyResolvedCityDoltEnv(env map[string]string, cityPath string, allowRecovery bool) error {
@@ -1786,6 +1821,11 @@ func applyResolvedCityDoltEnvContext(ctx context.Context, env map[string]string,
 	target, ok, err := resolvedRuntimeCityDoltTargetContext(ctx, cityPath, allowRecovery)
 	if err != nil {
 		return err
+	}
+	if !ok {
+		if retained, err := applyProviderOwnedDirectFallbackEnv(env, cityPath, cityPath); err != nil || retained {
+			return err
+		}
 	}
 	fallbackUser := ""
 	if ok {
@@ -1865,9 +1905,99 @@ func applyResolvedRigDoltEnvContext(ctx context.Context, env map[string]string, 
 		mirrorBeadsDoltScopeEnv(env, target)
 		return nil
 	}
+	if target, ok, err := providerOwnedDirectProbeTarget(cityPath, rigPath); err == nil && ok {
+		applyCanonicalDoltTargetEnv(env, target)
+		clearProjectedDoltPasswordEnv(env)
+		applyResolvedDoltAuthEnv(env, rigPath, target.User)
+		mirrorBeadsDoltScopeEnv(env, target)
+		return nil
+	}
+	if retained, err := applyProviderOwnedDirectFallbackEnv(env, cityPath, rigPath); err != nil || retained {
+		return err
+	}
 	// Rigs without local endpoint authority inherit the resolved city target.
 	// A minimal local .beads/config.yaml must not suppress valid city compat fallback.
 	return applyResolvedCityDoltEnvContext(ctx, env, cityPath, allowRecovery)
+}
+
+// scopeUsesProviderOwnedDirectEnv reports whether bd owns endpoint selection for
+// a direct server scope. Journaled scopes can use a local listener, port mirror
+// or configuration even when their metadata lacks a complete server endpoint.
+// Unjournaled scopes still require durable evidence of a bd-owned binding.
+func scopeUsesProviderOwnedDirectEnv(cityPath, scopeRoot string) (bool, error) {
+	if !cityUsesBdStoreContract(cityPath) {
+		return false, nil
+	}
+	mode, _, err := contract.ReadDoltMode(fsys.OSFS{}, scopeMetadataJSONPath(scopeRoot))
+	if err != nil || mode != "server" {
+		return false, err
+	}
+	if scopeStoreLivesInTheCitysManagedDolt(cityPath, scopeRoot) {
+		return false, nil
+	}
+	state, err := contract.ResolveScopeConfigState(fsys.OSFS{}, cityPath, scopeRoot, "")
+	if err != nil || state.Kind == contract.ScopeConfigAuthoritative {
+		return false, err
+	}
+	owned, err := scopeProviderOwned(cityPath, scopeRoot)
+	if err != nil {
+		return false, err
+	}
+	if !owned {
+		owned, err = scopeIsBdOwnedDirectExternal(cityPath, scopeRoot)
+		if err != nil || !owned {
+			return false, err
+		}
+	}
+	// Complete/hosted bindings already have a dedicated hermetic projection.
+	// Never replace that credential or backend policy with a legacy bd env.
+	if bound, err := scopeStoreIsExternallyBound(cityPath, scopeRoot); err != nil || bound {
+		return false, err
+	}
+	if hosted, err := citySelectsHostedBeadsCredentialProvider(cityPath); err != nil || hosted {
+		return false, err
+	}
+	return true, nil
+}
+
+// applyProviderOwnedDirectFallbackEnv leaves endpoint selection to bd when
+// native preflight cannot reproduce the scope's provider-owned direct binding.
+// Discard the inherited city endpoint and auth while preserving intentional
+// GC overrides and allowing bd to load provider-local configuration.
+func applyProviderOwnedDirectFallbackEnv(env map[string]string, cityPath, scopeRoot string) (bool, error) {
+	owned, err := scopeUsesProviderOwnedDirectEnv(cityPath, scopeRoot)
+	if err != nil || !owned {
+		return false, err
+	}
+	clearProjectedDoltEnv(env)
+	delete(env, "BEADS_DOLT_SERVER_TLS")
+	// Preserve the existing GC override policy: a non-local GC override or
+	// explicit socket is authoritative, whereas inherited BEADS endpoint and
+	// password mirrors and local GC host/port are scrubbed.
+	if target, ok := externalDoltEnvOverrideTarget(); ok {
+		applyCanonicalDoltTargetEnv(env, target)
+		applyResolvedDoltAuthEnv(env, scopeRoot, "")
+		mirrorBeadsDoltScopeEnv(env, target)
+		return true, nil
+	}
+	// There is no GC endpoint override. Let bd resolve its own port mirror,
+	// listener and config, .env and credentials. Explicit GC auth and the
+	// credentials-file override still apply as on the existing scoped path.
+	for _, key := range []string{"GC_DOLT_USER", "GC_DOLT_PASSWORD"} {
+		if value := strings.TrimSpace(os.Getenv(key)); value != "" {
+			env[key] = value
+		}
+	}
+	if credentials := strings.TrimSpace(ambientNativeDoltOpenEnv("BEADS_CREDENTIALS_FILE")); credentials != "" {
+		env["BEADS_CREDENTIALS_FILE"] = credentials
+	}
+	mirrorBeadsDoltEnv(env)
+	// An empty port override suppresses the scope-local .env loader.
+	delete(env, "BEADS_DOLT_SERVER_PORT")
+	if ambientNativeDoltOpenEnv("BEADS_DOLT_SERVER_TLS") == "" {
+		delete(env, "BEADS_DOLT_SERVER_TLS")
+	}
+	return true, nil
 }
 
 // applyLegacyRigExternalTarget projects a legacy config.Rig{DoltHost,DoltPort}
@@ -2034,6 +2164,29 @@ func nativeDoltOpenEnvForScopeContext(ctx context.Context, cityPath string, cfg 
 	}
 	if err != nil {
 		return env, err
+	}
+	if target, ok, probeErr := providerOwnedDirectProbeTarget(cityPath, scopeRoot); probeErr == nil && ok {
+		// The direct preflight proved this precise endpoint and database. A
+		// rig projection must not inherit a different city connection.
+		if env["BEADS_DOLT_SERVER_HOST"] != target.Host || env["BEADS_DOLT_SERVER_PORT"] != target.Port || env["BEADS_DOLT_SERVER_USER"] != target.User || env["BEADS_DOLT_PASSWORD"] != managedDoltPassword() {
+			return nil, fmt.Errorf("provider-owned direct native projection disagrees with probe target for %s", scopeRoot)
+		}
+		env["BEADS_DOLT_SERVER_DATABASE"] = target.Database
+	} else {
+		// Reopens reach here without the factory preflight. If provider-owned
+		// direct endpoint evidence has disappeared or become incompatible, do
+		// not let a reconnect open whichever database the legacy env selects.
+		mode, _, modeErr := contract.ReadDoltMode(fsys.OSFS{}, scopeMetadataJSONPath(scopeRoot))
+		state, configErr := contract.ResolveScopeConfigState(fsys.OSFS{}, cityPath, scopeRoot, "")
+		if modeErr == nil && configErr == nil && mode == "server" && state.Kind != contract.ScopeConfigAuthoritative {
+			owned, ownershipErr := scopeProviderOwned(cityPath, scopeRoot)
+			if ownershipErr == nil && !owned {
+				owned, ownershipErr = scopeIsBdOwnedDirectExternal(cityPath, scopeRoot)
+			}
+			if owned || ownershipErr != nil {
+				return nil, fmt.Errorf("provider-owned direct native target could not be verified for %s", scopeRoot)
+			}
+		}
 	}
 	// The env builders above return a caller-owned map (the proxied-scope
 	// cache stores and hands out clones), so setting or deleting the key
@@ -2543,6 +2696,14 @@ func overlayEnvEntries(environ []string, overrides map[string]string) []string {
 }
 
 func mergeRuntimeEnv(environ []string, overrides map[string]string) []string {
+	out := mergeScopedRuntimeEnv(execenv.FilterInherited(environ), overrides)
+	return preserveHostedBeadsCredentialEnv(out, environ, overrides)
+}
+
+// mergeScopedRuntimeEnv removes inherited scope selectors before overlaying
+// resolved overrides. Callers supplying an agent or order environment must
+// also filter inherited secrets, as mergeRuntimeEnv does.
+func mergeScopedRuntimeEnv(environ []string, overrides map[string]string) []string {
 	keys := []string{
 		"BEADS_CREDENTIALS_FILE",
 		"BEADS_BACKEND",
@@ -2585,7 +2746,7 @@ func mergeRuntimeEnv(environ []string, overrides map[string]string) []string {
 		}
 	}
 	sort.Strings(keys)
-	out := execenv.FilterInherited(environ)
+	out := environ
 	for _, key := range keys {
 		out = removeEnvKey(out, key)
 	}
@@ -2597,7 +2758,6 @@ func mergeRuntimeEnv(environ []string, overrides map[string]string) []string {
 	for _, key := range overrideKeys {
 		out = append(out, key+"="+overrides[key])
 	}
-	out = preserveHostedBeadsCredentialEnv(out, environ, overrides)
 	return out
 }
 
