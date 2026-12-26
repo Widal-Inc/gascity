@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -244,5 +247,493 @@ func TestCityAllowSchemaBehindMigrateWithoutConfigInHand(t *testing.T) {
 				t.Errorf("warning %q printed %d times, want %d; output:\n%s", line, got, wantLines, warnings.String())
 			}
 		})
+	}
+}
+
+// Provider-owned direct workspaces keep bd's metadata and empty config on
+// disk even when the city root is not a Git repository.
+func TestProviderOwnedDirectPreflightTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		binding     string
+		env         map[string]string
+		unjournaled bool
+		dotEnv      string
+		want        bool
+	}{
+		{name: "gc-written GT_ROOT only", binding: `,"dolt_server_host":"127.0.0.1","dolt_server_port":4406`, dotEnv: "GT_ROOT=/city\n", want: true},
+		{name: "GT_ROOT with blank lines", binding: `,"dolt_server_host":"127.0.0.1","dolt_server_port":4406`, dotEnv: "\nGT_ROOT=/city\n\n", want: true},
+		{name: "GT_ROOT with a credential", binding: `,"dolt_server_host":"127.0.0.1","dolt_server_port":4406`, dotEnv: "GT_ROOT=/city\nBEADS_DOLT_PASSWORD=other\n"},
+		{name: "comment only dot env", binding: `,"dolt_server_host":"127.0.0.1","dolt_server_port":4406`, dotEnv: "# provider-local configuration\n"},
+		{name: "blank only dot env", binding: `,"dolt_server_host":"127.0.0.1","dolt_server_port":4406`, dotEnv: "\n\n"},
+		{name: "persisted without journal", binding: `,"dolt_server_host":"127.0.0.1","dolt_server_port":4406`, unjournaled: true, want: true},
+		{name: "unowned environment only", env: map[string]string{"GC_DOLT_HOST": "127.0.0.1", "GC_DOLT_PORT": "4406"}, unjournaled: true},
+		{name: "beads environment only", env: map[string]string{"BEADS_DOLT_SERVER_HOST": "127.0.0.1", "BEADS_DOLT_SERVER_PORT": "4406"}, want: true},
+		{name: "password mismatch", binding: `,"dolt_server_host":"127.0.0.1","dolt_server_port":4406`, env: map[string]string{"BEADS_DOLT_PASSWORD": "different"}},
+		{name: "persisted", binding: `,"dolt_server_host":"127.0.0.1","dolt_server_port":4406`, want: true},
+		{name: "environment only", env: map[string]string{"GC_DOLT_HOST": "127.0.0.1", "GC_DOLT_PORT": "4406"}, want: true},
+		{name: "conflicting bd config env port", binding: `,"dolt_server_host":"127.0.0.1","dolt_server_port":4406`, env: map[string]string{"BD_DOLT_PORT": "5506"}},
+		{name: "conflicting bd config env host", binding: `,"dolt_server_host":"127.0.0.1","dolt_server_port":4406`, env: map[string]string{"BD_DOLT_HOST": "stale.example"}},
+		{name: "conflicting host", binding: `,"dolt_server_host":"127.0.0.1","dolt_server_port":4406`, env: map[string]string{"GC_DOLT_HOST": "different.example"}},
+		{name: "conflicting database", binding: `,"dolt_server_host":"127.0.0.1","dolt_server_port":4406`, env: map[string]string{"BEADS_DOLT_SERVER_DATABASE": "wrong"}},
+		{name: "credential command", binding: `,"dolt_server_host":"127.0.0.1","dolt_server_port":4406`, env: map[string]string{"BEADS_DOLT_CREDENTIAL_COMMAND": "unused"}},
+		{name: "TLS", binding: `,"dolt_server_host":"127.0.0.1","dolt_server_port":4406,"dolt_server_tls":true`},
+		{name: "partial metadata", binding: `,"dolt_server_host":"127.0.0.1"`, env: map[string]string{"GC_DOLT_HOST": "127.0.0.1", "GC_DOLT_PORT": "4406"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearProviderOwnedDirectTestEnv(t)
+			for key, value := range tc.env {
+				t.Setenv(key, value)
+			}
+			city := t.TempDir()
+			if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte("[workspace]\nname = \"fixture\"\n[beads]\nprovider = \"bd\"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"hq", "one", "two"} {
+				scope := city
+				if name != "hq" {
+					scope = filepath.Join(city, "rigs", name)
+				}
+				dir := filepath.Join(scope, ".beads")
+				if err := os.MkdirAll(dir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "config.yaml"), nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				meta := `{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_database":"` + name + `","project_id":"id-` + name + `"` + tc.binding + `}`
+				if err := os.WriteFile(filepath.Join(dir, "metadata.json"), []byte(meta), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if tc.dotEnv != "" {
+					if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(tc.dotEnv), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if !tc.unjournaled {
+					journalCityScopeOwnership(t, city, scope, providerScopeIntent{Transport: "direct", Target: "external"})
+				}
+				if _, ok, err := canonicalScopeDoltTarget(city, scope); err != nil || ok {
+					t.Fatalf("canonical target: ok=%v err=%v", ok, err)
+				}
+				target, ok, err := providerOwnedDirectProbeTarget(city, scope)
+				if err != nil || ok != tc.want {
+					t.Fatalf("provider-owned target: ok=%v err=%v, want %v", ok, err, tc.want)
+				}
+				if ok && (target.Host != "127.0.0.1" || target.Port != "4406" || target.Database != name) {
+					t.Fatalf("wrong scope target: %+v", target)
+				}
+				if ok {
+					env, err := nativeDoltOpenEnvForScope(city, &config.City{}, scope)
+					if err != nil {
+						t.Fatalf("native projection: %v", err)
+					}
+					if env["BEADS_DOLT_SERVER_HOST"] != target.Host || env["BEADS_DOLT_SERVER_PORT"] != target.Port || env["BEADS_DOLT_SERVER_DATABASE"] != name || env["BEADS_DOLT_SERVER_USER"] != target.User {
+						t.Fatal("native open would select a different endpoint or database")
+					}
+				}
+				if newBeadsPreflightChecker(city, "bd", nil).DeferIdentityToNativeOpen(scope) {
+					t.Fatal("provider-owned direct scope must independently verify identity and schema")
+				}
+				if data, err := os.ReadFile(filepath.Join(dir, "config.yaml")); err != nil || len(data) != 0 {
+					t.Fatalf("provider config rewritten: %q, %v", data, err)
+				}
+			}
+		})
+	}
+}
+
+func TestProviderOwnedDirectPortSelectors(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, contents string
+		metadataExtra        string
+		global, want         bool
+	}{
+		{name: "matching port mirror", path: "dolt-server.port", contents: "4406\n", want: true},
+		{name: "conflicting port mirror without PID", path: "dolt-server.port", contents: "5506\n"},
+		{name: "matching listener", path: "dolt/config.yaml", contents: "listener:\n  port: 4406\n", want: true},
+		{name: "conflicting listener", path: "dolt/config.yaml", contents: "listener:\n  port: 5506\n"},
+		{name: "conflicting custom listener", path: "custom-dolt/config.yaml", contents: "listener:\n  port: 5506\n", metadataExtra: `,"dolt_data_dir":"custom-dolt"`},
+		{name: "flat project port", path: "config.yaml", contents: "dolt.port: 5506\n"},
+		{name: "nested project port", path: "config.yaml", contents: "dolt:\n  port: 5506\n"},
+		{name: "local project port", path: "config.local.yaml", contents: "dolt.port: 5506\n"},
+		{name: "global port", path: ".config/bd/config.yaml", contents: "dolt.port: 5506\n", global: true},
+		{name: "global shared server", path: ".config/bd/config.yaml", contents: "dolt:\n  shared-server: true\n", global: true},
+		{name: "unrelated config", path: "config.yaml", contents: "issue-prefix: fixture\n", want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearProviderOwnedDirectTestEnv(t)
+			city := t.TempDir()
+			if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte("[workspace]\nname = \"fixture\"\n[beads]\nprovider = \"bd\"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			writeProviderOwnedDirectTestScope(t, city, "hq", "fixture-project", "4406", tc.metadataExtra)
+			journalCityScopeOwnership(t, city, city, providerScopeIntent{Transport: "direct", Target: "external"})
+			root := filepath.Join(city, ".beads")
+			if tc.global {
+				root = os.Getenv("HOME")
+			}
+			path := filepath.Join(root, tc.path)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(tc.contents), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, ok, err := providerOwnedDirectProbeTarget(city, city)
+			if err != nil || ok != tc.want {
+				t.Fatalf("native probe admission = %v, %v; want %v", ok, err, tc.want)
+			}
+			if !tc.want {
+				env, err := bdRuntimeEnvWithErrorNoRecovery(city)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantPort := ""
+				// A port in the primary project config already has legacy GC
+				// canonical authority. Preserve that existing projection.
+				if tc.path == "config.yaml" {
+					wantPort = "5506"
+				}
+				if env["BEADS_DOLT_SERVER_PORT"] != wantPort {
+					t.Fatalf("CLI fallback port = %q, want %q", env["BEADS_DOLT_SERVER_PORT"], wantPort)
+				}
+			}
+		})
+	}
+}
+
+func TestProviderOwnedDirectFallbackAmbientParity(t *testing.T) {
+	for _, tc := range []struct {
+		name                       string
+		ambient                    map[string]string
+		host, port, user, password string
+	}{
+		{name: "scrub inherited bd endpoint and auth", ambient: map[string]string{
+			"BEADS_DOLT_SERVER_HOST": "stale.example", "BEADS_DOLT_SERVER_PORT": "6606",
+			"BEADS_DOLT_SERVER_USER": "stale-user", "BEADS_DOLT_PASSWORD": "stale-password",
+		}},
+		{name: "ignore local GC target", ambient: map[string]string{"GC_DOLT_HOST": "127.0.0.1", "GC_DOLT_PORT": "6606"}},
+		{name: "retain external GC override and explicit auth", ambient: map[string]string{
+			"GC_DOLT_HOST": "override.example", "GC_DOLT_PORT": "6606", "GC_DOLT_USER": "caller", "GC_DOLT_PASSWORD": "caller-password",
+		}, host: "override.example", port: "6606", user: "caller", password: "caller-password"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearProviderOwnedDirectTestEnv(t)
+			city := t.TempDir()
+			rig := filepath.Join(city, "rigs", "external")
+			if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte("[workspace]\nname = \"fixture\"\n[beads]\nprovider = \"bd\"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for _, scope := range []string{city, rig} {
+				writeProviderOwnedDirectTestScope(t, scope, filepath.Base(scope), "fixture-project", "4406", "")
+				journalCityScopeOwnership(t, city, scope, providerScopeIntent{Transport: "direct", Target: "external"})
+				if err := os.WriteFile(filepath.Join(scope, ".beads", "dolt-server.port"), []byte("5506\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for key, value := range tc.ambient {
+				t.Setenv(key, value)
+			}
+			hqEnv, err := bdRuntimeEnvWithErrorNoRecovery(city)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rigEnv, err := bdRuntimeEnvForRigWithErrorNoRecovery(city, &config.City{}, rig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, env := range []map[string]string{hqEnv, rigEnv} {
+				effective := runtimeEnvEntriesToMap(mergeRuntimeEnv(processEnvSnapshotExcludingNativeDoltOpen(), env))
+				for key, want := range map[string]string{
+					"BEADS_DOLT_SERVER_HOST": tc.host, "BEADS_DOLT_SERVER_PORT": tc.port,
+					"BEADS_DOLT_SERVER_USER": tc.user, "BEADS_DOLT_PASSWORD": tc.password,
+				} {
+					if effective[key] != want {
+						t.Errorf("%s projection = %q, want %q", key, effective[key], want)
+					}
+				}
+			}
+		})
+	}
+}
+
+func clearProviderOwnedDirectTestEnv(t *testing.T) {
+	t.Helper()
+	clearInheritedBeadsEnv(t)
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("BEADS_CENTRAL_CONFIG", "")
+	for _, key := range []string{"GC_DOLT_HOST", "GC_DOLT_PORT", "GC_DOLT_USER", "GC_DOLT_PASSWORD", "GC_DOLT_CRED_CMD", "BEADS_DOLT_SERVER_HOST", "BEADS_DOLT_SERVER_PORT", "BEADS_DOLT_PORT", "BEADS_DOLT_SERVER_DATABASE", "BEADS_DOLT_SERVER_USER", "BEADS_DOLT_PASSWORD", "BEADS_DOLT_SERVER_SOCKET", "BEADS_DOLT_SERVER_TLS", "BEADS_DOLT_CREDENTIAL_COMMAND", "BEADS_CREDENTIALS_FILE", "BEADS_DOLT_PROXIED_SERVER", "BEADS_DOLT_SERVER_MODE", "BEADS_DOLT_DATA_DIR", "BD_DOLT_PORT", "BD_DOLT_HOST", "BEADS_DOLT_SHARED_SERVER", "BD_DOLT_SHARED_SERVER", "BEADS_DB", "BD_DB"} {
+		t.Setenv(key, "")
+	}
+	t.Setenv("GC_BEADS", "bd")
+}
+
+func writeProviderOwnedDirectTestScope(t *testing.T, scope, database, projectID, port, extra string) {
+	t.Helper()
+	dir := filepath.Join(scope, ".beads")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	metadata := fmt.Sprintf(`{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_database":%q,"project_id":%q,"dolt_server_host":"127.0.0.1","dolt_server_port":%s%s}`, database, projectID, port, extra)
+	if err := os.WriteFile(filepath.Join(dir, "metadata.json"), []byte(metadata), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProviderOwnedDirectRigFallbackKeepsLocalBinding(t *testing.T) {
+	clearProviderOwnedDirectTestEnv(t)
+	city := t.TempDir()
+	rig := filepath.Join(city, "rigs", "external")
+	if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte("[workspace]\nname = \"fixture\"\n[beads]\nprovider = \"bd\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeProviderOwnedDirectTestScope(t, city, "hq", "hq-project", "4406", `,"dolt_server_user":"hq-user"`)
+	writeProviderOwnedDirectTestScope(t, rig, "external", "rig-project", "5506", `,"dolt_server_user":"rig-user"`)
+	for _, scope := range []string{city, rig} {
+		journalCityScopeOwnership(t, city, scope, providerScopeIntent{Transport: "direct", Target: "external"})
+	}
+	if err := os.WriteFile(filepath.Join(rig, ".beads", ".env"), []byte("BEADS_DOLT_PASSWORD=rig-password\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := providerOwnedDirectProbeTarget(city, city); err != nil || !ok {
+		t.Fatalf("HQ must be projectable: ok=%v err=%v", ok, err)
+	}
+	if _, ok, err := providerOwnedDirectProbeTarget(city, rig); err != nil || ok {
+		t.Fatalf("rig with scope-local credentials must decline the native probe: ok=%v err=%v", ok, err)
+	}
+	env, err := bdRuntimeEnvForRigWithErrorNoRecovery(city, &config.City{}, rig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// bd must be allowed to resolve its persisted rig endpoint and auth. HQ's
+	// endpoint/user must never override the rig even if native admission fails.
+	for _, key := range []string{"BEADS_DOLT_SERVER_HOST", "BEADS_DOLT_SERVER_PORT", "BEADS_DOLT_SERVER_USER"} {
+		if env[key] != "" {
+			t.Errorf("rig fallback overrides provider-owned %s", key)
+		}
+	}
+	if _, overridden := env["BEADS_DOLT_PASSWORD"]; overridden {
+		t.Fatal("rig fallback overrides the password bd reads from its .env")
+	}
+	for _, entry := range mergeRuntimeEnv(processEnvSnapshotExcludingNativeDoltOpen(), env) {
+		if strings.HasPrefix(entry, "BEADS_DOLT_PASSWORD=") {
+			t.Fatal("explicit password, even if empty, would suppress bd's scope-local .env")
+		}
+	}
+	if managedBDRecoveryAllowed(city, rig, env) {
+		t.Fatal("rig fallback may not recover the provider's server")
+	}
+	if env["BEADS_DIR"] != filepath.Join(rig, ".beads") {
+		t.Fatal("rig fallback lost its scope")
+	}
+}
+
+func TestProviderOwnedDirectFallbackPreservesCredentialHelper(t *testing.T) {
+	clearProviderOwnedDirectTestEnv(t)
+	city := t.TempDir()
+	rig := filepath.Join(city, "rigs", "external")
+	if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte("[workspace]\nname = \"fixture\"\n[beads]\nprovider = \"bd\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeProviderOwnedDirectTestScope(t, city, "hq", "hq-project", "4406", "")
+	writeProviderOwnedDirectTestScope(t, rig, "external", "rig-project", "5506", "")
+	for _, scope := range []string{city, rig} {
+		journalCityScopeOwnership(t, city, scope, providerScopeIntent{Transport: "direct", Target: "external"})
+	}
+	t.Setenv("EXTERNAL_GATEWAY_TOKEN", "synthetic-helper-input")
+	t.Setenv("BEADS_DOLT_CREDENTIAL_COMMAND", `test "$EXTERNAL_GATEWAY_TOKEN" = synthetic-helper-input`)
+	t.Setenv("BEADS_DOLT_SERVER_HOST", "stale.example")
+	t.Setenv("BEADS_DOLT_SERVER_PORT", "6606")
+	t.Setenv("BEADS_DOLT_SERVER_USER", "stale-user")
+	t.Setenv("BEADS_DOLT_PASSWORD", "stale-password")
+	// Like bd, the shim runs the configured helper in a child shell. It
+	// reports only success or failure, and never prints credential inputs.
+	bdPath := filepath.Join(t.TempDir(), "bd")
+	if err := os.WriteFile(bdPath, []byte(`#!/bin/sh
+sh -c "$BEADS_DOLT_CREDENTIAL_COMMAND" || exit 1
+if [ "$1" = legacy ]; then exit 0; fi
+[ -z "${BEADS_DOLT_SERVER_HOST+x}${BEADS_DOLT_SERVER_PORT+x}${BEADS_DOLT_SERVER_USER+x}${BEADS_DOLT_PASSWORD+x}" ] || exit 2
+[ "$BEADS_DIR" -ef .beads ] || exit 3
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	legacyRunner := beads.ExecCommandRunnerWithEnv(map[string]string{"BD_BIN": bdPath})
+	if _, err := legacyRunner(rig, "bd", "legacy"); err != nil {
+		t.Fatalf("legacy bd helper invocation: %v", err)
+	}
+	for _, scope := range []string{city, rig} {
+		t.Run(filepath.Base(scope), func(t *testing.T) {
+			var env map[string]string
+			var err error
+			if scope == city {
+				env, err = bdRuntimeEnvWithErrorNoRecovery(city)
+			} else {
+				env, err = bdRuntimeEnvForRigWithErrorNoRecovery(city, &config.City{}, rig)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			env["BD_BIN"] = bdPath
+			runner, err := bdCommandRunnerForProjectedEnv(city, env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := runner(scope, "bd", "ready"); err != nil {
+				t.Fatalf("projected bd helper or scope selection failed: %v", err)
+			}
+			scopedRunner, err := beadsCommandRunnerWithContextForHostedCity(context.Background(), city, env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := scopedRunner(scope, "bd", "ready"); err != nil {
+				t.Fatalf("context-bound bd helper or scope selection failed: %v", err)
+			}
+		})
+	}
+	if _, present := runtimeEnvEntriesToMap(mergeRuntimeEnv(os.Environ(), nil))["EXTERNAL_GATEWAY_TOKEN"]; present {
+		t.Fatal("curated runtime environment must still filter inherited helper inputs")
+	}
+}
+
+func TestProviderOwnedDirectFallbackWithoutPersistedEndpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name, target, binding string
+	}{
+		{name: "external with host only", target: "external", binding: `,"dolt_server_host":"127.0.0.1"`},
+		{name: "external with port only", target: "external", binding: `,"dolt_server_port":5506`},
+		{name: "external without endpoint", target: "external"},
+		{name: "direct local", target: "local", binding: `,"dolt_server_host":"127.0.0.1"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearProviderOwnedDirectTestEnv(t)
+			city := t.TempDir()
+			rig := filepath.Join(city, "rigs", "second")
+			if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte("[workspace]\nname = \"fixture\"\n[beads]\nprovider = \"bd\"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			writeProviderOwnedDirectTestScope(t, city, "hq", "hq-project", "4406", "")
+			journalCityScopeOwnership(t, city, city, providerScopeIntent{Transport: "direct", Target: "external"})
+			writeProviderOwnedDirectTestScope(t, rig, "second", "rig-project", "5506", "")
+			metadata := `{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_database":"second","project_id":"rig-project"` + tc.binding + `}`
+			if err := os.WriteFile(scopeMetadataJSONPath(rig), []byte(metadata), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			journalCityScopeOwnership(t, city, rig, providerScopeIntent{Transport: "direct", Target: tc.target})
+			if err := os.WriteFile(filepath.Join(rig, ".beads", "dolt-server.port"), []byte("5506\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			hqEnv, err := bdRuntimeEnvWithErrorNoRecovery(city)
+			if err != nil || hqEnv["BEADS_DOLT_SERVER_PORT"] != "4406" {
+				t.Fatalf("HQ projection: port=%q err=%v", hqEnv["BEADS_DOLT_SERVER_PORT"], err)
+			}
+			if _, ok, err := providerOwnedDirectProbeTarget(city, rig); err != nil || ok {
+				t.Fatalf("incomplete rig binding must decline native admission: ok=%v err=%v", ok, err)
+			}
+			env, err := bdRuntimeEnvForRigWithErrorNoRecovery(city, &config.City{}, rig)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := bdCommandRunnerForProjectedEnv(city, env); err != nil {
+				t.Fatal(err)
+			}
+			for _, key := range []string{"GC_DOLT_HOST", "GC_DOLT_PORT", "BEADS_DOLT_SERVER_HOST", "BEADS_DOLT_SERVER_PORT"} {
+				if value, present := env[key]; present {
+					t.Errorf("rig fallback overrides local selector %s=%q", key, value)
+				}
+			}
+			if managedBDRecoveryAllowed(city, rig, env) {
+				t.Error("provider-owned rig cannot enter GC-managed Dolt recovery")
+			}
+			if env["BEADS_DIR"] != filepath.Join(rig, ".beads") {
+				t.Error("rig fallback lost its scope")
+			}
+		})
+	}
+}
+
+func TestProviderOwnedDirectNativeReopenRevalidatesBinding(t *testing.T) {
+	clearProviderOwnedDirectTestEnv(t)
+	city := t.TempDir()
+	if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte("[workspace]\nname = \"fixture\"\n[beads]\nprovider = \"bd\"\nallow_schema_behind_migrate = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const projectID = "fixture-project"
+	port, cleanup := startProjectIDTestServer(t, seedDatabaseProjectIDQueries(projectID)...)
+	defer cleanup()
+	writeProviderOwnedDirectTestScope(t, city, "hq", projectID, port, "")
+	journalCityScopeOwnership(t, city, city, providerScopeIntent{Transport: "direct", Target: "external"})
+	ctx := context.Background()
+	env, err := nativeDoltOpenEnvForScopeContext(ctx, city, nil, city)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := verifyProviderOwnedDirectNativeOpen(ctx, city, city, env, nil)
+	if err != nil || proof == nil {
+		t.Fatalf("initial proof: %v", err)
+	}
+	// A new conflicting local port selector also invalidates an open proof.
+	mirror := filepath.Join(city, ".beads", "dolt-server.port")
+	if err := os.WriteFile(mirror, []byte(strconv.Itoa(reserveRandomTCPPort(t))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifyProviderOwnedDirectNativeOpen(ctx, city, city, env, proof); err == nil {
+		t.Fatal("reconnect accepted conflicting provider port mirror")
+	}
+	if err := os.Remove(mirror); err != nil {
+		t.Fatal(err)
+	}
+	// A reconnect cannot silently switch to another provider endpoint, even
+	// when it advertises the same database and metadata project ID.
+	changedPort := strconv.Itoa(reserveRandomTCPPort(t))
+	writeProviderOwnedDirectTestScope(t, city, "hq", projectID, changedPort, "")
+	freshEnv, err := nativeDoltOpenEnvForScopeContext(ctx, city, nil, city)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifyProviderOwnedDirectNativeOpen(ctx, city, city, freshEnv, proof); err == nil || !strings.Contains(err.Error(), "binding changed") {
+		t.Fatalf("reconnect must refuse the changed binding before dialing it: %v", err)
+	}
+	if err := os.Remove(scopeMetadataJSONPath(city)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifyProviderOwnedDirectNativeOpen(ctx, city, city, env, nil); err == nil {
+		t.Fatal("initial open accepted a provider binding lost after projection")
+	}
+	writeProviderOwnedDirectTestScope(t, city, "hq", projectID, port, "")
+	db, err := managedDoltOpenDatabase("127.0.0.1", port, "root", "hq")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "DELETE FROM metadata WHERE `key` = '_project_id'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifyProviderOwnedDirectNativeOpen(ctx, city, city, env, proof); err == nil {
+		t.Fatal("reconnect accepted missing database project identity")
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO metadata (`key`, value) VALUES ('_project_id', 'wrong')"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifyProviderOwnedDirectNativeOpen(ctx, city, city, env, proof); err == nil {
+		t.Fatal("reconnect accepted wrong database project identity")
+	}
+	if _, err := db.ExecContext(ctx, "UPDATE metadata SET value = ? WHERE `key` = '_project_id'", projectID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifyProviderOwnedDirectNativeOpen(ctx, city, city, env, proof); err != nil {
+		t.Fatalf("reconnect should accept the restored identity: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, "CREATE TABLE schema_migrations (version INT PRIMARY KEY)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO schema_migrations VALUES (?)", beads.SchemaCursorMain+1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := verifyProviderOwnedDirectNativeOpen(ctx, city, city, env, proof); err == nil {
+		t.Fatal("reconnect accepted ahead-of-library schema")
 	}
 }

@@ -18,6 +18,8 @@ package acceptance_test
 import (
 	"bytes"
 	"context"
+	"database/sql"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -25,6 +27,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 
 	helpers "github.com/gastownhall/gascity/test/acceptance/helpers"
 )
@@ -295,4 +299,294 @@ func TestBeadsAdoptLoopbackServerStoreDirectExternalCity(t *testing.T) {
 func TestBeadsAdoptLoopbackServerStoreProxiedCity(t *testing.T) {
 	a := newLoopbackServerAdoption(t, "loopback-adopt-proxied-city", nil)
 	a.exercise(t)
+}
+
+// TestProviderOwnedDirectNativeReady exercises real server-mode scopes with an
+// empty provider-owned config, including a city root without Git metadata.
+func TestProviderOwnedDirectNativeReady(t *testing.T) {
+	a := newLoopbackServerAdoption(t, "provider-owned-direct-native", func(up *helpers.ExternalDolt) []string {
+		return []string{"--beads-transport", "direct", "--beads-target", "external", "--dolt-host", up.Host, "--dolt-port", up.Port, "--dolt-database", loopbackAdoptCityDB}
+	})
+	a.adopt(t, "first rig")
+	second := a.run.RigWorkspace(t, "second")
+	bdPath, _ := helpers.RequireTopologyTooling(t)
+	secondUpstream := helpers.StartExternalDolt(t, a.run.Env, filepath.Join(a.run.Root, "second-upstream"), "second")
+	ctx, cancel := context.WithTimeout(context.Background(), loopbackAdoptBdInit)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bdPath, "init", "--server", "--external", //nolint:gosec // resolved test binary
+		"--server-host", secondUpstream.Host, "--server-port", secondUpstream.Port,
+		"--database", "second", "-p", "se", "--skip-hooks", "--skip-agents", "--quiet", "--non-interactive", second)
+	cmd.Dir = second
+	cmd.Env = a.run.Env.Clone().With("BEADS_DIR", filepath.Join(second, ".beads")).ToolList()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("bd init second rig: %v\n%s", err, out)
+	}
+	if out, err := a.run.GC("rig", "add", "--adopt", "--prefix", "se", second); err != nil {
+		t.Fatalf("adopt second rig: %v\n%s", err, out)
+	}
+	city := a.run.City.Dir
+	if _, err := os.Stat(filepath.Join(city, ".git")); !os.IsNotExist(err) {
+		t.Fatalf("fixture HQ must be non-Git, stat err = %v", err)
+	}
+	for _, scope := range []string{city, a.rigDir, second} {
+		if err := os.WriteFile(filepath.Join(scope, ".beads", "config.yaml"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Create a bead in each distinct database, then verify federated ready
+	// serves all three without falling back to a per-scope bd ready call.
+	var ids []string
+	for _, rig := range []string{"", loopbackAdoptRigName, "second"} {
+		args := []string{"bd"}
+		if rig != "" {
+			args = append(args, "--rig", rig)
+		}
+		args = append(args, "create", "direct native fixture "+rig, "--json")
+		out, err := a.run.City.GCStdout(args...)
+		if err != nil {
+			t.Fatalf("create in %q: %v\n%s", rig, err, out)
+		}
+		var created struct {
+			ID string `json:"id"`
+		}
+		lastJSONLine(t, out, &created)
+		if created.ID == "" {
+			t.Fatalf("empty created id for %q", rig)
+		}
+		ids = append(ids, created.ID)
+	}
+	recorder := helpers.NewRecordingBD(t, bdPath)
+	lane := a.run.Env.Clone().With("BD_BIN", recorder.Path)
+	// Prove the recorder sees the subprocess path before measuring the native
+	// path. The fallback and native reads must see the same fixture beads.
+	fallback, err := helpers.RunGC(lane.Clone().With("GC_BEADS_FORCE_FALLBACK", "1"), city, "ready", "--json")
+	if err != nil || recorder.Count("ready") == 0 {
+		t.Fatalf("fallback control: %v\n%s\n%s", err, fallback, recorder.Describe())
+	}
+	for _, id := range ids {
+		if !strings.Contains(fallback, id) {
+			t.Fatalf("fallback missing %s: %s", id, fallback)
+		}
+	}
+	a.run.Env.With("BD_BIN", recorder.Path)
+	for _, when := range []string{"before start", "after restart"} {
+		if when == "after restart" {
+			a.run.Start(t)
+			if out, err := a.run.Stop(); err != nil {
+				t.Fatalf("stop: %v\n%s", err, out)
+			}
+			a.run.Start(t)
+		}
+		payload, report := readBeadsStorePayloadWith(t, lane, city, when, "beads-store")
+		if payload.Store != "NativeDoltStore" {
+			t.Fatalf("%s: %s", when, report.Message)
+		}
+		recorder.Reset()
+		out, err := helpers.RunGC(lane, city, "ready", "--json")
+		if err != nil {
+			t.Fatalf("%s ready: %v\n%s", when, err, out)
+		}
+		for _, id := range ids {
+			if !strings.Contains(out, id) {
+				t.Fatalf("%s missing %s: %s", when, id, out)
+			}
+		}
+		if recorder.Count("ready") != 0 {
+			t.Fatalf("%s used per-call bd ready: %s", when, recorder.Describe())
+		}
+		for _, scope := range []string{city, a.rigDir, second} {
+			if data, err := os.ReadFile(filepath.Join(scope, ".beads", "config.yaml")); err != nil || len(data) != 0 {
+				t.Fatalf("%s: provider-owned config changed for %s: %v", when, scope, err)
+			}
+		}
+	}
+	if out, err := a.run.Stop(); err != nil {
+		t.Fatalf("stop before refusal cases: %v\n%s", err, out)
+	}
+	// A native-refused rig still owns its separate upstream binding. A
+	// provider-local .env triggers refusal while leaving the fixture's auth
+	// unchanged. The fallback must read the second server, not the HQ one.
+	secondEnv := filepath.Join(second, ".beads", ".env")
+	if err := os.WriteFile(secondEnv, []byte("# provider-local configuration\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recorder.Reset()
+	out, err := helpers.RunGC(lane, city, "ready", "--json")
+	if err != nil || !strings.Contains(out, ids[2]) || recorder.Count("ready") == 0 {
+		t.Fatalf("distinct-server fallback did not read second rig: %v\n%s\n%s", err, out, recorder.Describe())
+	}
+	if err := os.Remove(secondEnv); err != nil {
+		t.Fatal(err)
+	}
+
+	// A port mirror is an effective bd selector without a live local PID.
+	// Put stale metadata on the second rig pointing to HQ's port. The real
+	// second server must still serve the rig through the CLI fallback.
+	secondMetadata := filepath.Join(second, ".beads", "metadata.json")
+	secondOriginal, err := os.ReadFile(secondMetadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var secondMeta map[string]any
+	if err := json.Unmarshal(secondOriginal, &secondMeta); err != nil {
+		t.Fatal(err)
+	}
+	stalePort, err := strconv.Atoi(a.run.Upstream.Port)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondMeta["dolt_server_port"] = stalePort
+	staleMetadata, err := json.Marshal(secondMeta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirrorPath := filepath.Join(second, ".beads", "dolt-server.port")
+	previousMirror, mirrorErr := os.ReadFile(mirrorPath)
+	if mirrorErr != nil && !os.IsNotExist(mirrorErr) {
+		t.Fatal(mirrorErr)
+	}
+	if _, err := os.Stat(filepath.Join(second, ".beads", "dolt-server.pid")); !os.IsNotExist(err) {
+		t.Fatalf("external rig should have no local PID mirror: %v", err)
+	}
+	if err := os.WriteFile(secondMetadata, staleMetadata, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mirrorPath, []byte(secondUpstream.Port+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	recorder.Reset()
+	out, err = helpers.RunGC(lane, city, "ready", "--json")
+	if err != nil || !strings.Contains(out, ids[2]) || recorder.Count("ready") == 0 {
+		t.Fatalf("conflicting port mirror did not preserve second rig fallback: %v\n%s\n%s", err, out, recorder.Describe())
+	}
+	// An inherited local endpoint projection is not a caller's remote
+	// override. It must not mask the provider's higher-priority port mirror.
+	poisonedLane := lane.Clone().
+		With("GC_DOLT_HOST", a.run.Upstream.Host).
+		With("GC_DOLT_PORT", a.run.Upstream.Port).
+		With("BEADS_DOLT_SERVER_HOST", a.run.Upstream.Host).
+		With("BEADS_DOLT_SERVER_PORT", a.run.Upstream.Port)
+	recorder.Reset()
+	out, err = helpers.RunGC(poisonedLane, city, "ready", "--json")
+	if err != nil || !strings.Contains(out, ids[2]) || recorder.Count("ready") == 0 {
+		t.Fatalf("inherited local endpoint masked second rig fallback: %v\n%s\n%s", err, out, recorder.Describe())
+	}
+	// The ready ownership journal is how a freshly initialized direct rig
+	// retains provider ownership even when bd only records a host and port
+	// mirror. The adopted fixture has the same server-mode store but normally
+	// relies on its complete metadata binding to establish ownership.
+	journalPath := filepath.Join(city, ".gc", "scope-ownership.json")
+	originalJournal, err := os.ReadFile(journalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var journal helpers.ScopeOwnershipJournal
+	if err := json.Unmarshal(originalJournal, &journal); err != nil {
+		t.Fatal(err)
+	}
+	journal.Scopes["rig:second"] = helpers.ScopeOwnershipRow{
+		ScopePath: second, LifecycleOwner: "provider", State: "ready",
+	}
+	journalData, err := json.Marshal(journal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(journalPath, journalData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	delete(secondMeta, "dolt_server_port")
+	for _, binding := range []string{"host only", "no endpoint"} {
+		if binding == "no endpoint" {
+			delete(secondMeta, "dolt_server_host")
+		}
+		incomplete, err := json.Marshal(secondMeta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(secondMetadata, incomplete, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		recorder.Reset()
+		out, err = helpers.RunGC(lane, city, "ready", "--json")
+		if err != nil || !strings.Contains(out, ids[2]) || recorder.Count("ready") == 0 {
+			t.Fatalf("%s: journaled fallback failed to read second rig: %v\n%s\n%s", binding, err, out, recorder.Describe())
+		}
+		// The explicit gc bd path must use the same provider-local port.
+		out, err = helpers.RunGC(lane, city, "bd", "--rig", "second", "show", ids[2], "--json")
+		if err != nil || !strings.Contains(out, ids[2]) {
+			t.Fatalf("%s: gc bd failed to read second rig: %v\n%s", binding, err, out)
+		}
+	}
+	if err := os.WriteFile(journalPath, originalJournal, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(secondMetadata, secondOriginal, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if mirrorErr == nil {
+		if err := os.WriteFile(mirrorPath, previousMirror, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := os.Remove(mirrorPath); err != nil {
+		t.Fatal(err)
+	}
+
+	assertRefused := func(gate string) {
+		t.Helper()
+		out, _ := helpers.RunGC(lane, city, "doctor", "--json", "--check", "beads-store")
+		var report doctorReport
+		lastJSONLine(t, out, &report)
+		for _, result := range report.Results {
+			if result.Name != "beads-store" {
+				continue
+			}
+			var payload beadsStorePayloadDoc
+			if err := json.Unmarshal(result.Payload, &payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload.Store != "BdStore" || payload.PreflightGate != gate {
+				t.Fatalf("expected refusal at %s: %+v, %s", gate, payload, result.Message)
+			}
+			return
+		}
+		t.Fatalf("doctor did not report beads-store: %s", out)
+	}
+	metadataPath := filepath.Join(city, ".beads", "metadata.json")
+	original, err := os.ReadFile(metadataPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta map[string]any
+	if err := json.Unmarshal(original, &meta); err != nil {
+		t.Fatal(err)
+	}
+	meta["project_id"] = "unrelated-project"
+	wrong, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(metadataPath, wrong, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertRefused("identity_match")
+	if err := os.WriteFile(metadataPath, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := mysql.NewConfig()
+	cfg.User, cfg.Net, cfg.Addr, cfg.DBName = "root", "tcp", a.run.Upstream.Addr(), loopbackAdoptCityDB
+	cfg.Timeout, cfg.ReadTimeout, cfg.WriteTimeout = 5*time.Second, 5*time.Second, 5*time.Second
+	connector, err := mysql.NewConnector(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(connector)
+	t.Cleanup(func() { _ = db.Close() })
+	main, _ := proxiedCursors(t, db)
+	proxiedExec(t, db, "INSERT INTO schema_migrations (version) VALUES (?)", main+1000)
+	assertRefused("version_compat")
+	proxiedExec(t, db, "DELETE FROM schema_migrations WHERE version = ?", main+1000)
+	proxiedExec(t, db, "DELETE FROM schema_migrations WHERE version = ?", main)
+	assertRefused("version_compat")
+	proxiedExec(t, db, "INSERT IGNORE INTO schema_migrations (version) VALUES (?)", main)
 }

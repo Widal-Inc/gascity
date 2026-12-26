@@ -522,7 +522,6 @@ go_library(
         "multi_session_compat.go",
         "mysql_driver_log.go",
         "named_sessions.go",
-        "native_store_direct_other.go",
         "nudge_backstop.go",
         "nudge_beads.go",
         "nudge_dispatcher.go",

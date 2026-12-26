@@ -4,6 +4,9 @@ package beads_test
 
 import (
 	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -11,6 +14,108 @@ import (
 
 	"github.com/gastownhall/gascity/internal/beads"
 )
+
+// A populated disposable database proves both the CLI comparison semantics and
+// the bytes saved without changing the number of bd processes. The comparison
+// disables only pushdown; Go's exact predicates remain in both reads.
+func TestBdStoreSelectiveReadyAgainstRealBd(t *testing.T) {
+	seed, dir := newConditionalIntegrationBdStore(t)
+	realBd := newConditionalIntegrationRunner(t, dir)
+	version, err := realBd(dir, "bd", "version")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("backend: %s", version)
+	var history strings.Builder
+	for _, ephemeral := range []bool{false, true} {
+		table := "issues"
+		if ephemeral {
+			table = "wisps"
+		}
+		for i := range 200 {
+			fmt.Fprintf(&history, "{\"id\":\"tst-history-%s-%d\",\"title\":\"history\",\"status\":\"closed\",\"priority\":2,\"issue_type\":\"task\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"ephemeral\":%t}\n", table, i, ephemeral)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "history.jsonl")
+	if err := os.WriteFile(path, []byte(history.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := realBd(dir, "bd", "import", path, "--json"); err != nil {
+		t.Fatalf("seed closed history: %v\n%s", err, out)
+	}
+	for _, tc := range []struct {
+		route     string
+		assignee  string
+		ephemeral bool
+		blocked   bool
+	}{
+		{route: "pool/a"},
+		{route: "pool/a", ephemeral: true},
+		{route: "POOL/A"},
+		{route: "pool/other"},
+		{route: "pool/a", assignee: "worker"},
+		{route: "pool/a", blocked: true},
+	} {
+		blocker, err := seed.Create(beads.Bead{Title: "blocker", Type: "task", Ephemeral: tc.ephemeral})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.blocked {
+			if err := seed.SetMetadata(blocker.ID, "gc.work_outcome", "blocked"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := seed.Close(blocker.ID); err != nil {
+			t.Fatal(err)
+		}
+		work, err := seed.Create(beads.Bead{Title: "candidate", Type: "task", Ephemeral: tc.ephemeral, Assignee: tc.assignee, Metadata: map[string]string{"gc.routed_to": tc.route}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := seed.DepAdd(work.ID, blocker.ID, "blocks"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	type cost struct{ calls, bytes int }
+	read := func(push bool) ([]beads.Bead, cost) {
+		t.Helper()
+		var measured cost
+		runner := func(d, name string, args ...string) ([]byte, error) {
+			if !push {
+				kept := make([]string, 0, len(args))
+				for i := 0; i < len(args); i++ {
+					switch args[i] {
+					case "--unassigned":
+					case "--metadata-field", "--id":
+						i++
+					default:
+						kept = append(kept, args[i])
+					}
+				}
+				args = kept
+			}
+			out, err := realBd(d, name, args...)
+			measured.calls++
+			measured.bytes += len(out)
+			return out, err
+		}
+		store := beads.NewBdStore(dir, runner, beads.WithBdStoreEphemeralListProbe(func() (bool, error) { return true, nil }))
+		rows, err := store.Ready(beads.ReadyQuery{TierMode: beads.TierBoth, Unassigned: true, MetadataEquals: map[string]string{"gc.routed_to": "pool/a"}, Limit: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows, measured
+	}
+	plain, before := read(false)
+	selective, after := read(true)
+	if len(plain) != 2 || !slices.Equal(fanoutIDs(plain), fanoutIDs(selective)) {
+		t.Fatalf("pushdown changed result/order: plain %v, selective %v", fanoutIDs(plain), fanoutIDs(selective))
+	}
+	if before.calls != after.calls || after.bytes*10 >= before.bytes {
+		t.Fatalf("insufficient reduction: before %+v, after %+v", before, after)
+	}
+	t.Logf("400 closed history rows, 6 dependent candidates: before %d calls/%d bytes; selective %d calls/%d bytes", before.calls, before.bytes, after.calls, after.bytes)
+}
 
 // The real CLI's default list excludes pinned rows, unlike its ephemeral
 // query. Exercise both adapters against the same isolated database so a

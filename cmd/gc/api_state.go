@@ -814,6 +814,10 @@ func (cs *controllerState) openRigStore(provider, rigName, rigPath, prefix strin
 			if err != nil {
 				return nil, fmt.Errorf("project native rig store env %s: %w", scopeRoot, err)
 			}
+			proof, err := verifyProviderOwnedDirectNativeOpen(context.Background(), cs.cityPath, scopeRoot, env, nil)
+			if err != nil {
+				return nil, err
+			}
 			// Reopen hook for the native read-path reconnect (see the matching
 			// comment in main.go openStoreResultAtForCity): re-resolve the CURRENT
 			// managed Dolt env on every reconnect so the controller's reconcile
@@ -823,6 +827,9 @@ func (cs *controllerState) openRigStore(provider, rigName, rigPath, prefix strin
 				freshEnv, rerr := nativeDoltOpenEnvForScopeContext(ctx, cs.cityPath, cfg, scopeRoot)
 				if rerr != nil {
 					return nil, fmt.Errorf("re-resolve native rig store env %s: %w", scopeRoot, rerr)
+				}
+				if _, err := verifyProviderOwnedDirectNativeOpen(ctx, cs.cityPath, scopeRoot, freshEnv, proof); err != nil {
+					return nil, err
 				}
 				return beads.OpenNativeStorage(ctx, scopeRoot, freshEnv)
 			}

@@ -32,5 +32,8 @@ func TestNativeReopenHookWiredAtBothStoreOpenSites(t *testing.T) {
 		if !strings.Contains(src, "nativeDoltOpenEnvForScopeContext(ctx") {
 			t.Fatalf("%s (%s): the reopen hook must re-resolve the managed Dolt env under the wall context via nativeDoltOpenEnvForScopeContext(ctx, ...)", tc.file, tc.site)
 		}
+		if !strings.Contains(src, "verifyProviderOwnedDirectNativeOpen(ctx,") {
+			t.Fatalf("%s (%s): the reconnect must retain its provider-owned direct database proof", tc.file, tc.site)
+		}
 	}
 }

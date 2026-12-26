@@ -758,7 +758,36 @@ func closedReadsAreOneListAndOneQuery(reads [][]string) bool {
 			queries++
 		}
 	}
-	return len(reads) == 2 && lists == 1 && queries == 1
+	if len(reads) == 2 && lists == 1 && queries == 1 {
+		return true
+	}
+	return closedReadsAreIDBoundedListAndQueries(reads)
+}
+
+// closedReadsAreIDBoundedListAndQueries reports whether reads are the closed
+// rows of one reconcile that asks bd only for the closed blockers it needs: a
+// single `bd list --id` for the whole set, and wisp-tier `bd query` reads that
+// each name one id. The selective reads trade the unbounded closed history for
+// a few calls that each carry a bounded id list.
+func closedReadsAreIDBoundedListAndQueries(reads [][]string) bool {
+	var lists, queries int
+	for _, read := range reads {
+		switch read[1] {
+		case "list":
+			if !slices.Contains(read, "--id") {
+				return false
+			}
+			lists++
+		case "query":
+			if !slices.ContainsFunc(read, func(arg string) bool { return strings.Contains(arg, ` AND id="`) }) {
+				return false
+			}
+			queries++
+		default:
+			return false
+		}
+	}
+	return lists == 1 && queries >= 1
 }
 
 // TestClosedReadsAreOneListAndOneQueryInEitherOrder pins the cost invariant
@@ -769,6 +798,10 @@ func closedReadsAreOneListAndOneQuery(reads [][]string) bool {
 func TestClosedReadsAreOneListAndOneQueryInEitherOrder(t *testing.T) {
 	list := []string{"bd", "list", "--json", "--status=closed", "--all", "--limit=0"}
 	query := []string{"bd", "query", "--json", "ephemeral=true AND status=closed", "--all", "--limit=0"}
+	idList := []string{"bd", "list", "--json", "--status=closed", "--all", "--limit", "0", "--id", "bd-a,bd-b"}
+	idQuery := func(id string) []string {
+		return []string{"bd", "query", "--json", `ephemeral=true AND status=closed AND id="` + id + `"`, "--all", "--limit", "0"}
+	}
 	cases := []struct {
 		name  string
 		reads [][]string
@@ -785,6 +818,13 @@ func TestClosedReadsAreOneListAndOneQueryInEitherOrder(t *testing.T) {
 		{"extra query", [][]string{query, list, query}, false},
 		{"extra unrelated closed read", [][]string{list, query, {"bd", "show", "--all", "bd-1"}}, false},
 		{"unrelated read in place of query", [][]string{list, {"bd", "show", "--all", "bd-1"}}, false},
+		{"id-bounded list and per-id queries", [][]string{idList, idQuery("bd-a"), idQuery("bd-b")}, true},
+		{"id-bounded list and one query", [][]string{idQuery("bd-a"), idList}, true},
+		{"id-bounded queries without the list", [][]string{idQuery("bd-a"), idQuery("bd-b")}, false},
+		{"id-bounded list without a query", [][]string{idList}, false},
+		{"two id-bounded lists", [][]string{idList, idList, idQuery("bd-a")}, false},
+		{"unbounded query beside two id-bounded lists", [][]string{idList, idList, query}, false},
+		{"unbounded list beside id-bounded queries", [][]string{list, idQuery("bd-a"), idQuery("bd-b")}, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

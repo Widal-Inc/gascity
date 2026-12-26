@@ -44,7 +44,7 @@ type inlineDependencyProjection struct {
 // same reason noteServerRows is: a filter reducing a real answer to nothing says
 // nothing about the ledger.
 func (s *BdStore) noteInlineDependencyProjection(rows []bdIssue, beads []Bead) {
-	if s == nil || len(rows) != len(beads) || s.inlineDeps.contradicted.Load() {
+	if s == nil || s.inlineDeps == nil || len(rows) != len(beads) || s.inlineDeps.contradicted.Load() {
 		return
 	}
 	witnessed := false
@@ -108,7 +108,7 @@ func (s *BdStore) noteInlineDependencyProjection(rows []bdIssue, beads []Bead) {
 // readiness handle (readyReadsMustGoLive). Those two are separate gates on
 // purpose; this one only says the rows carry their own edges.
 func (s *BdStore) listIncludesCompleteDependencies() bool {
-	if s == nil || s.inlineDeps.contradicted.Load() {
+	if s == nil || s.inlineDeps == nil || s.inlineDeps.contradicted.Load() {
 		return false
 	}
 	return s.inlineDeps.witnessed.Load()

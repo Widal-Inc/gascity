@@ -26,3 +26,36 @@ counted by physical store root; city and other-rig work must not delay it.
 Keep cache primes, reconciles, journal reads and row refreshes counted until
 their logical operation finishes, including gaps between bd calls: retiring
 a pair during such a gap lets the remaining read restart it after suspension.
+
+# Native Beads preflight
+
+A provider-owned direct Dolt scope can enter the native store with an
+unavailable `bd context` only when read-only SQL independently confirms the
+scope's project identity and compatible schema. The probe and runtime env
+must resolve the same provider-owned endpoint and scope database. Preserve
+bd's config and ownership journal, and let unsupported authentication or
+conflicting selectors fall back through bd without inheriting another scope's
+provider-owned endpoint or credentials. A native handle pins the provider-owned
+direct binding and project through reconnect. Recheck the database identity and
+both schema lanes against the projected target before each open, including a
+reconnect. A changed binding requires fresh store admission. A bd-owned port mirror
+is a connection selector even when no local PID exists. Native admission
+must account for the provider's port mirror, listener, project and user
+configuration before projecting a persisted endpoint. A refused scope's CLI
+fallback leaves provider-local selectors intact and follows the existing
+explicit GC override and inherited environment scrubbing rules. The ownership
+journal establishes provider ownership of direct server scopes even when
+metadata lacks a complete host/port pair. A refused journaled scope must use
+its own provider selectors and stay outside GC-managed Dolt recovery.
+Provider-owned direct BdStore subprocesses, including context-bound reads,
+must preserve inherited credential-helper inputs while removing inherited
+scope selectors. Agent and order subprocess environments retain their
+existing inherited-secret filtering. A scope's `.beads/.env` blocks native
+admission unless it is empty or holds only the `GT_ROOT` line gc writes when
+it adds a rig; bd uses `GT_ROOT` to find formulas, never to choose a database
+or login.
+
+Request-scoped bd stores retain their backing store's dependency witness and
+observed read capabilities through `beads.WithBdStoreReadStateFrom`. Keep the
+request-bound runner and bead-policy wrapper. A scoped clone inherits only an
+observed mixed-tier capability; it must not start a background-context probe.

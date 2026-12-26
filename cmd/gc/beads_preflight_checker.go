@@ -9,6 +9,8 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -16,8 +18,10 @@ import (
 	"github.com/gastownhall/gascity/internal/beads/contract"
 	"github.com/gastownhall/gascity/internal/beads/proxyendpoint"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/doltauth"
 	"github.com/gastownhall/gascity/internal/fsys"
 	"github.com/gastownhall/gascity/internal/rollout"
+	"gopkg.in/yaml.v3"
 )
 
 // newBeadsPreflightChecker builds the native-store preflight for a scope of
@@ -47,7 +51,21 @@ func newBeadsPreflightChecker(cityPath, provider string, cfg *config.City) contr
 // comment.
 func preflightBDContextReader(cityPath string) func(scope string) (contract.PreflightBDContext, error) {
 	return func(scope string) (contract.PreflightBDContext, error) {
-		out, err := bdCommandRunnerForCity(cityPath)(scope, "bd", "context", "--json")
+		runner := bdCommandRunnerForCity(cityPath)
+		_, direct, _ := providerOwnedDirectProbeTarget(cityPath, scope)
+		owned, ownershipErr := scopeUsesProviderOwnedDirectEnv(cityPath, scope)
+		if ownershipErr != nil {
+			return contract.PreflightBDContext{}, ownershipErr
+		}
+		if (direct || owned) && !samePath(scope, cityPath) {
+			// Use the same scope projection as the rig's fallback store.
+			cfg, err := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
+			if err != nil {
+				return contract.PreflightBDContext{}, err
+			}
+			runner = bdCommandRunnerForRig(cityPath, cfg, scope)
+		}
+		out, err := runner(scope, "bd", "context", "--json")
 		if err != nil {
 			return contract.PreflightBDContext{}, err
 		}
@@ -74,17 +92,49 @@ func preflightBDContextReader(cityPath string) func(scope string) (contract.Pref
 // reader (internal/beads/proxyendpoint.ReadCursorReportOverConn).
 func preflightDatabaseSchemaCursorsReader(cityPath string) func(scope string) (contract.PreflightSchemaCursors, bool, error) {
 	return func(scope string) (contract.PreflightSchemaCursors, bool, error) {
-		var report proxyendpoint.CursorReport
-		ok, err := withScopeDoltConn(cityPath, scope, func(ctx context.Context, conn *sql.Conn, _ contract.DoltConnectionTarget) error {
-			var readErr error
-			report, readErr = proxyendpoint.ReadCursorReportOverConn(ctx, conn)
-			return readErr
-		})
+		target, ok, err := preflightProbeTarget(cityPath, scope)
 		if err != nil || !ok {
 			return contract.PreflightSchemaCursors{}, false, err
 		}
-		return preflightSchemaCursorsFromReport(report), true, nil
+		if target.DoltMode == "proxied-server" {
+			// The proxied lane already gates its own schema compatibility
+			// (internal/beads.CursorsMatchPinned) before gc ever opens the
+			// linked library against it; there is no direct SQL endpoint for
+			// this control-plane probe to read here.
+			return contract.PreflightSchemaCursors{}, false, nil
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return readPreflightSchemaCursors(ctx, target)
 	}
+}
+
+func openPreflightTargetDatabase(target contract.DoltConnectionTarget) (*sql.DB, error) {
+	// Pooled handle owned by internal/doltpool; do not Close.
+	if target.Socket != "" {
+		return managedDoltOpenDatabaseSocket(target.Socket, target.User, target.Database)
+	}
+	return managedDoltOpenDatabase(target.Host, target.Port, target.User, target.Database)
+}
+
+func readPreflightSchemaCursors(ctx context.Context, target contract.DoltConnectionTarget) (contract.PreflightSchemaCursors, bool, error) {
+	db, err := openPreflightTargetDatabase(target)
+	if err != nil {
+		return contract.PreflightSchemaCursors{}, false, err
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return contract.PreflightSchemaCursors{}, false, err
+	}
+	defer conn.Close() //nolint:errcheck // best-effort release of a pooled handle
+	if err := conn.PingContext(ctx); err != nil {
+		return contract.PreflightSchemaCursors{}, false, err
+	}
+	report, err := proxyendpoint.ReadCursorReportOverConn(ctx, conn)
+	if err != nil {
+		return contract.PreflightSchemaCursors{}, false, err
+	}
+	return preflightSchemaCursorsFromReport(report), true, nil
 }
 
 // scopeDoltConnTimeout bounds one control-plane read of a scope's database:
@@ -230,6 +280,342 @@ func warnAllowSchemaBehindMigrateUnresolved(cityPath string, err error) {
 	fmt.Fprintf(allowSchemaBehindMigrateWarnOut, "gc: warning: resolving %s for %s: %v; treating the opt-in as off\n", rollout.KeyBeadsAllowSchemaBehindMigrate, cityPath, err) //nolint:errcheck // best-effort stderr
 }
 
+// preflightProbeTarget retains the canonical target for GC-owned scopes and
+// admits provider-owned direct scopes only when their SQL endpoint is known.
+func preflightProbeTarget(cityPath, scopeRoot string) (contract.DoltConnectionTarget, bool, error) {
+	target, ok, err := canonicalScopeDoltTarget(cityPath, scopeRoot)
+	if err != nil || ok {
+		return target, ok, err
+	}
+	return providerOwnedDirectProbeTarget(cityPath, scopeRoot)
+}
+
+// providerOwnedDirectProbeTarget resolves the narrow provider-owned direct TCP
+// lane that the plaintext identity and schema probes can independently verify.
+// The same target is projected for bd and the linked library, without taking
+// ownership of bd's config. A conflicting endpoint selector or auth mechanism
+// the probe cannot reproduce leaves the scope on its existing bd path.
+func providerOwnedDirectProbeTarget(cityPath, scopeRoot string) (contract.DoltConnectionTarget, bool, error) {
+	var target contract.DoltConnectionTarget
+	fs := fsys.OSFS{}
+	state, err := contract.ResolveScopeConfigState(fs, cityPath, scopeRoot, "")
+	if err != nil || state.Kind == contract.ScopeConfigAuthoritative {
+		return target, false, err
+	}
+	if cfg, _, err := contract.ReadConfigState(fs, filepath.Join(scopeRoot, ".beads", "config.yaml")); err != nil || (cfg.DoltMode != "" && cfg.DoltMode != "server") {
+		return target, false, err
+	}
+	metadataPath := scopeMetadataJSONPath(scopeRoot)
+	data, err := os.ReadFile(metadataPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return target, false, nil
+	}
+	if err != nil {
+		return target, false, err
+	}
+	var metadata struct {
+		contract.MetadataState
+		ProjectID string `json:"project_id"`
+		Host      string `json:"dolt_server_host"`
+		Port      int    `json:"dolt_server_port"`
+		Socket    string `json:"dolt_server_socket"`
+		User      string `json:"dolt_server_user"`
+		TLS       bool   `json:"dolt_server_tls"`
+		DataDir   string `json:"dolt_data_dir"`
+	}
+	if err := json.Unmarshal(data, &metadata); err != nil {
+		return target, false, fmt.Errorf("parse direct binding %s: %w", metadataPath, err)
+	}
+	if metadata.Backend != "dolt" || metadata.DoltMode != "server" || metadata.DoltDatabase == "" || metadata.ProjectID == "" || metadata.Socket != "" || metadata.TLS {
+		return target, false, nil
+	}
+	if !cityUsesBdStoreContract(cityPath) || scopeStoreLivesInTheCitysManagedDolt(cityPath, scopeRoot) {
+		return target, false, nil
+	}
+	if bound, err := scopeStoreIsExternallyBound(cityPath, scopeRoot); err != nil || bound {
+		return target, false, err
+	}
+	entry, owned, err := providerOwnedScopeState(cityPath, scopeRoot)
+	if err != nil {
+		return target, false, err
+	}
+	if owned && entry.State != providerScopeReady {
+		return target, false, nil
+	}
+	binding, persisted, err := contract.ReadPersistedServerBinding(fs, metadataPath)
+	if err != nil {
+		return target, false, err
+	}
+	if !owned {
+		owned, err = scopeIsBdOwnedDirectExternal(cityPath, scopeRoot)
+		if err != nil || !owned {
+			return target, false, err
+		}
+	}
+	env := runtimeEnvEntriesToMap(processEnvSnapshotExcludingNativeDoltOpen())
+	if persisted {
+		if metadata.Host != binding.DoltHost {
+			return target, false, nil
+		}
+		target, err = contract.ResolveDoltConnectionTarget(fs, cityPath, scopeRoot)
+		if err != nil || !target.External || target.Host != binding.DoltHost || target.Port != binding.DoltPort || target.Database != metadata.DoltDatabase {
+			return contract.DoltConnectionTarget{}, false, err
+		}
+	} else {
+		// A partial persisted binding is not an environment-only binding.
+		if metadata.Host != "" || metadata.Port != 0 {
+			return target, false, nil
+		}
+		target = contract.DoltConnectionTarget{Host: env["GC_DOLT_HOST"], Port: env["GC_DOLT_PORT"], Database: metadata.DoltDatabase, DoltMode: "server", External: true}
+		if target.Host == "" {
+			target.Host = env["BEADS_DOLT_SERVER_HOST"]
+		}
+		if target.Port == "" {
+			target.Port = env["BEADS_DOLT_SERVER_PORT"]
+		}
+		if target.Port == "" {
+			target.Port = env["BEADS_DOLT_PORT"]
+		}
+		// A live provider-owned local server or a GC-managed runtime takes
+		// precedence over legacy environment-only inference.
+		resolved, err := contract.ResolveDoltConnectionTarget(fs, cityPath, scopeRoot)
+		if err != nil && !contract.IsManagedRuntimeUnavailable(err) {
+			return contract.DoltConnectionTarget{}, false, err
+		}
+		if err == nil && (!resolved.External || resolved.Host != target.Host || resolved.Port != target.Port) {
+			return contract.DoltConnectionTarget{}, false, nil
+		}
+	}
+	port, err := strconv.Atoi(target.Port)
+	if err != nil || port < 1 || port > 65535 || target.Host == "" || strings.ContainsAny(target.Host, " /\t\r\n\x00") || target.Host == "0.0.0.0" {
+		return contract.DoltConnectionTarget{}, false, nil
+	}
+	target.User = metadata.User
+	if target.User == "" {
+		target.User = "root"
+	}
+	if ok, err := providerOwnedDirectPortSelectorsAgree(scopeRoot, metadata.Database, metadata.DataDir, env, target); err != nil || !ok {
+		return contract.DoltConnectionTarget{}, false, err
+	}
+	if user := env["GC_DOLT_USER"]; user != "" {
+		if metadata.User != "" && user != metadata.User {
+			return contract.DoltConnectionTarget{}, false, nil
+		}
+		target.User = user
+	}
+	for key, want := range map[string]string{
+		"GC_DOLT_HOST": target.Host, "GC_DOLT_PORT": target.Port,
+		"BEADS_DOLT_SERVER_HOST": target.Host, "BEADS_DOLT_SERVER_PORT": target.Port,
+		"BEADS_DOLT_PORT": target.Port, "BEADS_DOLT_SERVER_DATABASE": target.Database,
+		"BEADS_DOLT_SERVER_USER": target.User, "BEADS_DOLT_PASSWORD": managedDoltPassword(),
+	} {
+		if value := env[key]; value != "" && value != want {
+			return contract.DoltConnectionTarget{}, false, nil
+		}
+	}
+	for _, key := range []string{"BEADS_DB", "BD_DB", "BEADS_DOLT_SERVER_SOCKET", "BEADS_DOLT_CREDENTIAL_COMMAND", "GC_DOLT_CRED_CMD", "BEADS_CREDENTIALS_FILE"} {
+		if env[key] != "" {
+			return contract.DoltConnectionTarget{}, false, nil
+		}
+	}
+	for _, key := range []string{"BEADS_DOLT_SERVER_TLS", "BEADS_DOLT_PROXIED_SERVER", "BEADS_DOLT_SHARED_SERVER", "BD_DOLT_SHARED_SERVER"} {
+		if value := env[key]; value != "" && value != "0" && !strings.EqualFold(value, "false") {
+			return contract.DoltConnectionTarget{}, false, nil
+		}
+	}
+	if mode := env["BEADS_DOLT_SERVER_MODE"]; mode != "" && mode != "1" && !strings.EqualFold(mode, "true") {
+		return contract.DoltConnectionTarget{}, false, nil
+	}
+	// bd's CLI loads workspace selection and credential values from .env;
+	// the linked library does not use that same selection loader. The one
+	// line gc itself writes there (GT_ROOT) selects neither.
+	if carries, err := scopeBeadsEnvCarriesSelectors(filepath.Join(scopeRoot, ".beads", ".env")); err != nil || carries {
+		return contract.DoltConnectionTarget{}, false, err
+	}
+	// beadslib also reads central server defaults. Their auth/TLS choices
+	// cannot be inferred from the workspace's metadata, so leave them to bd.
+	if env["BEADS_CENTRAL_CONFIG"] != "" {
+		return contract.DoltConnectionTarget{}, false, nil
+	}
+	if credentials := doltauth.DefaultCredentialsPath(); credentials != "" {
+		if _, err := os.Stat(filepath.Join(filepath.Dir(credentials), "server.json")); !errors.Is(err, os.ErrNotExist) {
+			return contract.DoltConnectionTarget{}, false, nil
+		}
+	}
+	hosted, err := citySelectsHostedBeadsCredentialProvider(cityPath)
+	if err != nil || hosted {
+		return contract.DoltConnectionTarget{}, false, err
+	}
+	if samePath(cityPath, scopeRoot) {
+		if host, port, configured, invalid := resolveConfiguredCityDoltTarget(cityPath); invalid || (configured && (host != target.Host || port != target.Port)) {
+			return contract.DoltConnectionTarget{}, false, nil
+		}
+	} else {
+		if _, err := os.Stat(filepath.Join(cityPath, "city.toml")); err == nil {
+			cfg, err := loadCityConfigWithoutBuiltinPackRefresh(cityPath, io.Discard)
+			if err != nil {
+				return contract.DoltConnectionTarget{}, false, err
+			}
+			if rig := rigConfigForScopeRoot(cityPath, scopeRoot, cfg.Rigs); rig != nil && (rig.DoltHost != "" || rig.DoltPort != "") {
+				host, port := configuredExternalDoltTargetForRig(*rig)
+				if host != target.Host || port != target.Port {
+					return contract.DoltConnectionTarget{}, false, nil
+				}
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return contract.DoltConnectionTarget{}, false, err
+		}
+	}
+	// Use exactly the auth that the shared projection would select. The probe
+	// only supports the managed pool's password; never try another credential
+	// or plaintext when the actual store requires a separate auth path.
+	projected := map[string]string{}
+	applyCanonicalDoltTargetEnv(projected, target)
+	applyResolvedDoltAuthEnv(projected, scopeRoot, target.User)
+	if projected["GC_DOLT_PASSWORD"] != managedDoltPassword() || projected["BEADS_CREDENTIALS_FILE"] != "" {
+		return contract.DoltConnectionTarget{}, false, nil
+	}
+	return target, true, nil
+}
+
+// scopeBeadsEnvCarriesSelectors reports whether a scope's .beads/.env holds
+// anything bd could use to choose a database or a login. An absent or empty
+// file holds nothing. A file whose only content is GT_ROOT assignments, the
+// single line gc writes when it adds a rig, holds nothing either: bd reads
+// GT_ROOT only to find formulas and molecule templates. Any other line,
+// comments included, and a file of blank lines count as selectors.
+func scopeBeadsEnvCarriesSelectors(path string) (bool, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if len(data) == 0 {
+		return false, nil
+	}
+	sawGTRoot := false
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "GT_ROOT=") {
+			return true, nil
+		}
+		sawGTRoot = true
+	}
+	return !sawGTRoot, nil
+}
+
+// providerOwnedDirectPortSelectorsAgree checks for bd's higher-priority port
+// sources before GC projects a metadata or environment-derived endpoint.
+// A port mirror is a CLI selector even without a running local server or PID.
+// For YAML sources, require agreement with the candidate instead of trying
+// to reproduce Viper's merged-config precedence and shared-server resolution.
+func providerOwnedDirectPortSelectorsAgree(scopeRoot, databasePath, dataDir string, env map[string]string, target contract.DoltConnectionTarget) (bool, error) {
+	beadsDir := filepath.Join(scopeRoot, ".beads")
+	portPath := filepath.Join(beadsDir, "dolt-server.port")
+	data, err := os.ReadFile(portPath)
+	if err == nil {
+		if strings.TrimSpace(string(data)) != target.Port {
+			return false, nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	if path := env["BEADS_DOLT_DATA_DIR"]; path != "" {
+		dataDir = path
+	}
+	if dataDir == "" {
+		dataDir = "dolt"
+		if filepath.IsAbs(databasePath) {
+			dataDir = databasePath
+		}
+	}
+	if !filepath.IsAbs(dataDir) {
+		dataDir = filepath.Join(beadsDir, dataDir)
+	}
+	listenerPath := filepath.Join(dataDir, "config.yaml")
+	data, err = os.ReadFile(listenerPath)
+	if err == nil {
+		var listener struct {
+			Listener struct {
+				Port int `yaml:"port"`
+			} `yaml:"listener"`
+		}
+		if err := yaml.Unmarshal(data, &listener); err != nil || strconv.Itoa(listener.Listener.Port) != target.Port {
+			return false, nil
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	for key, want := range map[string]string{"BD_DOLT_PORT": target.Port, "BD_DOLT_HOST": target.Host} {
+		if value := env[key]; value != "" && value != want {
+			return false, nil
+		}
+	}
+	configPaths := []string{filepath.Join(beadsDir, "config.yaml"), filepath.Join(beadsDir, "config.local.yaml")}
+	if home, err := os.UserHomeDir(); err == nil && filepath.IsAbs(home) {
+		configPaths = append(configPaths, filepath.Join(home, ".beads", "config.yaml"), filepath.Join(home, ".config", "bd", "config.yaml"))
+	}
+	if native, err := os.UserConfigDir(); err == nil && filepath.IsAbs(native) {
+		configPaths = append(configPaths, filepath.Join(native, "bd", "config.yaml"))
+	}
+	for _, path := range configPaths {
+		if ok, err := providerOwnedDirectConfigAgrees(path, target); err != nil || !ok {
+			return false, err
+		}
+	}
+	return true, nil
+}
+
+func providerOwnedDirectConfigAgrees(path string, target contract.DoltConnectionTarget) (bool, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var config map[string]any
+	if err := yaml.Unmarshal(data, &config); err != nil {
+		return false, nil
+	}
+	// Viper accepts both dotted and nested keys and is case insensitive.
+	// Inspect both shapes, including when a file contains both spellings.
+	for key, value := range config {
+		if strings.EqualFold(key, "dolt") {
+			nested, ok := value.(map[string]any)
+			if !ok {
+				return false, nil
+			}
+			for field, value := range nested {
+				if !providerOwnedDirectConfigFieldAgrees("dolt."+strings.ToLower(field), value, target) {
+					return false, nil
+				}
+			}
+		} else if !providerOwnedDirectConfigFieldAgrees(strings.ToLower(key), value, target) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func providerOwnedDirectConfigFieldAgrees(key string, value any, target contract.DoltConnectionTarget) bool {
+	switch key {
+	case "dolt.port":
+		return fmt.Sprint(value) == target.Port
+	case "dolt.host":
+		return fmt.Sprint(value) == target.Host
+	case "dolt.shared-server":
+		return strings.EqualFold(fmt.Sprint(value), "false")
+	default:
+		return true
+	}
+}
+
 // preflightIdentityDeferredReader reports whether a scope resolves to an
 // external Dolt endpoint (e.g. a hosted beads-gateway). The direct root/plaintext
 // project_id probe cannot authenticate such endpoints, so when it comes back
@@ -257,36 +643,77 @@ func preflightDatabaseProjectIDReader(cityPath string) func(scope string) (strin
 			// there is no direct SQL endpoint to probe here.
 			return "", false, nil
 		}
-		// Pooled handle owned by internal/doltpool; do not Close.
-		var db *sql.DB
-		if target.Socket != "" {
-			db, err = managedDoltOpenDatabaseSocket(target.Socket, target.User, target.Database)
-		} else {
-			db, err = managedDoltOpenDatabase(target.Host, target.Port, target.User, target.Database)
-		}
-		if err != nil {
-			return "", false, err
-		}
-
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		if err := db.PingContext(ctx); err != nil {
-			return "", false, err
-		}
-		return readDatabaseProjectID(ctx, db)
+		return readPreflightProjectID(ctx, target)
 	}
 }
 
-// preflightProbeTarget returns the Dolt endpoint the identity check reads a
-// scope's project_id from: the scope's canonical target or, where the platform
-// supplies one, the server bd runs for a provider-owned direct scope
-// (providerOwnedDirectProbeTarget). ok is false when there is no endpoint to
-// probe.
-func preflightProbeTarget(cityPath, scope string) (contract.DoltConnectionTarget, bool, error) {
-	target, ok, err := canonicalScopeDoltTarget(cityPath, scope)
-	if err != nil || ok {
-		return target, ok, err
+func readPreflightProjectID(ctx context.Context, target contract.DoltConnectionTarget) (string, bool, error) {
+	db, err := openPreflightTargetDatabase(target)
+	if err != nil {
+		return "", false, err
 	}
-	target, ok = providerOwnedDirectProbeTarget(cityPath, scope)
-	return target, ok, nil
+	if err := db.PingContext(ctx); err != nil {
+		return "", false, err
+	}
+	return readDatabaseProjectID(ctx, db)
+}
+
+// providerOwnedDirectOpenProof pins the provider binding and project for the
+// lifetime of one native store handle. A reconnect may recover a connection to
+// that store, but a changed binding needs a new store admission.
+type providerOwnedDirectOpenProof struct {
+	target    contract.DoltConnectionTarget
+	projectID string
+}
+
+// verifyProviderOwnedDirectNativeOpen checks the exact projected target before
+// the linked library opens it. The library's identity verifier can skip absent
+// metadata or an absent database project ID, so every provider-owned direct
+// native open (including reconnects) needs independent evidence.
+func verifyProviderOwnedDirectNativeOpen(ctx context.Context, cityPath, scopeRoot string, env map[string]string, previous *providerOwnedDirectOpenProof) (*providerOwnedDirectOpenProof, error) {
+	scopeRoot = resolveStoreScopeRoot(cityPath, scopeRoot)
+	target, ok, err := providerOwnedDirectProbeTarget(cityPath, scopeRoot)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		// Only the provider-owned direct native projector pins an explicit
+		// database in its env map. If the binding disappeared between that
+		// projection and this check, opening would skip the required proof.
+		if previous != nil || env["BEADS_DOLT_SERVER_DATABASE"] != "" {
+			return nil, fmt.Errorf("provider-owned direct binding no longer verifiable for %s", scopeRoot)
+		}
+		return nil, nil
+	}
+	if previous != nil && target != previous.target {
+		return nil, fmt.Errorf("provider-owned direct binding changed for %s", scopeRoot)
+	}
+	if env["BEADS_DOLT_SERVER_HOST"] != target.Host || env["BEADS_DOLT_SERVER_PORT"] != target.Port || env["BEADS_DOLT_SERVER_USER"] != target.User || env["BEADS_DOLT_SERVER_DATABASE"] != target.Database || env["BEADS_DOLT_PASSWORD"] != managedDoltPassword() {
+		return nil, fmt.Errorf("provider-owned direct native projection disagrees with probe target for %s", scopeRoot)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	checker := contract.PreflightChecker{
+		FS: fsys.OSFS{},
+		DatabaseProjectID: func(string) (string, bool, error) {
+			return readPreflightProjectID(ctx, target)
+		},
+		DatabaseSchemaCursors: func(string) (contract.PreflightSchemaCursors, bool, error) {
+			return readPreflightSchemaCursors(ctx, target)
+		},
+		AllowSchemaBehindMigrate: func(string) bool {
+			return env[beads.BDAllowRemoteMigrateEnvKey] == "1"
+		},
+		SchemaLatestIgnoredVersion: beads.SchemaCursorIgnored,
+	}
+	projectID, err := checker.VerifyDirectDatabase(scopeRoot)
+	if err != nil {
+		return nil, fmt.Errorf("verify provider-owned direct native store %s: %w", scopeRoot, err)
+	}
+	if previous != nil && projectID != previous.projectID {
+		return nil, fmt.Errorf("provider-owned direct project identity changed for %s", scopeRoot)
+	}
+	return &providerOwnedDirectOpenProof{target: target, projectID: projectID}, nil
 }

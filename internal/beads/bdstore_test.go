@@ -3416,15 +3416,13 @@ func TestBdStoreListPushesCallerLimitForIssuesTierDefaultSort(t *testing.T) {
 	}
 }
 
-// TestBdStoreListForcesUnboundedForIDs pins that ListQuery.IDs — a Go-side-
-// only residual filter bd list has no flag for — still forces --limit 0 so a
-// bd-side limit can never truncate before the ID match runs.
+// Even with ID pushdown, the exact residual match runs before the limit.
 func TestBdStoreListForcesUnboundedForIDs(t *testing.T) {
 	runner := fakeRunner(map[string]struct {
 		out []byte
 		err error
 	}{
-		`bd list --json --label=bounded-caller --include-infra --include-gates --limit 0`: {
+		`bd list --json --label=bounded-caller --include-infra --include-gates --limit 0 --id bd-b`: {
 			out: []byte(`[
 				{"id":"bd-a","title":"a","status":"open","issue_type":"task","created_at":"2026-05-01T00:00:00Z","labels":["bounded-caller"]},
 				{"id":"bd-b","title":"b","status":"open","issue_type":"task","created_at":"2026-05-02T00:00:00Z","labels":["bounded-caller"]}
@@ -3438,6 +3436,325 @@ func TestBdStoreListForcesUnboundedForIDs(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].ID != "bd-b" {
 		t.Fatalf("got = %+v, want single bd-b matched Go-side after unbounded fetch", got)
+	}
+}
+
+// The backend may ignore advisory filters or use a broader SQL collation.
+// Reject unrelated candidates before resolving their dependency outcomes.
+func TestBdStoreReadySelectiveBeforeBlockers(t *testing.T) {
+	var calls []string
+	var mu sync.Mutex
+	runner := func(_, _ string, args ...string) ([]byte, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		calls = append(calls, strings.Join(args, " "))
+		switch args[0] {
+		case "ready":
+			return []byte(`[
+{"id":"bd-other","status":"open","issue_type":"task","metadata":{"gc.routed_to":"pool/other"},"dependency_count":1,"dependencies":[{"issue_id":"bd-other","depends_on_id":"bd-unrelated","type":"blocks"}]},
+{"id":"bd-assigned","status":"open","issue_type":"task","assignee":"worker","metadata":{"gc.routed_to":"pool/a"},"dependency_count":0},
+{"id":"bd-case","status":"open","issue_type":"task","metadata":{"gc.routed_to":"POOL/A"},"dependency_count":0},
+{"id":"bd-veto","status":"open","issue_type":"task","metadata":{"gc.routed_to":"pool/a"},"dependency_count":1,"dependencies":[{"issue_id":"bd-veto","depends_on_id":"bd-blocker","type":"blocks"}]},
+{"id":"bd-first","status":"open","issue_type":"task","metadata":{"gc.routed_to":"pool/a"},"dependency_count":0},
+{"id":"bd-next","status":"open","issue_type":"task","metadata":{"gc.routed_to":"pool/a"},"dependency_count":0}]`), nil
+		case "list":
+			if !slices.Contains(args, "--id") || args[len(args)-1] != "bd-blocker" {
+				return nil, fmt.Errorf("blocker read was not selective: %v", args)
+			}
+			return []byte(`[{"id":"bd-blocker","status":"closed","metadata":{"gc.work_outcome":"blocked"}}]`), nil
+		case "query":
+			if !strings.Contains(args[2], `id="bd-blocker"`) || strings.Contains(args[2], "bd-unrelated") {
+				return nil, fmt.Errorf("wisp blocker read was not selective: %v", args)
+			}
+			return []byte(`[]`), nil
+		}
+		return nil, fmt.Errorf("unexpected command: %v", args)
+	}
+	store := beads.NewBdStore(t.TempDir(), runner)
+	got, err := store.Ready(beads.ReadyQuery{Unassigned: true, MetadataEquals: map[string]string{"gc.routed_to": "pool/a"}, Limit: 1})
+	if err != nil || len(got) != 1 || got[0].ID != "bd-first" {
+		t.Fatalf("Ready = %v, %v; want bd-first (calls %v)", got, err, calls)
+	}
+	if !strings.Contains(calls[0], "--unassigned") || !strings.Contains(calls[0], "--metadata-field gc.routed_to=pool/a") || !strings.Contains(calls[0], "--limit 0") {
+		t.Fatalf("ready did not push predicates without limiting: %v", calls)
+	}
+}
+
+func TestBdStoreReadySelectiveOlderBackend(t *testing.T) {
+	var calls []string
+	store := beads.NewBdStore(t.TempDir(), func(_, _ string, args ...string) ([]byte, error) {
+		calls = append(calls, strings.Join(args, " "))
+		if slices.Contains(args, "--metadata-field") {
+			return nil, errors.New("unknown flag: --metadata-field")
+		}
+		if slices.Contains(args, "--unassigned") {
+			return nil, errors.New("unknown flag: --unassigned")
+		}
+		return []byte(`[{"id":"bd-wanted","status":"open","issue_type":"task","metadata":{"route":"pool/a"}},{"id":"bd-other","status":"open","issue_type":"task","metadata":{"route":"pool/b"}}]`), nil
+	})
+	for range 2 {
+		got, err := store.Ready(beads.ReadyQuery{Unassigned: true, MetadataEquals: map[string]string{"route": "pool/a"}})
+		if err != nil || len(got) != 1 || got[0].ID != "bd-wanted" {
+			t.Fatalf("Ready = %v, %v; calls %v", got, err, calls)
+		}
+	}
+	if len(calls) != 4 {
+		t.Fatalf("unsupported flags were not latched: %v", calls)
+	}
+}
+
+func TestBdStoreReadySelectiveSafeMetadata(t *testing.T) {
+	var captured []string
+	store := beads.NewBdStore(t.TempDir(), func(_, _ string, args ...string) ([]byte, error) {
+		captured = args
+		return []byte(`[]`), nil
+	})
+	_, err := store.Ready(beads.ReadyQuery{MetadataEquals: map[string]string{
+		"gc.routed_to": "rig/pool", "Team/Name": "ops=night", "number": "42", "bool": "true",
+		"object": `{"a":1}`, "array": "[1]", "null": "null", "quoted": `"text"`, "bad-key": "value",
+		"empty": "", "unicode": "équipe", "control": "line\nbreak",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"ready", "--json", "--metadata-field", "Team/Name=ops=night", "--metadata-field", "gc.routed_to=rig/pool", "--limit", "0"}
+	if !slices.Equal(captured, want) {
+		t.Fatalf("args = %q, want %q", captured, want)
+	}
+}
+
+func TestBdStoreReadySelectiveDoesNotHideReadErrors(t *testing.T) {
+	for _, message := range []string{"permission denied", "context canceled", "unknown flag: --metadata-fields", "unknown flag: --other (usage includes --metadata-field)"} {
+		t.Run(message, func(t *testing.T) {
+			calls := 0
+			store := beads.NewBdStore(t.TempDir(), func(_, _ string, _ ...string) ([]byte, error) {
+				calls++
+				return nil, errors.New(message)
+			})
+			_, err := store.Ready(beads.ReadyQuery{MetadataEquals: map[string]string{"route": "pool/a"}})
+			if err == nil || !strings.Contains(err.Error(), message) || calls != 1 {
+				t.Fatalf("Ready error = %v, calls = %d", err, calls)
+			}
+		})
+	}
+}
+
+func TestBdStoreListSelectiveIDsAcrossTiers(t *testing.T) {
+	rows := []map[string]any{
+		{"id": "bd-issue", "status": "closed", "created_at": "2026-01-01T00:00:00Z"},
+		{"id": "bd-wisp.1", "status": "closed", "created_at": "2026-01-02T00:00:00Z", "ephemeral": true},
+		{"id": "bd-unrelated", "status": "closed"},
+	}
+	for _, tier := range []beads.TierMode{beads.TierIssues, beads.TierWisps, beads.TierBoth} {
+		t.Run(fmt.Sprint(tier), func(t *testing.T) {
+			var mu sync.Mutex
+			var calls []string
+			runner := func(_, _ string, args ...string) ([]byte, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				calls = append(calls, strings.Join(args, " "))
+				var selected []map[string]any
+				for _, row := range rows {
+					id := row["id"].(string)
+					if args[0] == "list" {
+						idx := slices.Index(args, "--id")
+						if idx < 0 {
+							return nil, fmt.Errorf("unpredicated list: %v", args)
+						}
+						if row["ephemeral"] == true || !slices.Contains(strings.Split(args[idx+1], ","), id) {
+							continue
+						}
+					} else if row["ephemeral"] != true || !strings.Contains(args[2], `id="`+id+`"`) {
+						continue
+					}
+					selected = append(selected, row)
+				}
+				return json.Marshal(selected)
+			}
+			store := beads.NewBdStore(t.TempDir(), runner)
+			got, err := store.List(beads.ListQuery{IDs: []string{"bd-issue", "bd-wisp.1", "bd-missing", "bd-wisp.1"}, TierMode: tier, Status: "closed", Sort: beads.SortCreatedDesc, Limit: 1})
+			want := "bd-wisp.1"
+			if tier == beads.TierIssues {
+				want = "bd-issue"
+			}
+			if err != nil || len(got) != 1 || got[0].ID != want {
+				t.Fatalf("List = %v, %v; want %s (calls %v)", got, err, want, calls)
+			}
+			for _, call := range calls {
+				if !strings.Contains(call, "--limit 0") {
+					t.Fatalf("backing limit before exact filtering/order: %v", calls)
+				}
+			}
+		})
+	}
+}
+
+func TestBdStoreListSelectiveIDsOlderBackend(t *testing.T) {
+	var calls []string
+	store := beads.NewBdStore(t.TempDir(), func(_, _ string, args ...string) ([]byte, error) {
+		calls = append(calls, strings.Join(args, " "))
+		if slices.Contains(args, "--id") {
+			return nil, errors.New("unknown flag: --id")
+		}
+		return []byte(`[{"id":"bd-other","status":"open"},{"id":"bd-wanted","status":"open"}]`), nil
+	})
+	for range 2 {
+		got, err := store.List(beads.ListQuery{IDs: []string{"bd-wanted", "bd-missing"}, Limit: 1})
+		if err != nil || len(got) != 1 || got[0].ID != "bd-wanted" {
+			t.Fatalf("List = %v, %v; calls %v", got, err, calls)
+		}
+	}
+	if len(calls) != 3 || !strings.Contains(calls[0], "--id bd-wanted,bd-missing") {
+		t.Fatalf("ID pushdown/fallback not latched: %v", calls)
+	}
+}
+
+func TestBdStoreListSelectiveIDsPreservesUnsupportedSpellings(t *testing.T) {
+	for _, id := range []string{"bd,comma", " bd-space ", "bd-" + strings.Repeat("x", 16*1024), "bd-\x00-null"} {
+		t.Run(fmt.Sprint(len(id)), func(t *testing.T) {
+			store := beads.NewBdStore(t.TempDir(), func(_, _ string, args ...string) ([]byte, error) {
+				if slices.Contains(args, "--id") {
+					t.Fatal("ID that cannot travel verbatim was pushed")
+				}
+				return json.Marshal([]map[string]string{{"id": id, "status": "open"}})
+			})
+			got, err := store.List(beads.ListQuery{IDs: []string{id}, Limit: 1})
+			if err != nil || len(got) != 1 || got[0].ID != id {
+				t.Fatalf("residual ID read failed: %v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestBdStoreListSelectiveIDsBoundsLegacyWispQuery(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		tier     beads.TierMode
+		probe    bool
+		multiple bool
+		idSize   int
+		label    string
+		metadata map[string]string
+	}{
+		{name: "single_oversized_wisp", tier: beads.TierWisps, idSize: 131075},
+		{name: "union_oversized_both", tier: beads.TierBoth, probe: true, multiple: true, idSize: 131075},
+		{name: "single_dsl_overhead_both", tier: beads.TierBoth, idSize: 8190},
+		{name: "union_other_clauses_wisp", tier: beads.TierWisps, probe: true, multiple: true, idSize: 3000, label: strings.Repeat("a", 2500), metadata: map[string]string{"route": strings.Repeat("b", 3000)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := "bd-" + strings.Repeat("x", tc.idSize-3)
+			ids := []string{id}
+			want := id
+			rows := []map[string]any{
+				{"id": "bd-unrelated", "status": "closed", "created_at": "2026-01-03T00:00:00Z"},
+				{"id": id, "status": "closed", "created_at": "2026-01-01T00:00:00Z"},
+			}
+			if tc.multiple {
+				ids = append(ids, "bd-small", "bd-missing")
+				want = "bd-small"
+				rows = append(rows, map[string]any{"id": want, "status": "closed", "created_at": "2026-01-02T00:00:00Z"})
+			}
+			for _, row := range rows {
+				row["labels"] = []string{tc.label}
+				row["metadata"] = tc.metadata
+			}
+			var mu sync.Mutex
+			queries := 0
+			runner := func(_, _ string, args ...string) ([]byte, error) {
+				if args[0] == "list" {
+					return []byte(`[]`), nil
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				queries++
+				if len(args[2]) > 8*1024 {
+					return nil, fmt.Errorf("wisp query argument exceeds budget: %d bytes", len(args[2]))
+				}
+				if strings.Contains(args[2], `id="`) {
+					return nil, errors.New("oversized ID union should remain residual")
+				}
+				if i := slices.Index(args, "--limit"); i < 0 || args[i+1] != "0" {
+					return nil, errors.New("residual ID filtering requires an unlimited backing read")
+				}
+				return json.Marshal(rows)
+			}
+			var opts []beads.BdStoreOption
+			if tc.probe {
+				opts = append(opts, beads.WithBdStoreEphemeralListProbe(func() (bool, error) { return false, nil }))
+			}
+			store := beads.NewBdStore(t.TempDir(), runner, opts...)
+			got, err := store.List(beads.ListQuery{IDs: ids, TierMode: tc.tier, Status: "closed", Label: tc.label, Metadata: tc.metadata, Sort: beads.SortCreatedDesc, Limit: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != 1 || got[0].ID != want || queries != 1 {
+				t.Fatalf("residual read: got %d rows from %d queries; want one exact newest match from one query", len(got), queries)
+			}
+		})
+	}
+}
+
+func TestBdStoreScopedReadStateKeepsWitnessAndContradictions(t *testing.T) {
+	dir := t.TempDir()
+	row := `[{"id":"bd-work","status":"open","issue_type":"task","dependencies":[{"issue_id":"bd-work","depends_on_id":"bd-blocker","type":"blocks"}]}]`
+	witness := strings.Replace(row, `"dependencies":`, `"dependency_count":1,"dependencies":`, 1)
+	source := beads.NewBdStore(dir, func(_, _ string, args ...string) ([]byte, error) {
+		if args[0] == "list" {
+			if slices.Contains(args, "--status=closed") {
+				return []byte(`[{"id":"bd-blocker","status":"closed","metadata":{"gc.work_outcome":"blocked"}}]`), nil
+			}
+			return []byte(witness), nil
+		}
+		if args[0] == "query" {
+			return []byte(`[]`), nil
+		}
+		return []byte(row), nil
+	})
+	if _, err := source.List(beads.ListQuery{Type: "task"}); err != nil {
+		t.Fatal(err)
+	}
+	clone := func(scope string) *beads.BdStore {
+		return beads.NewBdStore(scope, func(_, _ string, args ...string) ([]byte, error) {
+			switch args[0] {
+			case "ready":
+				return []byte(row), nil
+			case "list":
+				return []byte(`[{"id":"bd-blocker","status":"closed","metadata":{"gc.work_outcome":"blocked"}}]`), nil
+			default:
+				return []byte(`[]`), nil
+			}
+		}, beads.WithBdStoreReadStateFrom(source))
+	}
+	for _, tc := range []struct {
+		scope string
+		want  int
+	}{{dir, 0}, {t.TempDir(), 1}} {
+		got, err := clone(tc.scope).Ready()
+		if err != nil || len(got) != tc.want {
+			t.Fatalf("clone Ready = %v, %v; want %d rows", got, err, tc.want)
+		}
+	}
+	contradicting := beads.NewBdStore(dir, func(_, _ string, _ ...string) ([]byte, error) {
+		return []byte(`[{"id":"bd-short","status":"open","dependency_count":1}]`), nil
+	}, beads.WithBdStoreReadStateFrom(source))
+	if _, err := contradicting.List(beads.ListQuery{Type: "task"}); err != nil {
+		t.Fatal(err)
+	}
+	// The source must see a contradiction learned through any of its clones.
+	if got, err := source.Ready(); err != nil || len(got) != 1 {
+		t.Fatalf("source after contradiction = %v, %v; want the unmodified bd verdict", got, err)
+	}
+}
+
+func TestBdStoreScopedReadStateDoesNotStartUnobservedProbe(t *testing.T) {
+	dir := t.TempDir()
+	source := beads.NewBdStore(dir, nil, beads.WithBdStoreEphemeralListProbe(func() (bool, error) {
+		t.Fatal("request clone started a source probe outside its runner context")
+		return false, nil
+	}))
+	store := beads.NewBdStore(dir, func(_, _ string, _ ...string) ([]byte, error) { return []byte(`[]`), nil }, beads.WithBdStoreReadStateFrom(source))
+	if _, err := store.List(beads.ListQuery{TierMode: beads.TierBoth, Status: "closed"}); err != nil {
+		t.Fatal(err)
 	}
 }
 

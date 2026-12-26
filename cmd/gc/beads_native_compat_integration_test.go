@@ -16,12 +16,10 @@ import (
 // silently selecting the subprocess fallback instead of native storage.
 //
 // The city is the gc-managed direct-server shape on purpose: it is the shape
-// gc opens through the linked library. A fresh provider-owned city — the
-// proxied-local default and the `--beads-transport direct` escape hatch
-// alike — is bd's, and gc reads it through the bd front door by design (gate
-// proxied_provider, or a preflight that cannot confirm identity on a scope gc
-// never canonicalised), so no library open happens there and nothing about
-// the linked schema would be exercised.
+// gc opens through the linked library. Provider-owned direct scopes have their
+// own independent endpoint and identity preflight, while proxied scopes use
+// their provider's transport. The managed fixture isolates the CLI and linked
+// schema compatibility check from those topology-specific activation gates.
 func TestManagedBeadsNativeCLICompatibility(t *testing.T) {
 	// Select the installed test CLI from PATH, not a developer home override.
 	for _, entry := range gcBeadsBdTestHomeEnv(t) {

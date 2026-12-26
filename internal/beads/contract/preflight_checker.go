@@ -190,6 +190,40 @@ func (c PreflightChecker) Check(scope string) (PreflightResult, error) {
 	return NewPreflightResult(result), nil
 }
 
+// VerifyDirectDatabase checks a direct Dolt database's project identity and
+// both schema lanes independently of bd context and the linked library's open.
+// Callers must bind the readers to the exact endpoint they will open.
+func (c PreflightChecker) VerifyDirectDatabase(scope string) (string, error) {
+	metadata, err := c.readMetadata(scope)
+	if err != nil {
+		return "", err
+	}
+	if metadata.Backend != "dolt" || metadata.DoltMode != "server" || metadata.ProjectID == "" {
+		return "", fmt.Errorf("provider-owned direct database metadata is incomplete for %s", scope)
+	}
+	if c.DatabaseProjectID == nil || c.DatabaseSchemaCursors == nil {
+		return "", fmt.Errorf("independent database readers are required")
+	}
+	projectID, found, err := c.DatabaseProjectID(scope)
+	if err != nil {
+		return "", fmt.Errorf("read database project_id: %w", err)
+	}
+	if !found || strings.TrimSpace(projectID) != metadata.ProjectID {
+		return "", fmt.Errorf("database project_id missing or mismatched for %s", scope)
+	}
+	cursors, found, err := c.DatabaseSchemaCursors(scope)
+	if err != nil {
+		return "", fmt.Errorf("read database schema: %w", err)
+	}
+	if !found || !cursors.IgnoredChecked {
+		return "", fmt.Errorf("database schema could not be confirmed for %s", scope)
+	}
+	if schema := c.checkSchemaCursorCompatibility(scope, cursors); schema.State != PreflightCheckPass {
+		return "", fmt.Errorf("%s: %s", schema.ID, schema.Summary)
+	}
+	return metadata.ProjectID, nil
+}
+
 // firstFailedCheck returns the first FAILed check among checks.
 func firstFailedCheck(checks ...PreflightCheckResult) (PreflightCheckResult, bool) {
 	for _, check := range checks {
@@ -498,7 +532,11 @@ func (c PreflightChecker) checkSchemaCompat(scope string) PreflightCheckResult {
 		// (opt-in) rather than hard-block.
 		return NewPreflightCheckResult(PreflightCheckVersionCompat, PreflightCheckWarn, "database schema could not be confirmed", details)
 	}
-	details.SchemaVersion = cursors.Main
+	return c.checkSchemaCursorCompatibility(scope, cursors)
+}
+
+func (c PreflightChecker) checkSchemaCursorCompatibility(scope string, cursors PreflightSchemaCursors) PreflightCheckResult {
+	details := PreflightDetails{SchemaVersion: cursors.Main}
 	allowBehind := c.AllowSchemaBehindMigrate != nil && c.AllowSchemaBehindMigrate(scope)
 	if result, failed := c.schemaLaneFailure("main", cursors.Main, c.schemaLatestVersion(), allowBehind, details); failed {
 		return result
@@ -810,7 +848,8 @@ func degradedOnlyByUnreachableBDContext(checks []PreflightCheckResult) bool {
 				return false
 			}
 		}
-		if check.ID == PreflightCheckIdentityMatch && check.State == PreflightCheckPass {
+		if check.ID == PreflightCheckIdentityMatch && check.State == PreflightCheckPass &&
+			check.Details.DBProjectID != "" && check.Details.DBProjectID == check.Details.MetadataProjectID {
 			identityVerified = true
 		}
 	}

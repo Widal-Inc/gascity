@@ -224,6 +224,12 @@ func TestFilteredReadsNeverNoticeEvenOnAnEmptyStore(t *testing.T) {
 		"assignee-scoped ready": func(s *beads.BdStore) ([]beads.Bead, error) {
 			return s.Ready(beads.ReadyQuery{Assignee: "demo/worker"})
 		},
+		"unassigned ready": func(s *beads.BdStore) ([]beads.Bead, error) {
+			return s.Ready(beads.ReadyQuery{Unassigned: true})
+		},
+		"routed ready": func(s *beads.BdStore) ([]beads.Bead, error) {
+			return s.Ready(beads.ReadyQuery{MetadataEquals: map[string]string{"gc.routed_to": "pool/a"}})
+		},
 		"children of a leaf": func(s *beads.BdStore) ([]beads.Bead, error) { return s.Children("jc-leaf") },
 		"mail poll": func(s *beads.BdStore) ([]beads.Bead, error) {
 			return s.List(beads.ListQuery{Type: "message", Status: "open", Assignee: "demo/worker"})
