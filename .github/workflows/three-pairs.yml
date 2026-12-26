@@ -1,0 +1,164 @@
+name: three-pairs
+
+# Throwaway. Measures what a busy city costs with three pairs of gc and bd, one after the other on the same machine (GitHub's, 4
+# cores): gc as released with the present bd, the same gc with the next bd, and gc built against the next bd's library. One city,
+# one external Dolt server, two rigs, made-up items, a long ready list. The branch that carries this file is deleted afterwards.
+on:
+  push:
+    branches:
+      - probe/three-pairs
+
+permissions:
+  contents: read
+
+env:
+  LIB_REPO: https://github.com/Widal-Inc/beads.git
+  DOLT_URL: https://github.com/dolthub/dolt/releases/download/v2.7.3/dolt-linux-amd64.tar.gz
+  DOLT_SHA256: 9781349614fb0583badc28ccd5a6c009dd7345f0f34dfabf2516cc25c42865b3
+  OLD_LIB: a660d1a7f8a794c0941bbc6e561fa4c2a04fb18b
+  NEW_LIB: 66dbb80dc0d652cce57e1f2778497c8927297023
+  SETTLE: "300"
+  STEADY: "900"
+
+jobs:
+  build:
+    name: Build both gc versions and the probe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Fetch Dolt
+        run: |
+          set -euo pipefail
+          mkdir -p out/a out/b out/c out/bin dl/dolt
+          curl -fsSL --retry 3 -o dl/dolt.tgz "$DOLT_URL"
+          printf '%s  dl/dolt.tgz\n' "$DOLT_SHA256" | sha256sum -c
+          tar xzf dl/dolt.tgz -C dl/dolt
+          install -m 755 "$(find dl/dolt -type f -name dolt)" out/bin/dolt
+
+      - name: Fetch both versions of the library
+        run: |
+          set -euo pipefail
+          fetch() {
+            git init --quiet "$RUNNER_TEMP/lib-$1"
+            git -C "$RUNNER_TEMP/lib-$1" fetch --quiet --depth 1 "$LIB_REPO" "$2"
+            git -C "$RUNNER_TEMP/lib-$1" checkout --quiet --detach FETCH_HEAD
+            git -C "$RUNNER_TEMP/lib-$1" log -1 --format='%H %s'
+          }
+          fetch old "$OLD_LIB"
+          fetch new "$NEW_LIB"
+
+      - name: Build the three pairs of gc and bd, and the probe
+        run: |
+          set -euo pipefail
+          out=$PWD/out
+          gc_flags="-s -w -X main.commit=$GITHUB_SHA"
+          CGO_ENABLED=0 go build -ldflags "$gc_flags -X main.version=v1.6.0-widal.3-released" -o out/a/gc ./cmd/gc
+          cp out/a/gc out/b/gc
+          git worktree add --quiet --detach "$RUNNER_TEMP/gc-c" "$GITHUB_SHA"
+          (cd "$RUNNER_TEMP/gc-c"
+           go mod edit -replace "github.com/steveyegge/beads=$RUNNER_TEMP/lib-new"
+           CGO_ENABLED=0 go build -mod=mod -ldflags "$gc_flags -X main.version=v1.6.0-widal.3-ourlib" -o "$out/c/gc" ./cmd/gc
+           git diff --stat)
+          for lib in old new; do
+            (cd "$RUNNER_TEMP/lib-$lib"
+             CGO_ENABLED=1 go build -tags gms_pure_go -ldflags "-s -w -X main.Version=1.3.4-widal.2 -X main.Commit=$(git rev-parse HEAD)" -o "$RUNNER_TEMP/bd-$lib" ./cmd/bd)
+          done
+          cp "$RUNNER_TEMP/bd-old" out/a/bd
+          cp "$RUNNER_TEMP/bd-new" out/b/bd
+          cp "$RUNNER_TEMP/bd-new" out/c/bd
+          CGO_ENABLED=0 go test -c -tags acceptance_a -o out/acceptance.test ./test/acceptance
+          for which in a b c; do
+            echo "== $which"
+            "out/$which/gc" version
+            "out/$which/bd" version
+            go version -m "out/$which/gc" | grep -A 1 'steveyegge/beads'
+          done
+          out/bin/dolt version
+          tar czf tools.tgz -C out .
+          ls -la tools.tgz out out/*
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tools
+          path: tools.tgz
+          retention-days: 1
+          compression-level: 0
+
+  measure:
+    name: "${{ matrix.mode }}, ${{ matrix.records }} more items, ${{ matrix.order }}, machine ${{ matrix.n }}"
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {mode: busy, records: 3300, order: "a b c", n: 1}
+          - {mode: busy, records: 3300, order: "b c a", n: 1}
+          - {mode: busy, records: 3300, order: "c a b", n: 1}
+          - {mode: busy, records: 3300, order: "c b a", n: 1}
+          - {mode: busy, records: 3300, order: "a c b", n: 1}
+          - {mode: busy, records: 3300, order: "b a c", n: 1}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tools
+          path: ${{ runner.temp }}/dl
+
+      - name: Tools and machine
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tmux lsof
+          mkdir -p "$RUNNER_TEMP/tools" "$RUNNER_TEMP/out"
+          tar xzf "$RUNNER_TEMP/dl/tools.tgz" -C "$RUNNER_TEMP/tools"
+          lscpu | grep -E '^(Model name|CPU\(s\)|L3)'
+          free -g | sed -n 2p
+          df -h / | tail -n 1
+          python3 probe/cpuref.py
+
+      - name: Measure the three pairs, one after the other
+        env:
+          ORDER: ${{ matrix.order }}
+          MODE: ${{ matrix.mode }}
+          RECORDS: ${{ matrix.records }}
+        run: |
+          set -uo pipefail
+          bad=0
+          printf '%s %s %s\n' "$MODE" "$RECORDS" "$ORDER" > "$RUNNER_TEMP/out/setting.txt"
+          for which in $ORDER; do
+            sudo systemd-run --scope --quiet --collect --unit="probe-$which" --uid="$(id -u)" --gid="$(id -g)" \
+              env GC_PROOF_MODE="$MODE" GC_PROOF_RECORDS="$RECORDS" GC_PROOF_SETTLE="$SETTLE" GC_PROOF_STEADY="$STEADY" sh "$GITHUB_WORKSPACE/probe/measure.sh" "$RUNNER_TEMP/tools" "$which" "$RUNNER_TEMP/out/$which.jsonl" "$GITHUB_WORKSPACE" || bad=1
+            sudo systemctl kill --signal=KILL "probe-$which.scope" 2>/dev/null || true
+            sleep 10
+            python3 probe/cpuref.py
+          done
+          exit $bad
+
+      - name: Results
+        if: always()
+        run: |
+          cd "$RUNNER_TEMP/out"
+          for f in a.jsonl b.jsonl c.jsonl; do echo "== $f"; cat "$f" || true; done
+          for f in a.jsonl b.jsonl c.jsonl; do echo "== $f programs"; head -n 60 "$f.programs.txt" || true; done
+          for f in *.writer.log *.writer.log.out *dispatcher-*.log; do case "$f" in *.trace.log) echo "== $f: $(grep -c "serve wait " "$f") rounds, $(grep -c "serve wake-event" "$f") woken by an event";; *) echo "== $f"; head -c 3000 "$f";; esac; done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: results-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/out
+          retention-days: 5
