@@ -4,8 +4,10 @@ package main
 
 import (
 	"io"
+	"os"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
@@ -18,6 +20,14 @@ import (
 // database: that the hash holds still while nothing is written, a `bd ready`
 // included, and that it moves with every write bd makes from a process of its
 // own, to the durable tables and to the ephemeral (dolt_ignore'd) ones alike.
+//
+// The scan also asks the database the small question of
+// dispatch_control_ready_own.go, which nothing here replaces. After the first
+// scan has read the whole list, a write that shows nothing of the dispatcher's
+// own costs no bd read at all: the hash moved, the question showed nothing, and
+// the whole read is not due for ten minutes. A write that shows an item of its
+// own costs one. The end of the test runs the question itself against the real
+// engine, on both tiers, with items it must show and one it must not.
 func TestControlReadyScanReadsARealDoltLedgerOnlyAfterAWrite(t *testing.T) {
 	city := newManagedDoltWindowCity(t)
 	if err := ensureBeadsProvider(city.cityPath); err != nil {
@@ -85,7 +95,9 @@ func TestControlReadyScanReadsARealDoltLedgerOnlyAfterAWrite(t *testing.T) {
 	if afterDurable == atRest {
 		t.Fatalf("the working-set hash is still %s after bd created a durable bead", atRest)
 	}
-	scan("after a write that is not this dispatcher's", 1)
+	// The hash moved, so the database is asked; the question shows nothing of
+	// this dispatcher's, and the whole list was read a moment ago.
+	scan("after a write that is not this dispatcher's", 0)
 	scan("of the ledger unchanged since that write", 0)
 
 	control, err := worker.Create(beads.Bead{
@@ -109,6 +121,73 @@ func TestControlReadyScanReadsARealDoltLedgerOnlyAfterAWrite(t *testing.T) {
 	if err := worker.Close(control.ID); err != nil {
 		t.Fatalf("bd close of the control bead: %v", err)
 	}
-	scan("after the control bead closed", 1)
+	// Nothing of this dispatcher's is open any more, so the question shows
+	// nothing and no list is read.
+	scan("after the control bead closed", 0)
 	scan("of the ledger unchanged since that close", 0)
+
+	// The small question itself, against the real engine: the SQL, the
+	// decoding of its rows and the rule that it never shows less than the whole
+	// read returns. A durable and an ephemeral item of the dispatcher's must be
+	// shown, an item blocked by an open one must not, and a deferred one may be
+	// (the whole read drops it).
+	own := func(extra beads.Bead) beads.Bead {
+		extra.Type = "task"
+		extra.Metadata = map[string]string{beadmeta.RoutedToMetadataKey: freshnessControlTarget}
+		created, err := worker.Create(extra)
+		if err != nil {
+			t.Fatalf("bd create of %q: %v", extra.Title, err)
+		}
+		return created
+	}
+	durable := own(beads.Bead{Title: "a durable step of this dispatcher"})
+	ephemeral := own(beads.Bead{Title: "an ephemeral step of this dispatcher", Ephemeral: true})
+	deferredUntil := time.Now().Add(48 * time.Hour)
+	deferred := own(beads.Bead{Title: "a deferred step of this dispatcher", DeferUntil: &deferredUntil})
+	blocker, err := worker.Create(beads.Bead{Title: "an open step of a worker", Type: "task", Assignee: "worker"})
+	if err != nil {
+		t.Fatalf("bd create of the blocker: %v", err)
+	}
+	blocked := own(beads.Bead{Title: "a step of this dispatcher behind an open one"})
+	if err := worker.DepAdd(blocked.ID, blocker.ID, "blocks"); err != nil {
+		t.Fatalf("bd dep add: %v", err)
+	}
+
+	ledger, err := controlReadyScopeLedger(city.cityPath, city.cityPath)
+	if err != nil {
+		t.Fatalf("controlReadyScopeLedger: %v; want the city's database", err)
+	}
+	items, err := controlReadyOpenItems(ledger)
+	if err != nil {
+		t.Fatalf("the question against a real database: %v", err)
+	}
+	parsed, ok := parseControlReadyQuery(workflowServeControlReadyQuery(freshnessControlAgent()))
+	if !ok {
+		t.Fatal("the test dispatcher's query is not a control-ready query")
+	}
+	shown := controlReadyShownIDs(items, parsed, mergeRuntimeEnv(os.Environ(), nil))
+	for name, id := range map[string]string{"durable": durable.ID, "ephemeral": ephemeral.ID} {
+		if _, ok := shown[id]; !ok {
+			t.Errorf("the question did not show the dispatcher's %s step %s; shown = %v", name, id, shown)
+		}
+	}
+	if _, ok := shown[blocked.ID]; ok {
+		t.Errorf("the question showed %s, which waits on an open step; shown = %v", blocked.ID, shown)
+	}
+	// The deferred step may be shown or not: the question deliberately does not
+	// look at deferral. Whatever the whole read returns must be shown.
+	queue := scanControlReadyIDs(t, city.cityPath)
+	for _, id := range []string{durable.ID, ephemeral.ID} {
+		if !slices.Contains(queue, id) {
+			t.Errorf("the scan's queue %v lacks the dispatcher's step %s", queue, id)
+		}
+	}
+	for _, id := range queue {
+		if id == deferred.ID {
+			t.Errorf("the whole read returned the deferred step %s", id)
+		}
+		if _, ok := shown[id]; !ok {
+			t.Errorf("the whole read returned %s, which the question did not show; shown = %v", id, shown)
+		}
+	}
 }

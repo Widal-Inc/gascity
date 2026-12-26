@@ -547,6 +547,9 @@ func tryControlReadyScan(workQuery, dir string, env map[string]string) (queue []
 		items, err := controlReadyOpenItemsFn(reading.ledger)
 		controlReadyIdle.noteOwnQuestion(key, now, err != nil)
 		if err != nil {
+			// Not asked again for a minute (noteOwnQuestion), so this line
+			// comes at most once a minute per scan.
+			log.Printf("control-ready scan: the own-items question for %s failed; reading the whole ready list instead: %v", dir, err)
 			workflowTracef("control-ready scan own-items=failed dir=%s reason=%v", dir, err)
 		} else {
 			shown = controlReadyShownIDs(items, parsed, envList)
