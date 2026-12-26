@@ -338,6 +338,11 @@ func (s *NativeDoltStore) Ready(queries ...ReadyQuery) ([]Bead, error) {
 // candidates behind it (mirrors BdStore.Ready's candidates-then-filter-then-limit
 // order).
 func (s *NativeDoltStore) readyPage(ctx context.Context, storage beadslib.Storage, q ReadyQuery, req issueops.ReadyRequest) ([]Bead, bool, error) {
+	if s.readyNarrowedToNothing(ctx, storage, req) {
+		// The ordinary read would return no row either: no open, unblocked row
+		// carries the named metadata (native_dolt_ready_narrow.go).
+		return nil, false, nil
+	}
 	var page issueops.IssuePage
 	issues, handled, err := s.plainReadyIssues(ctx, storage, req)
 	if err != nil {
