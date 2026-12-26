@@ -30,6 +30,7 @@ go_test(
         "platform_windows_test.go",
         "skip_mergeable_test.go",
         "testenv_import_test.go",
+        "unchanged_test.go",
     ],
     embed = [":overlay"],
     deps = ["//internal/testenv"],
