@@ -16,6 +16,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/coordclass"
 	"github.com/gastownhall/gascity/internal/dispatch"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/formula"
@@ -809,9 +810,26 @@ func coalesceWorkflowWakeBurst(eventCh <-chan workflowWatchResult) (int, error) 
 	}
 }
 
+// workflowEventRelevant reports whether evt can change what a control
+// dispatcher finds ready. A bead lifecycle event does, unless the bead is gc's
+// own bookkeeping: a record of a scheduled run, a session or its wait, a mail,
+// a nudge. No control item depends on one of those (graphs are built from work
+// and graph beads), so hearing about them would only restart the dispatcher's
+// quiet ladder and make it read every ready item again for nothing. Only the
+// work and graph classes wake. An event without a bead payload, or with one
+// that cannot be decoded, wakes as before; whatever the dispatcher misses is
+// found at its next timed look.
 func workflowEventRelevant(evt events.Event) bool {
 	switch evt.Type {
 	case events.BeadCreated, events.BeadClosed, events.BeadUpdated:
+		bead, ok := beads.DecodeBeadEventPayload(evt.Payload)
+		if !ok {
+			return true
+		}
+		switch coordclass.Classify(bead) {
+		case coordclass.ClassMessaging, coordclass.ClassSessions, coordclass.ClassOrders, coordclass.ClassNudges:
+			return false
+		}
 		return true
 	default:
 		return false
