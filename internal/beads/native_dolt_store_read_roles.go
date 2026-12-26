@@ -180,7 +180,7 @@ func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
 			if req.IssueType != "" && s.typePushdownOff.Load() {
 				req.IssueType = ""
 			}
-			page, err := s.listPlanRequest(ctx, reader, req, &tally)
+			page, err := s.listPlanPage(ctx, storage, reader, query, req, &tally)
 			if err != nil {
 				return err
 			}
@@ -217,6 +217,27 @@ func (s *NativeDoltStore) List(query ListQuery) ([]Bead, error) {
 		return nil, err
 	}
 	return out, nil
+}
+
+// listPlanPage answers one plan request: through the library's plain search
+// when the request is the unkeyed shape it serves and the backend answers it
+// (native_dolt_store_plain_reads.go), through the reader role otherwise. Both
+// doors hand back the same rows in the same order, so everything after this
+// point reads one shape.
+func (s *NativeDoltStore) listPlanPage(ctx context.Context, storage beadslib.Storage, reader issueops.Reader, query ListQuery, req issueops.ListRequest, tally *nativeListTally) (issueops.IssuePage, error) {
+	issues, handled, err := s.plainListIssues(ctx, storage, req, nativePlainListExclusions(query, req))
+	if err != nil {
+		return issueops.IssuePage{}, err
+	}
+	if !handled {
+		return s.listPlanRequest(ctx, reader, req, tally)
+	}
+	tally.noteRequest(req, len(issues))
+	items := make([]*issueops.IssueWithCounts, len(issues))
+	for i, issue := range issues {
+		items[i] = &issueops.IssueWithCounts{Issue: issue}
+	}
+	return issueops.IssuePage{Items: items}, nil
 }
 
 // listPlanRequest sends one plan request. A pushed type the backend refuses is
@@ -317,13 +338,24 @@ func (s *NativeDoltStore) Ready(queries ...ReadyQuery) ([]Bead, error) {
 // candidates behind it (mirrors BdStore.Ready's candidates-then-filter-then-limit
 // order).
 func (s *NativeDoltStore) readyPage(ctx context.Context, storage beadslib.Storage, q ReadyQuery, req issueops.ReadyRequest) ([]Bead, bool, error) {
-	reader, err := storage.IssueReader()
+	var page issueops.IssuePage
+	issues, handled, err := s.plainReadyIssues(ctx, storage, req)
 	if err != nil {
 		return nil, false, err
 	}
-	page, err := reader.Ready(ctx, req)
-	if err != nil {
-		return nil, false, err
+	if handled {
+		page.Items = make([]*issueops.IssueWithCounts, len(issues))
+		for i, issue := range issues {
+			page.Items[i] = &issueops.IssueWithCounts{Issue: issue}
+		}
+	} else {
+		reader, err := storage.IssueReader()
+		if err != nil {
+			return nil, false, err
+		}
+		if page, err = reader.Ready(ctx, req); err != nil {
+			return nil, false, err
+		}
 	}
 	now := time.Now().UTC()
 	var beads []Bead

@@ -378,6 +378,12 @@ type NativeDoltStore struct {
 	// filter type Go-side only, for the store's lifetime.
 	typePushdownOff atomic.Bool
 
+	// plainReadsOff latches when the backend refused the library's plain
+	// search with *beadslib.ErrUnsupported (a served city). The unkeyed
+	// listing and the ready frontier then go to the reader role for the
+	// store's lifetime; see native_dolt_store_plain_reads.go.
+	plainReadsOff atomic.Bool
+
 	// logger receives the list pushdown's diagnostics. Nil is slog.Default(),
 	// read at call time.
 	logger *slog.Logger
