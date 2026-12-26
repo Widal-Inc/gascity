@@ -9,9 +9,11 @@
 package acceptance_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -82,6 +84,103 @@ const minLiveCityCalls = 3
 // controller stops the suspended scope's sessions over its next ticks, then
 // stops the scope's bd pair.
 const suspendDrainWait = 3 * time.Minute
+
+// orderRunsEndWait bounds how long the suspended-rig row waits for the order
+// runs still going once the rig's pair has stopped to end. A run that outlasts it is
+// logged and the row counts anyway: a run that never ends is a failure the
+// calls it makes then show, not a reason for the test to hang.
+const orderRunsEndWait = 3 * time.Minute
+
+// orderRunEvent is the part of a `gc events` line the order-run wait reads:
+// the controller writes one order.fired when a run starts and one
+// order.completed or order.failed when it ends, with the order's name as the
+// subject and a rising seq.
+type orderRunEvent struct {
+	Seq     uint64 `json:"seq"`
+	Subject string `json:"subject"`
+}
+
+// orderEventSeqs returns, per order name, the highest seq of the events of
+// the given type.
+func orderEventSeqs(t *testing.T, city *helpers.City, eventType string) map[string]uint64 {
+	t.Helper()
+	out, err := city.GCStdout("events", "--type", eventType)
+	if err != nil {
+		t.Fatalf("gc events --type %s: %v\n%s", eventType, err, out)
+	}
+	newest := map[string]uint64{}
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		// Config-load advisories can precede the JSON lines.
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var ev orderRunEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			t.Fatalf("gc events --type %s: line is not a JSON event: %v\n%s", eventType, err, line)
+		}
+		if ev.Subject != "" && ev.Seq > newest[ev.Subject] {
+			newest[ev.Subject] = ev.Seq
+		}
+	}
+	return newest
+}
+
+// orderRunsEnded returns, per order name, the highest seq of its order.completed
+// and order.failed events.
+func orderRunsEnded(t *testing.T, city *helpers.City) map[string]uint64 {
+	t.Helper()
+	ended := orderEventSeqs(t, city, "order.completed")
+	for name, seq := range orderEventSeqs(t, city, "order.failed") {
+		if seq > ended[name] {
+			ended[name] = seq
+		}
+	}
+	return ended
+}
+
+// orderRunsInFlight returns the order runs that have started and not ended,
+// as order name to the seq of its newest order.fired: a run is still going
+// when that seq is above the order's newest order.completed or order.failed.
+func orderRunsInFlight(t *testing.T, city *helpers.City) map[string]uint64 {
+	t.Helper()
+	ended := orderRunsEnded(t, city)
+	inFlight := map[string]uint64{}
+	for name, fired := range orderEventSeqs(t, city, "order.fired") {
+		if fired > ended[name] {
+			inFlight[name] = fired
+		}
+	}
+	return inFlight
+}
+
+// waitForOrderRunsToEnd waits until every run in inFlight has ended (the order
+// has an order.completed or order.failed after the seq the run fired at), or
+// until timeout. It returns the names it waited for, sorted, and the names
+// still going when it gave up.
+func waitForOrderRunsToEnd(t *testing.T, city *helpers.City, inFlight map[string]uint64, timeout time.Duration) (waited, stillRunning []string) {
+	t.Helper()
+	for name := range inFlight {
+		waited = append(waited, name)
+	}
+	sort.Strings(waited)
+	deadline := time.Now().Add(timeout)
+	for len(inFlight) > 0 {
+		ended := orderRunsEnded(t, city)
+		stillRunning = stillRunning[:0]
+		for name, fired := range inFlight {
+			if ended[name] <= fired {
+				stillRunning = append(stillRunning, name)
+			}
+		}
+		sort.Strings(stillRunning)
+		if len(stillRunning) == 0 || time.Now().After(deadline) {
+			return waited, stillRunning
+		}
+		time.Sleep(2 * time.Second)
+	}
+	return waited, nil
+}
 
 // scopeRecordingBD is a BD_BIN shim that records, per fork, the scope it
 // targets (BEADS_DIR and the working directory), its argv, when it ran and
@@ -210,7 +309,8 @@ func newQuiescenceCity(t *testing.T) *quiescenceCity {
 	bdPath, doltPath := requireProxiedTooling(t)
 	env, wrappedBD := proxiedEnvWithBD(t, bdPath, doltPath)
 	shim := newScopeRecordingBD(t, wrappedBD)
-	env = forwardBackstopSpeedup(t, env.With("BD_BIN", shim.path))
+	bdTrace := helpers.NewBDTrace(t)
+	env = forwardBackstopSpeedup(t, env.With("BD_BIN", shim.path).With("GC_BD_TRACE_JSON", bdTrace.Path))
 	// The orders the rows run, and the controller's, call bare `gc` through
 	// PATH: unless that gc is the binary under test, they never start or run
 	// another gc, and a row measures nothing or the wrong binary.
@@ -240,6 +340,38 @@ func newQuiescenceCity(t *testing.T) *quiescenceCity {
 			t.Fatalf("gc bd --rig %s list: %v\n%s", rigName, err, out)
 		}
 	}
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		t.Logf("all rig-targeted shim calls:\n%s", strings.Join(shim.callsUnder(t, rigDir), "\n"))
+		if data, err := os.ReadFile(bdTrace.Path); err == nil {
+			for _, line := range strings.Split(string(data), "\n") {
+				// The Go trace also captures bd calls whose scope-specific
+				// binary resolution bypasses the ambient BD_BIN shim.
+				if strings.Contains(line, rigDir) || strings.Contains(line, `"source":"provider-script"`) {
+					t.Logf("bd trace: %s", line)
+				}
+			}
+		} else {
+			t.Logf("reading bd trace: %v", err)
+		}
+		if data, err := os.ReadFile(filepath.Join(env.Get("GC_HOME"), "supervisor.log")); err == nil {
+			if len(data) > 64<<10 {
+				data = data[len(data)-(64<<10):]
+			}
+			t.Logf("supervisor log tail:\n%s", data)
+		}
+		for _, args := range [][]string{
+			{"trace", "status"},
+			{"trace", "reasons", "--since", "15m"},
+			{"trace", "show", "--since", "15m", "--type", "cycle_result", "--json"},
+			{"trace", "show", "--since", "15m", "--json"},
+		} {
+			out, err := city.GC(args...)
+			t.Logf("gc %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+	})
 	return &quiescenceCity{city: city, rigDir: rigDir, rigName: rigName, shim: shim}
 }
 
@@ -252,6 +384,25 @@ func TestProxiedSuspensionIsQuiescenceSuspendedRig(t *testing.T) {
 	}
 	if leaked := waitForNoDoltProcesses(t, rigDir, suspendDrainWait); len(leaked) > 0 {
 		t.Fatalf("the suspended rig's pair is still running:\n%s", strings.Join(leaked, "\n"))
+	}
+	// An order run that began before the suspension chose its rigs then, and
+	// may still be working through this one. The runs still going now are
+	// those, plus any that began after the suspension and so leave this rig
+	// alone; waiting for those too only costs a little time. The controller
+	// stops the rig's pair between a run's commands, the run's next command
+	// starts it again, and the controller stops it a second time on its next
+	// round (the stop it owes a suspended scope: retireSuspendedScopes). That
+	// second stop is not a visit the suspension should have prevented, so the
+	// row counts only once every run still going has ended and the pair is
+	// gone again.
+	waitStart := time.Now()
+	waited, stillRunning := waitForOrderRunsToEnd(t, city, orderRunsInFlight(t, city), orderRunsEndWait)
+	t.Logf("waited %s for %d order run(s) still going when the rig's pair had stopped: %s", time.Since(waitStart).Round(time.Second), len(waited), strings.Join(waited, ", "))
+	if len(stillRunning) > 0 {
+		t.Logf("order run(s) still going after %s, counting anyway: %s", orderRunsEndWait, strings.Join(stillRunning, ", "))
+	}
+	if leaked := waitForNoDoltProcesses(t, rigDir, suspendDrainWait); len(leaked) > 0 {
+		t.Fatalf("the suspended rig's pair is still running after the earlier order runs ended:\n%s", strings.Join(leaked, "\n"))
 	}
 	shim.reset(t)
 	start := time.Now()

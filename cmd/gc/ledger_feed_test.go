@@ -1439,6 +1439,62 @@ func TestLedgerFeedHonorsTheGateAndCountsStoreWork(t *testing.T) {
 	if h.maxWork.Load() == 0 {
 		t.Fatal("no store work was counted")
 	}
+	t.Run("rig scope", func(t *testing.T) {
+		cs := &controllerState{}
+		root := t.TempDir()
+		cs.ledgerFeeds = newLedgerFeedSet(t.TempDir(), ledgerFeedHooks{work: cs.beginStoreWork})
+		cfg := &config.City{}
+		cfg.Beads.LedgerFeed = config.BeadsLedgerFeedAuto
+		req := cs.ledgerFeedRequest(cfg, ledgerFeedRigScope("r"), cs.rigScopeGate("r"), func() func() {
+			return cs.beginRigStoreWork(root)
+		})
+		store := newJournalingStore()
+		f := newLedgerFeed(req, store, "test")
+		f.cache = beads.NewCachingStore(store, nil)
+		assertReading := func() {
+			t.Helper()
+			if !cs.rigStoreWorkInFlight(root+"/.") || !cs.storeWorkInFlight() {
+				t.Error("rig feed backing read ran outside its scope or city drain")
+			}
+			if cs.rigStoreWorkInFlight(root + "-other") {
+				t.Error("rig feed held an unrelated scope's drain")
+			}
+		}
+		store.j.onRead = assertReading
+		refreshes := 0
+		store.getHook = func(string) error {
+			assertReading()
+			refreshes++
+			return nil
+		}
+		f.baseline(ctx)
+		if err := f.cache.Prime(ctx); err != nil {
+			t.Fatal(err)
+		}
+		row, err := store.Create(beads.Bead{Title: "external write"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.tailer.Step(ctx); err != nil {
+			t.Fatal(err)
+		}
+		f.retries = map[string]ledgerFeedRetry{row.ID: {}}
+		f.retryPending()
+		if refreshes < 2 {
+			t.Fatalf("feed and retry refreshed %d rows, want at least two", refreshes)
+		}
+		cs.setSuspendedRigs(map[string]bool{"r": true})
+		reads := store.j.reads.Load()
+		if _, err := f.tailer.Step(ctx); !errors.Is(err, errLedgerFeedGated) {
+			t.Fatalf("suspended feed Step: %v, want gated", err)
+		}
+		if store.j.reads.Load() != reads {
+			t.Error("suspended feed read its backing journal")
+		}
+		if cs.rigStoreWorkInFlight(root) || cs.storeWorkInFlight() {
+			t.Error("completed or refused feed work still holds a drain")
+		}
+	})
 }
 
 func TestLedgerFeedOnError(t *testing.T) {

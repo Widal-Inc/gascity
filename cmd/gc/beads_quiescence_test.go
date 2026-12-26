@@ -552,7 +552,7 @@ func TestReapClosedBeadWorktreesSkipsASuspendedRig(t *testing.T) {
 func TestRigCacheReconcilePausesWhileTheRigIsSuspended(t *testing.T) {
 	cs := &controllerState{beadsQuiescent: new(atomic.Bool)}
 	backing := &primeCountingStore{Store: beads.NewMemStore()}
-	cache := beads.NewCachingStore(backing, nil, cs.rigReconcileGate("r1"))
+	cache := beads.NewCachingStore(backing, nil, cs.rigReconcileGate("r1", t.TempDir()))
 	cs.setSuspendedRigs(map[string]bool{"r1": true})
 	cache.ReconcileIfDueForTest()
 	if backing.lists != 0 {
