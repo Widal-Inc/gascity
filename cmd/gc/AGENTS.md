@@ -50,7 +50,10 @@ its own provider selectors and stay outside GC-managed Dolt recovery.
 Provider-owned direct BdStore subprocesses, including context-bound reads,
 must preserve inherited credential-helper inputs while removing inherited
 scope selectors. Agent and order subprocess environments retain their
-existing inherited-secret filtering.
+existing inherited-secret filtering. A scope's `.beads/.env` blocks native
+admission unless it is empty or holds only the `GT_ROOT` line gc writes when
+it adds a rig; bd uses `GT_ROOT` to find formulas, never to choose a database
+or login.
 
 Request-scoped bd stores retain their backing store's dependency witness and
 observed read capabilities through `beads.WithBdStoreReadStateFrom`. Keep the

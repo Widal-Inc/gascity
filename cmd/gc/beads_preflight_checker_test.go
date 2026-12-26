@@ -258,8 +258,14 @@ func TestProviderOwnedDirectPreflightTarget(t *testing.T) {
 		binding     string
 		env         map[string]string
 		unjournaled bool
+		dotEnv      string
 		want        bool
 	}{
+		{name: "gc-written GT_ROOT only", binding: `,"dolt_server_host":"127.0.0.1","dolt_server_port":4406`, dotEnv: "GT_ROOT=/city\n", want: true},
+		{name: "GT_ROOT with blank lines", binding: `,"dolt_server_host":"127.0.0.1","dolt_server_port":4406`, dotEnv: "\nGT_ROOT=/city\n\n", want: true},
+		{name: "GT_ROOT with a credential", binding: `,"dolt_server_host":"127.0.0.1","dolt_server_port":4406`, dotEnv: "GT_ROOT=/city\nBEADS_DOLT_PASSWORD=other\n"},
+		{name: "comment only dot env", binding: `,"dolt_server_host":"127.0.0.1","dolt_server_port":4406`, dotEnv: "# provider-local configuration\n"},
+		{name: "blank only dot env", binding: `,"dolt_server_host":"127.0.0.1","dolt_server_port":4406`, dotEnv: "\n\n"},
 		{name: "persisted without journal", binding: `,"dolt_server_host":"127.0.0.1","dolt_server_port":4406`, unjournaled: true, want: true},
 		{name: "unowned environment only", env: map[string]string{"GC_DOLT_HOST": "127.0.0.1", "GC_DOLT_PORT": "4406"}, unjournaled: true},
 		{name: "beads environment only", env: map[string]string{"BEADS_DOLT_SERVER_HOST": "127.0.0.1", "BEADS_DOLT_SERVER_PORT": "4406"}, want: true},
@@ -298,6 +304,11 @@ func TestProviderOwnedDirectPreflightTarget(t *testing.T) {
 				meta := `{"database":"dolt","backend":"dolt","dolt_mode":"server","dolt_database":"` + name + `","project_id":"id-` + name + `"` + tc.binding + `}`
 				if err := os.WriteFile(filepath.Join(dir, "metadata.json"), []byte(meta), 0o600); err != nil {
 					t.Fatal(err)
+				}
+				if tc.dotEnv != "" {
+					if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(tc.dotEnv), 0o600); err != nil {
+						t.Fatal(err)
+					}
 				}
 				if !tc.unjournaled {
 					journalCityScopeOwnership(t, city, scope, providerScopeIntent{Transport: "direct", Target: "external"})

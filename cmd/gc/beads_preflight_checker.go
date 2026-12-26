@@ -427,10 +427,9 @@ func providerOwnedDirectProbeTarget(cityPath, scopeRoot string) (contract.DoltCo
 		return contract.DoltConnectionTarget{}, false, nil
 	}
 	// bd's CLI loads workspace selection and credential values from .env;
-	// the linked library does not use that same selection loader.
-	if info, err := os.Stat(filepath.Join(scopeRoot, ".beads", ".env")); err == nil && info.Size() != 0 {
-		return contract.DoltConnectionTarget{}, false, nil
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+	// the linked library does not use that same selection loader. The one
+	// line gc itself writes there (GT_ROOT) selects neither.
+	if carries, err := scopeBeadsEnvCarriesSelectors(filepath.Join(scopeRoot, ".beads", ".env")); err != nil || carries {
 		return contract.DoltConnectionTarget{}, false, err
 	}
 	// beadslib also reads central server defaults. Their auth/TLS choices
@@ -477,6 +476,37 @@ func providerOwnedDirectProbeTarget(cityPath, scopeRoot string) (contract.DoltCo
 		return contract.DoltConnectionTarget{}, false, nil
 	}
 	return target, true, nil
+}
+
+// scopeBeadsEnvCarriesSelectors reports whether a scope's .beads/.env holds
+// anything bd could use to choose a database or a login. An absent or empty
+// file holds nothing. A file whose only content is GT_ROOT assignments, the
+// single line gc writes when it adds a rig, holds nothing either: bd reads
+// GT_ROOT only to find formulas and molecule templates. Any other line,
+// comments included, and a file of blank lines count as selectors.
+func scopeBeadsEnvCarriesSelectors(path string) (bool, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if len(data) == 0 {
+		return false, nil
+	}
+	sawGTRoot := false
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if !strings.HasPrefix(line, "GT_ROOT=") {
+			return true, nil
+		}
+		sawGTRoot = true
+	}
+	return !sawGTRoot, nil
 }
 
 // providerOwnedDirectPortSelectorsAgree checks for bd's higher-priority port
