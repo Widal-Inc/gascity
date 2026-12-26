@@ -1475,6 +1475,15 @@ func (cs *controllerState) beadCloseAutoclose(beadID string, store beads.Store, 
 	stores := cs.Stores()
 	homes := cs.convoyAutocloseHomes(store, stores.Graph().Store)
 	return func() bool {
+		// A record gc keeps for itself (an order run, a session, a mail, a
+		// nudge) is no convoy member, no workflow source or step and no parent
+		// of attached work, so the three searches below would find nothing; at
+		// five or more closings a minute that is most of their cost. Only a row
+		// that was read and classified is skipped: a failed read runs the
+		// searches, which report it for the retry.
+		if closed, err := store.Get(beadID); err == nil && isGCBookkeepingBead(closed) {
+			return true
+		}
 		for attempt := 1; ; attempt++ {
 			run := doConvoyAutocloseWith(store, stores, homes, rec, beadID, os.Stderr, os.Stderr)
 			run.merge(doWispAutocloseWith(store, beadID, os.Stderr, stores))
