@@ -3569,7 +3569,7 @@ calls = 1
 [[count]]
 path = "test/acceptance/beads_adopt_loopback_server_test.go"
 resource = "subprocess"
-calls = 1
+calls = 2
 tagged = true
 
 [[count]]
