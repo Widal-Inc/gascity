@@ -76,8 +76,31 @@ func nativePlainListEligible(req issueops.ListRequest) bool {
 }
 
 // nativePlainListExclusions names the raw statuses the database may leave out
-// of the plain listing for query: the rows ApplyListQuery would drop anyway.
-func nativePlainListExclusions(_ ListQuery, _ issueops.ListRequest) []beadslib.Status {
+// of the plain listing for query: exactly the rows ApplyListQuery drops anyway,
+// so the closed history, which grows without bound, is never read just to be
+// thrown away.
+//
+//   - A named status is already pushed (req.Status), and nothing is left out.
+//   - gc's "not closed" default (no status, closed not included) drops the
+//     closed rows: ListQuery.Matches compares the folded status, and only the
+//     raw status closed folds to closed.
+//   - gc's "open" (a non-live read: a live "open" is pushed raw) is every raw
+//     status but closed and in_progress, because mapBdStatus folds every other
+//     one, pinned, blocked, deferred and any custom status, into open.
+//
+// No status name is listed beyond those two, so a custom or unknown status is
+// never left out. Pinned rows stay in: the plain search applies no pinned
+// default.
+func nativePlainListExclusions(query ListQuery, req issueops.ListRequest) []beadslib.Status {
+	if req.Status != "" {
+		return nil
+	}
+	switch {
+	case query.Status == "" && !query.IncludeClosed:
+		return []beadslib.Status{beadslib.StatusClosed}
+	case query.Status == "open":
+		return []beadslib.Status{beadslib.StatusClosed, beadslib.StatusInProgress}
+	}
 	return nil
 }
 
