@@ -248,18 +248,24 @@ func diffPlainReadBeads(got, want []Bead) string {
 func TestNativeDoltStorePlainReadsAnswerWhatTheRoleAnswers(t *testing.T) {
 	f := openPlainReadsFixture(t)
 
-	listQueries := map[string]ListQuery{
-		"not closed, both tiers (the cache refresh)": cacheFullScanQuery(),
-		"not closed, default tier":                   {AllowScan: true},
-		"closed included":                            {AllowScan: true, IncludeClosed: true},
-		"gc open":                                    {Status: "open", AllowScan: true},
-		"raw open (the controller's live read)":      {Status: "open", Live: true, AllowScan: true},
-		"in progress":                                {Status: "in_progress", AllowScan: true},
-		"closed":                                     {Status: "closed", IncludeClosed: true, AllowScan: true},
-		"durable tier":                               {AllowScan: true, TierMode: TierIssues},
-		"wisp tier":                                  {AllowScan: true, TierMode: TierWisps, IncludeClosed: true},
+	closedOut := []beadslib.Status{beadslib.StatusClosed}
+	openOnly := []beadslib.Status{beadslib.StatusClosed, beadslib.StatusInProgress}
+	listQueries := map[string]struct {
+		query   ListQuery
+		exclude []beadslib.Status
+	}{
+		"not closed, both tiers (the cache refresh)": {cacheFullScanQuery(), closedOut},
+		"not closed, default tier":                   {ListQuery{AllowScan: true}, closedOut},
+		"closed included":                            {ListQuery{AllowScan: true, IncludeClosed: true}, nil},
+		"gc open":                                    {ListQuery{Status: "open", AllowScan: true}, openOnly},
+		"raw open (the controller's live read)":      {ListQuery{Status: "open", Live: true, AllowScan: true}, nil},
+		"in progress":                                {ListQuery{Status: "in_progress", AllowScan: true}, nil},
+		"closed":                                     {ListQuery{Status: "closed", IncludeClosed: true, AllowScan: true}, nil},
+		"durable tier":                               {ListQuery{AllowScan: true, TierMode: TierIssues}, closedOut},
+		"wisp tier":                                  {ListQuery{AllowScan: true, TierMode: TierWisps, IncludeClosed: true}, nil},
 	}
-	for name, query := range listQueries {
+	for name, tc := range listQueries {
+		query := tc.query
 		t.Run("list/"+name, func(t *testing.T) {
 			f.store.plainReadsOff.Store(true)
 			want, err := f.store.List(query)
@@ -277,6 +283,24 @@ func TestNativeDoltStorePlainReadsAnswerWhatTheRoleAnswers(t *testing.T) {
 			}
 			if len(want) == 0 {
 				t.Fatal("fixture: the role answered no rows")
+			}
+			sent := f.spy.lastFound.Load()
+			if sent == nil || !reflect.DeepEqual(sent.ExcludeStatus, tc.exclude) {
+				t.Errorf("the plain search left out %+v, want %v", sent, tc.exclude)
+			}
+			if len(tc.exclude) > 0 {
+				// What the database no longer sends must not take a row gc keeps
+				// with it: a status gc folds into open (pinned, a custom one, a
+				// deferral) survives both exclusions.
+				listed := map[string]bool{}
+				for _, b := range got {
+					listed[b.ID] = true
+				}
+				for _, kept := range []string{"pinned-status", "pinned-flag", "custom-status", "deferred-future", "deferred-indefinite"} {
+					if !listed[f.ids[kept]] {
+						t.Errorf("the %s row (%s) is missing from the listing", kept, f.ids[kept])
+					}
+				}
 			}
 			if diff := diffPlainReadBeads(got, want); diff != "" {
 				t.Errorf("the plain search and the role disagree:\n%s", diff)
