@@ -37,7 +37,7 @@ import (
 //     of what makes an item ready or not (deferral, labels that park an item
 //     for a hold or a person, the half-made mark), so it may show an item the
 //     full read then drops. That costs a full read on every look for as long as
-//     the item stays shown: a held, human-labelled, far-deferred or half-made
+//     the item stays shown: a held, human-labeled, far-deferred or half-made
 //     item of the dispatcher's own does it. It does skip the epic type, as both
 //     pickings do.
 //   - Something shown: the full read runs, as it always has, and returns what
