@@ -3,6 +3,7 @@ package overlay
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -542,7 +543,7 @@ func createCanonicalSettingsFile(src, dst, relPath string, wrapBareHooks bool) e
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return fmt.Errorf("creating parent for %q: %w", dst, err)
 	}
-	return os.WriteFile(dst, out, info.Mode().Perm())
+	return writeFileIfChanged(dst, out, info.Mode().Perm())
 }
 
 func copyCanonicalJSONFile(src, dst, relPath string) error {
@@ -561,7 +562,7 @@ func copyCanonicalJSONFile(src, dst, relPath string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return fmt.Errorf("creating parent for %q: %w", dst, err)
 	}
-	return os.WriteFile(dst, canonical, info.Mode().Perm()|0o200)
+	return writeFileIfChanged(dst, canonical, info.Mode().Perm()|0o200)
 }
 
 func copyFileForPlatform(src, dst, relPath string) error {
@@ -583,10 +584,57 @@ func writeAdaptedFile(src, dst string, data []byte) error {
 	if err != nil {
 		return fmt.Errorf("stat %q: %w", src, err)
 	}
-	return os.WriteFile(dst, data, info.Mode().Perm()|0o200)
+	return writeFileIfChanged(dst, data, info.Mode().Perm()|0o200)
 }
 
-// copyFile copies a single file preserving permissions.
+// writeFileIfChanged writes data to dst with permission perm, but touches
+// nothing when dst already is a regular file holding exactly data, whatever
+// its mode is. Writing an unchanged file would move its modification time and
+// wake every watcher of the folder, and an agent's work folder can be the
+// city's own folder. A destination with other bytes is written whole and, as
+// ever, keeps the mode it had: perm applies only when the file is created.
+func writeFileIfChanged(dst string, data []byte, perm os.FileMode) error {
+	if info, err := os.Stat(dst); err == nil && info.Mode().IsRegular() && info.Size() == int64(len(data)) {
+		if current, err := os.ReadFile(dst); err == nil && bytes.Equal(current, data) {
+			return nil
+		}
+	}
+	return os.WriteFile(dst, data, perm)
+}
+
+// sameContent reports whether the open file src (of size srcSize) and the
+// regular file dst hold identical bytes, comparing as a stream. Any error
+// reports false.
+func sameContent(src io.Reader, srcSize int64, dst string, dstInfo os.FileInfo) bool {
+	if !dstInfo.Mode().IsRegular() || dstInfo.Size() != srcSize {
+		return false
+	}
+	dstFile, err := os.Open(dst)
+	if err != nil {
+		return false
+	}
+	defer dstFile.Close() //nolint:errcheck // read-only file
+	const chunk = 32 * 1024
+	a, b := make([]byte, chunk), make([]byte, chunk)
+	for {
+		n, errA := io.ReadFull(src, a)
+		m, errB := io.ReadFull(dstFile, b)
+		if n != m || !bytes.Equal(a[:n], b[:m]) {
+			return false
+		}
+		if errA != nil || errB != nil {
+			// Both ended together (EOF or short final chunk) and matched.
+			return isEnd(errA) && isEnd(errB)
+		}
+	}
+}
+
+func isEnd(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+// copyFile copies a single file preserving permissions. A destination that
+// already holds the same bytes is left untouched.
 func copyFile(src, dst string) error {
 	// Ensure parent directory exists.
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
@@ -607,7 +655,23 @@ func copyFile(src, dst string) error {
 	// Remote build workers materialize action inputs read-only; copies made
 	// for later in-place editing (gc init over an example template) must be
 	// owner-writable regardless of the source mode.
-	dstFile, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm()|0o200)
+	perm := info.Mode().Perm() | 0o200
+
+	// An existing target with the same bytes is left as it is, mode included;
+	// one with other bytes is truncated and written, and keeps the mode it had.
+	dstInfo, statErr := os.Stat(dst)
+	compared := statErr == nil
+	if compared && sameContent(srcFile, info.Size(), dst, dstInfo) {
+		return nil
+	}
+	if compared {
+		// The comparison consumed part of the source: read it from the start.
+		if _, err := srcFile.Seek(0, io.SeekStart); err != nil {
+			return fmt.Errorf("rewinding %q: %w", src, err)
+		}
+	}
+
+	dstFile, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
 	if err != nil {
 		return fmt.Errorf("creating %q: %w", dst, err)
 	}
