@@ -422,17 +422,58 @@ esac
 	}
 }
 
-// TestControlReadyFallbackReadyLogsWhenResultHitsLimit is ga-bbj6wv Finding 1:
-// a fallback batch that comes back at exactly controlReadyFallbackLimit is a
-// truncation signal (some candidate/route may have been starved of ready
-// beads that exist but didn't fit) and must be observable, not silent.
-func TestControlReadyFallbackReadyLogsWhenResultHitsLimit(t *testing.T) {
+// longReadyListSize is more than a fixed 5,000-row cap would let through.
+const longReadyListSize = 6001
+
+// longReadyListTarget is the control dispatcher's route in the long-list tests.
+const longReadyListTarget = "gascity/control-dispatcher"
+
+// assertOwnItemSurvivesLongList checks that ready, drawn from a list of
+// longReadyListSize items whose only item for the dispatcher is the newest and
+// lowest-priority one, still ends with that item and that the dispatcher's
+// picking finds it.
+func assertOwnItemSurvivesLongList(t *testing.T, ready []beads.Bead, ownID string) {
+	t.Helper()
+	if len(ready) != longReadyListSize {
+		t.Fatalf("len(ready) = %d, want %d: a long ready list must not be cut", len(ready), longReadyListSize)
+	}
+	if got := ready[len(ready)-1].ID; got != ownID {
+		t.Fatalf("last ready item = %q, want the dispatcher's own %q", got, ownID)
+	}
+	parsed := parsedControlReadyQuery{target: longReadyListTarget}
+	queue := evaluateControlReady(ready, parsed, nil)
+	if !stringSlicesEqual(beadIDs(queue), []string{ownID}) {
+		t.Fatalf("evaluateControlReady ids = %#v, want [%s]", beadIDs(queue), ownID)
+	}
+}
+
+// TestControlReadyFallbackReadyKeepsAListLongerThanFiveThousand pins the scope
+// leg's batched `bd ready` call to "no limit": a fixed cap dropped the newest
+// rows of a long ready list, which are the control steps a dispatcher owns, and
+// said so only in a log line. Every row bd lists must come back, the dispatcher's
+// own item last in ready order among them, and the call must ask for all rows.
+func TestControlReadyFallbackReadyKeepsAListLongerThanFiveThousand(t *testing.T) {
 	configureIsolatedRuntimeEnv(t)
 	tmp := t.TempDir()
 
-	items := make([]map[string]string, controlReadyFallbackLimit)
+	items := make([]map[string]any, longReadyListSize)
 	for i := range items {
-		items[i] = map[string]string{"id": fmt.Sprintf("ga-fallback-%d", i)}
+		items[i] = map[string]any{
+			"id":         fmt.Sprintf("ga-other-%d", i),
+			"status":     "open",
+			"issue_type": "task",
+			"assignee":   "someone-else",
+			"priority":   2,
+			"created_at": time.Date(2026, 1, 1, 0, 0, i, 0, time.UTC).Format(time.RFC3339),
+		}
+	}
+	items[len(items)-1] = map[string]any{
+		"id":         "ga-own",
+		"status":     "open",
+		"issue_type": "task",
+		"assignee":   longReadyListTarget,
+		"priority":   4,
+		"created_at": time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339),
 	}
 	payload, err := json.Marshal(items)
 	if err != nil {
@@ -442,7 +483,8 @@ func TestControlReadyFallbackReadyLogsWhenResultHitsLimit(t *testing.T) {
 	if err := os.WriteFile(payloadPath, payload, 0o644); err != nil {
 		t.Fatalf("write payload: %v", err)
 	}
-	installFakeBdOnPath(t, fmt.Sprintf("#!/bin/sh\ncat %q\n", payloadPath), map[string]nativeFakeBdReply{"": {StdoutFile: payloadPath}})
+	logPath := filepath.Join(tmp, "bd.log")
+	installFakeBdOnPath(t, fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\ncat %q\n", logPath, payloadPath), map[string]nativeFakeBdReply{"": {StdoutFile: payloadPath}})
 	t.Setenv("GC_BEADS", "bd")
 
 	var logBuf bytes.Buffer
@@ -450,25 +492,100 @@ func TestControlReadyFallbackReadyLogsWhenResultHitsLimit(t *testing.T) {
 	defer restore()
 
 	dir := t.TempDir()
-	result, err := controlReadyFallbackReady(dir, dir, nil, false)
+	ready, err := controlReadyFallbackReady(dir, dir, nil, false)
 	if err != nil {
 		t.Fatalf("controlReadyFallbackReady: %v", err)
 	}
-	if len(result) != controlReadyFallbackLimit {
-		t.Fatalf("len(result) = %d, want %d", len(result), controlReadyFallbackLimit)
+	assertOwnItemSurvivesLongList(t, ready, "ga-own")
+	if strings.Contains(logBuf.String(), "truncated") {
+		t.Fatalf("nothing is cut, so no truncation warning is expected, got: %q", logBuf.String())
 	}
-	if !strings.Contains(logBuf.String(), "may be truncated") {
-		t.Fatalf("expected a truncation warning in log output, got: %q", logBuf.String())
+	logData, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read bd log: %v", err)
 	}
-	if !strings.Contains(logBuf.String(), dir) {
-		t.Fatalf("expected log to name the dir %q, got: %q", dir, logBuf.String())
+	if !strings.Contains(string(logData), "--limit=0") {
+		t.Fatalf("bd calls = %q, want `bd ready ... --limit=0` (no limit)", logData)
 	}
 }
 
-// TestControlReadyFallbackReadyNoWarningBelowLimit is the negative case: a
-// batch below the limit is a complete result, not a truncation signal, and
-// must not log anything.
-func TestControlReadyFallbackReadyNoWarningBelowLimit(t *testing.T) {
+// longReadyListStore returns a store with longReadyListSize-1 ready items of
+// other owners and, created last with the lowest priority, one of the
+// dispatcher's: the last row of the ready order and the first a cap drops.
+func longReadyListStore(t *testing.T) (store *beads.MemStore, ownID string) {
+	t.Helper()
+	store = beads.NewMemStore()
+	normal := 2
+	for i := 0; i < longReadyListSize-1; i++ {
+		if _, err := store.Create(beads.Bead{Title: fmt.Sprintf("other-%d", i), Type: "task", Assignee: "someone-else", Priority: &normal}); err != nil {
+			t.Fatalf("create other bead %d: %v", i, err)
+		}
+	}
+	lowest := 4
+	own, err := store.Create(beads.Bead{Title: "own", Type: "task", Assignee: longReadyListTarget, Priority: &lowest})
+	if err != nil {
+		t.Fatalf("create own bead: %v", err)
+	}
+	return store, own.ID
+}
+
+// TestControlReadyLegReadyKeepsAListLongerThanFiveThousand is the same check for
+// the in-process leg read, which used to stop after the fifth thousand rows.
+func TestControlReadyLegReadyKeepsAListLongerThanFiveThousand(t *testing.T) {
+	store, ownID := longReadyListStore(t)
+
+	var logBuf bytes.Buffer
+	restore := captureLogOutput(&logBuf)
+	defer restore()
+
+	ready, err := controlReadyLegReady(t.TempDir(), store, true)
+	if err != nil {
+		t.Fatalf("controlReadyLegReady: %v", err)
+	}
+	assertOwnItemSurvivesLongList(t, ready, ownID)
+	if strings.Contains(logBuf.String(), "truncated") {
+		t.Fatalf("nothing is cut, so no truncation warning is expected, got: %q", logBuf.String())
+	}
+}
+
+// TestTryControlReadyScanFindsItsOwnStepBehindALongReadyList is the dispatcher
+// side of the same bug, from the top: with more than 5,000 ready items of
+// other owners, the control step created last, with the lowest priority, must
+// still be on the dispatcher's queue.
+func TestTryControlReadyScanFindsItsOwnStepBehindALongReadyList(t *testing.T) {
+	configureIsolatedRuntimeEnv(t)
+	cityDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte("[workspace]\nname = \"test-city\"\n"), 0o644); err != nil {
+		t.Fatalf("write city.toml: %v", err)
+	}
+	store, ownID := longReadyListStore(t)
+
+	prev := controlReadyLegSourcesFn
+	controlReadyLegSourcesFn = func(string, string, *config.City) ([]beads.Store, []beads.Store, error) {
+		return []beads.Store{store}, nil, nil
+	}
+	t.Cleanup(func() { controlReadyLegSourcesFn = prev })
+
+	agentCfg := config.Agent{Name: config.ControlDispatcherAgentName, Dir: "gascity"}
+	queue, handled, err := tryControlReadyScan(workflowServeControlReadyQuery(agentCfg), cityDir, nil)
+	if err != nil {
+		t.Fatalf("tryControlReadyScan: %v", err)
+	}
+	if !handled {
+		t.Fatalf("handled = false, want true")
+	}
+	var gotIDs []string
+	for _, b := range queue {
+		gotIDs = append(gotIDs, b.ID)
+	}
+	if !stringSlicesEqual(gotIDs, []string{ownID}) {
+		t.Fatalf("queue ids = %#v, want [%s]: an item behind a 6,000-item ready list must still be found", gotIDs, ownID)
+	}
+}
+
+// TestControlReadyFallbackReadyLogsNothingForAShortList is the quiet case: a
+// short batch is a complete result and must not log anything.
+func TestControlReadyFallbackReadyLogsNothingForAShortList(t *testing.T) {
 	configureIsolatedRuntimeEnv(t)
 	installFakeBdOnPath(t, "#!/bin/sh\nprintf '[{\"id\":\"ga-fallback-only\"}]'\n", map[string]nativeFakeBdReply{"": {Stdout: `[{"id":"ga-fallback-only"}]`}})
 	t.Setenv("GC_BEADS", "bd")
@@ -486,7 +603,7 @@ func TestControlReadyFallbackReadyNoWarningBelowLimit(t *testing.T) {
 		t.Fatalf("len(result) = %d, want 1", len(result))
 	}
 	if logBuf.Len() != 0 {
-		t.Fatalf("expected no log output below the limit, got: %q", logBuf.String())
+		t.Fatalf("expected no log output for a short list, got: %q", logBuf.String())
 	}
 }
 

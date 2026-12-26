@@ -46,18 +46,12 @@ const controlReadyQueryMarkerPrefix = "BD_EXPORT_AUTO=false GC_CONTROL_TARGET="
 // controlReadyExcludeType mirrors the shell script's --exclude-type=epic.
 const controlReadyExcludeType = "epic"
 
-// controlReadyFallbackLimit bounds the single batched bd ready call issued
-// when the cache can't answer. It must be generous enough that per-candidate/
-// per-route filtering in Go (each capped at workflowServeScanLimit) is never
-// starved by an earlier truncation at the bd layer -- unlike the shell script
-// this replaces (which ran each candidate/route's own independently-capped bd
-// call), this single batched call's cap is shared across every candidate and
-// route, so it must hold a whole city's ready set even during the write
-// bursts that make the cache dirty in the first place. It costs one bd call
-// regardless of value, so err on the generous side; controlReadyFallbackReady
-// also logs if a response ever comes back exactly at this limit, so silent
-// truncation is at least observable.
-const controlReadyFallbackLimit = 5000
+// controlReadyScopeShellLimit is the --limit the scope leg's shell `bd ready`
+// call passes: 0, which bd reads as "no limit". The batched call's answer is
+// shared by every candidate and route, and a control step the dispatcher owns
+// is exactly a recent row of ordinary priority, which a fixed cap on a long
+// ready list drops first and without an error. A scan must see the whole list.
+const controlReadyScopeShellLimit = 0
 
 // parsedControlReadyQuery holds the values workflowServeControlReadyQueryForBeads
 // bakes into its generated shell command as env-var prefix assignments.
@@ -345,7 +339,7 @@ func mergeControlReadyLegs(legs ...[]beads.Bead) []beads.Bead {
 // controlReadyScopeShellReady is the scope leg: the batched ready scan taken by
 // shelling `bd` in the scope directory, exactly as it always was.
 func controlReadyScopeShellReady(dir string, env map[string]string, includeEphemeral bool) ([]beads.Bead, error) {
-	query := fmt.Sprintf("bd --readonly --sandbox ready --json --exclude-type=%s --limit=%d", controlReadyExcludeType, controlReadyFallbackLimit)
+	query := fmt.Sprintf("bd --readonly --sandbox ready --json --exclude-type=%s --limit=%d", controlReadyExcludeType, controlReadyScopeShellLimit)
 	if includeEphemeral {
 		query += " --include-ephemeral"
 	}
@@ -361,9 +355,6 @@ func controlReadyScopeShellReady(dir string, env map[string]string, includeEphem
 	if err := json.Unmarshal([]byte(trimmed), &result); err != nil {
 		return nil, fmt.Errorf("control-ready fallback: unexpected bd ready output: %s", trimmed)
 	}
-	if len(result) == controlReadyFallbackLimit {
-		log.Printf("control-ready fallback: bd ready for %s returned exactly the %d-item limit -- city-wide ready set may be truncated, some candidates/routes could see fewer beads than are actually ready", dir, controlReadyFallbackLimit)
-	}
 	beads.SortBeadsReadyOrder(result)
 	return result, nil
 }
@@ -375,9 +366,10 @@ func controlReadyScopeShellReady(dir string, env map[string]string, includeEphem
 //
 // It reproduces the shell arm's three filters rather than approximating them:
 // --include-ephemeral is the TierBoth/TierIssues split BdStore.Ready itself
-// applies, --exclude-type is applied in Go because ReadyQuery carries no type
-// selector, and the limit is taken after that exclusion so the batched cap means
-// the same thing on both arms.
+// applies, and --exclude-type is applied in Go because ReadyQuery carries no
+// type selector. Neither arm caps the list: the rows are already in memory when
+// this runs, so dropping the tail of a long list would only hide the newest
+// control steps from the dispatcher.
 func controlReadyLegReady(dir string, binding beads.Store, includeEphemeral bool) ([]beads.Bead, error) {
 	tier := beads.TierIssues
 	if includeEphemeral {
@@ -393,10 +385,6 @@ func controlReadyLegReady(dir string, binding beads.Store, includeEphemeral bool
 			continue
 		}
 		result = append(result, bead)
-		if len(result) == controlReadyFallbackLimit {
-			log.Printf("control-ready fallback: the graph binding for %s returned at least the %d-item limit -- city-wide ready set may be truncated, some candidates/routes could see fewer beads than are actually ready", dir, controlReadyFallbackLimit)
-			break
-		}
 	}
 	beads.SortBeadsReadyOrder(result)
 	return result, nil
