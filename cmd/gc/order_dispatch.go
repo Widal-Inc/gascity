@@ -3133,7 +3133,7 @@ func storeHasOpenDescendants(store beads.Store, rootID string, skip func(beads.B
 // every descendant created by any growth path (initial pour, convoy Attach,
 // fanout fragments, retry attempts) carries gc.root_bead_id == rootID, an
 // invariant enforced in internal/molecule. A single metadata-filtered List
-// therefore returns the whole membership set in one store round-trip, instead
+// therefore returns the open membership set in one store round-trip, instead
 // of the O(tree) per-node ParentID/DepList walk that spawned a bd subprocess
 // per node and blew past the dispatch gate's time bound under Dolt write
 // contention (#2893). The membership query's ownership predicate is exactly
@@ -3154,10 +3154,14 @@ func storeHasOpenDescendants(store beads.Store, rootID string, skip func(beads.B
 // single-flight is never weakened for un-stamped or partial-stamp data.
 func storeOpenDescendantIDs(store beads.Store, rootID string, skip func(beads.Bead) bool) ([]string, error) {
 	reader := beads.HandlesFor(store).Live
+	// Only open members matter here: the loop below skips every closed row, and
+	// when no open one is left the walk runs whether closed members were found or
+	// not (it needs the closed rows between, which orderWispParentChildren
+	// lists). Asking for closed members too only made the list as long as the
+	// root's whole history.
 	members, err := reader.List(beads.ListQuery{
-		Metadata:      map[string]string{beadmeta.RootBeadIDMetadataKey: rootID},
-		IncludeClosed: true,
-		TierMode:      beads.TierBoth,
+		Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: rootID},
+		TierMode: beads.TierBoth,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("listing wisp members of %s: %w", rootID, err)

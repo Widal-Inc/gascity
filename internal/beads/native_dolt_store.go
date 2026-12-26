@@ -384,6 +384,10 @@ type NativeDoltStore struct {
 	// store's lifetime; see native_dolt_store_plain_reads.go.
 	plainReadsOff atomic.Bool
 
+	// readyNarrowFailLogged is when a failed narrow ready question was last
+	// reported (Unix nanoseconds, 0 for never); see native_dolt_ready_narrow.go.
+	readyNarrowFailLogged atomic.Int64
+
 	// logger receives the list pushdown's diagnostics. Nil is slog.Default(),
 	// read at call time.
 	logger *slog.Logger
