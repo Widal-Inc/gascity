@@ -11886,3 +11886,101 @@ func TestOrderFormulaVars(t *testing.T) {
 		}
 	})
 }
+
+// rootMemberQueryRecorder records the lists by gc.root_bead_id that a check of
+// open descendants asks the store.
+type rootMemberQueryRecorder struct {
+	beads.Store
+	memberQueries []beads.ListQuery
+}
+
+func (s *rootMemberQueryRecorder) List(query beads.ListQuery) ([]beads.Bead, error) {
+	if _, ok := query.Metadata["gc.root_bead_id"]; ok {
+		s.memberQueries = append(s.memberQueries, query)
+	}
+	return s.Store.List(query)
+}
+
+// TestStoreOpenDescendantIDsAsksOnlyForOpenMembers: the check before an order
+// record is deleted, or an order starts again, lists the members by their root
+// without the closed ones, which change no answer: the loop skips them, and the
+// walk that runs when no open member is left reads the closed rows it needs
+// itself. The answers stay what they were for an open member, only closed
+// members, no member, an open step under a closed one that carries no root mark,
+// and a member the skip function passes over.
+func TestStoreOpenDescendantIDsAsksOnlyForOpenMembers(t *testing.T) {
+	member := func(t *testing.T, store beads.Store, root beads.Bead, closed bool) beads.Bead {
+		t.Helper()
+		b, err := store.Create(beads.Bead{Title: "step", Metadata: map[string]string{"gc.root_bead_id": root.ID}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if closed {
+			if err := store.Close(b.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return b
+	}
+	tests := []struct {
+		name  string
+		build func(t *testing.T, store beads.Store, root beads.Bead) (want []string, skip func(beads.Bead) bool)
+	}{
+		{"an open member", func(t *testing.T, store beads.Store, root beads.Bead) ([]string, func(beads.Bead) bool) {
+			open := member(t, store, root, false)
+			member(t, store, root, true)
+			return []string{open.ID}, nil
+		}},
+		{"only closed members", func(t *testing.T, store beads.Store, root beads.Bead) ([]string, func(beads.Bead) bool) {
+			member(t, store, root, true)
+			member(t, store, root, true)
+			return nil, nil
+		}},
+		{"no member", func(*testing.T, beads.Store, beads.Bead) ([]string, func(beads.Bead) bool) {
+			return nil, nil
+		}},
+		{"an open step under a closed one with no root mark", func(t *testing.T, store beads.Store, root beads.Bead) ([]string, func(beads.Bead) bool) {
+			closedChild, err := store.Create(beads.Bead{Title: "closed step", ParentID: root.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := store.Close(closedChild.ID); err != nil {
+				t.Fatal(err)
+			}
+			open, err := store.Create(beads.Bead{Title: "open step", ParentID: closedChild.ID})
+			if err != nil {
+				t.Fatal(err)
+			}
+			member(t, store, root, true)
+			return []string{open.ID}, nil
+		}},
+		{"a member the skip function passes over", func(t *testing.T, store beads.Store, root beads.Bead) ([]string, func(beads.Bead) bool) {
+			skipped := member(t, store, root, false)
+			return nil, func(b beads.Bead) bool { return b.ID == skipped.ID }
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mem := beads.NewMemStore()
+			store := &rootMemberQueryRecorder{Store: mem}
+			root, err := mem.Create(beads.Bead{Title: "mol", Type: "molecule", Labels: []string{"order-run:digest"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want, skip := tt.build(t, mem, root)
+			got, err := storeOpenDescendantIDs(store, root.ID, skip)
+			if err != nil {
+				t.Fatalf("storeOpenDescendantIDs: %v", err)
+			}
+			if !slices.Equal(got, want) {
+				t.Fatalf("open descendants = %v, want %v", got, want)
+			}
+			if len(store.memberQueries) != 1 {
+				t.Fatalf("lists by gc.root_bead_id = %d, want 1", len(store.memberQueries))
+			}
+			if store.memberQueries[0].IncludeClosed {
+				t.Error("the list of members by gc.root_bead_id asked for closed items too")
+			}
+		})
+	}
+}
