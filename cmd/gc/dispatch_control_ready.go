@@ -46,18 +46,12 @@ const controlReadyQueryMarkerPrefix = "BD_EXPORT_AUTO=false GC_CONTROL_TARGET="
 // controlReadyExcludeType mirrors the shell script's --exclude-type=epic.
 const controlReadyExcludeType = "epic"
 
-// controlReadyFallbackLimit bounds the single batched bd ready call issued
-// when the cache can't answer. It must be generous enough that per-candidate/
-// per-route filtering in Go (each capped at workflowServeScanLimit) is never
-// starved by an earlier truncation at the bd layer -- unlike the shell script
-// this replaces (which ran each candidate/route's own independently-capped bd
-// call), this single batched call's cap is shared across every candidate and
-// route, so it must hold a whole city's ready set even during the write
-// bursts that make the cache dirty in the first place. It costs one bd call
-// regardless of value, so err on the generous side; controlReadyFallbackReady
-// also logs if a response ever comes back exactly at this limit, so silent
-// truncation is at least observable.
-const controlReadyFallbackLimit = 5000
+// controlReadyScopeShellLimit is the --limit the scope leg's shell `bd ready`
+// call passes: 0, which bd reads as "no limit". The batched call's answer is
+// shared by every candidate and route, and a control step the dispatcher owns
+// is exactly a recent row of ordinary priority, which a fixed cap on a long
+// ready list drops first and without an error. A scan must see the whole list.
+const controlReadyScopeShellLimit = 0
 
 // parsedControlReadyQuery holds the values workflowServeControlReadyQueryForBeads
 // bakes into its generated shell command as env-var prefix assignments.
@@ -345,7 +339,7 @@ func mergeControlReadyLegs(legs ...[]beads.Bead) []beads.Bead {
 // controlReadyScopeShellReady is the scope leg: the batched ready scan taken by
 // shelling `bd` in the scope directory, exactly as it always was.
 func controlReadyScopeShellReady(dir string, env map[string]string, includeEphemeral bool) ([]beads.Bead, error) {
-	query := fmt.Sprintf("bd --readonly --sandbox ready --json --exclude-type=%s --limit=%d", controlReadyExcludeType, controlReadyFallbackLimit)
+	query := fmt.Sprintf("bd --readonly --sandbox ready --json --exclude-type=%s --limit=%d", controlReadyExcludeType, controlReadyScopeShellLimit)
 	if includeEphemeral {
 		query += " --include-ephemeral"
 	}
@@ -361,9 +355,6 @@ func controlReadyScopeShellReady(dir string, env map[string]string, includeEphem
 	if err := json.Unmarshal([]byte(trimmed), &result); err != nil {
 		return nil, fmt.Errorf("control-ready fallback: unexpected bd ready output: %s", trimmed)
 	}
-	if len(result) == controlReadyFallbackLimit {
-		log.Printf("control-ready fallback: bd ready for %s returned exactly the %d-item limit -- city-wide ready set may be truncated, some candidates/routes could see fewer beads than are actually ready", dir, controlReadyFallbackLimit)
-	}
 	beads.SortBeadsReadyOrder(result)
 	return result, nil
 }
@@ -375,9 +366,10 @@ func controlReadyScopeShellReady(dir string, env map[string]string, includeEphem
 //
 // It reproduces the shell arm's three filters rather than approximating them:
 // --include-ephemeral is the TierBoth/TierIssues split BdStore.Ready itself
-// applies, --exclude-type is applied in Go because ReadyQuery carries no type
-// selector, and the limit is taken after that exclusion so the batched cap means
-// the same thing on both arms.
+// applies, and --exclude-type is applied in Go because ReadyQuery carries no
+// type selector. Neither arm caps the list: the rows are already in memory when
+// this runs, so dropping the tail of a long list would only hide the newest
+// control steps from the dispatcher.
 func controlReadyLegReady(dir string, binding beads.Store, includeEphemeral bool) ([]beads.Bead, error) {
 	tier := beads.TierIssues
 	if includeEphemeral {
@@ -393,10 +385,6 @@ func controlReadyLegReady(dir string, binding beads.Store, includeEphemeral bool
 			continue
 		}
 		result = append(result, bead)
-		if len(result) == controlReadyFallbackLimit {
-			log.Printf("control-ready fallback: the graph binding for %s returned at least the %d-item limit -- city-wide ready set may be truncated, some candidates/routes could see fewer beads than are actually ready", dir, controlReadyFallbackLimit)
-			break
-		}
 	}
 	beads.SortBeadsReadyOrder(result)
 	return result, nil
@@ -413,12 +401,14 @@ func controlReadyLegReady(dir string, binding beads.Store, includeEphemeral bool
 // loudly: a work query has nowhere to say "this answer is short", so a partial
 // union must not read as a complete queue.
 //
-// Every call reads afresh; nothing is reused by a later scan. The serve loop
+// Every call reads afresh; no row is kept for a later scan. The serve loop
 // re-scans only after it has written (processed a control bead) or after it has
 // waited for another writer (idle re-poll, event wake, follow sweep), so a
 // reused answer is stale on both arms: it re-offers the control bead the loop
 // just closed, and it hides the control bead a worker's close just made ready
-// (ga-vnycm2.9).
+// (ga-vnycm2.9). The one scan that does not get here is the one whose ledger
+// reports no write since a scan that found the queue empty
+// (tryControlReadyScan, dispatch_control_ready_unchanged.go).
 //
 // One Ready read per leg is the whole cost of a scan (ga-vnycm2.19): one
 // `bd ready` call on a bd leg, in-process on file, SQLite and native legs. Each
@@ -523,6 +513,15 @@ var controlReadyLegSourcesFn = controlReadyLegSources
 // readiness, not the decision logic (ga-ak6rt1): candidate precedence,
 // legacy/bare route aliasing, and the instantiating-metadata dedup filter are
 // reproduced exactly by evaluateControlReady.
+//
+// A scan reads the ledger's whole ready list afresh in every case but two. The
+// scope's database reports the working set under which an earlier scan found
+// this dispatcher's queue empty, and that scan is younger than
+// controlReadyUnchangedCeiling (dispatch_control_ready_unchanged.go): the queue
+// is then still empty, and the scan says so without loading the config or
+// opening a store. Or the database, asked for the open items a dispatcher could
+// own, shows none of its own and a whole read is not due
+// (dispatch_control_ready_own.go).
 func tryControlReadyScan(workQuery, dir string, env map[string]string) (queue []hookBead, handled bool, err error) {
 	parsed, ok := parseControlReadyQuery(workQuery)
 	if !ok {
@@ -530,9 +529,47 @@ func tryControlReadyScan(workQuery, dir string, env map[string]string) (queue []
 	}
 
 	cityPath := cityForStoreDir(dir)
-	cfg, _ := loadCityConfig(cityPath, io.Discard)
 	envList := mergeRuntimeEnv(os.Environ(), env)
 
+	// The ledger is asked whether it changed before it is asked what is ready,
+	// in that order: a write that lands during the read below then moves the
+	// token the next scan compares.
+	asked := time.Now()
+	key := controlReadyScanKey(dir, workQuery, envList)
+	reading, unchanged := controlReadyIdle.reading(key, dir, cityPath, controlReadyNow())
+	if unchanged {
+		workflowTracef("control-ready scan source=unchanged ready=0 queue=0 dur=%s", time.Since(asked))
+		return []hookBead{}, true, nil
+	}
+	// From here the scan reads the ledger, and how it comes out replaces what
+	// the last one left behind, on every return.
+	emptyQueue := false
+	defer func() { controlReadyIdle.settle(key, reading, emptyQueue) }()
+
+	// The small question comes before the whole list: only a scope with a
+	// token has a database this process can ask, and every other scope reads
+	// the whole list as it always did.
+	var shown map[string]struct{}
+	now := controlReadyNow()
+	if reading.token != "" && controlReadyIdle.ownQuestionWanted(key, now) {
+		items, err := controlReadyOpenItemsFn(reading.ledger)
+		controlReadyIdle.noteOwnQuestion(key, now, err != nil)
+		if err != nil {
+			// Not asked again for a minute (noteOwnQuestion), so this line
+			// comes at most once a minute per scan.
+			log.Printf("control-ready scan: the own-items question for %s failed; reading the whole ready list instead: %v", dir, err)
+			workflowTracef("control-ready scan own-items=failed dir=%s reason=%v", dir, err)
+		} else {
+			shown = controlReadyShownIDs(items, parsed, envList)
+			if len(shown) == 0 && !controlReadyIdle.fullReadDue(key, now) {
+				emptyQueue = true
+				workflowTracef("control-ready scan source=own items=%d queue=0 dur=%s", len(items), time.Since(asked))
+				return []hookBead{}, true, nil
+			}
+		}
+	}
+
+	cfg, _ := loadCityConfig(cityPath, io.Discard)
 	start := time.Now()
 	ready, opened, err := controlReadyLegsReady(dir, cityPath, cfg)
 	if err != nil {
@@ -547,6 +584,26 @@ func tryControlReadyScan(workQuery, dir string, env map[string]string) (queue []
 		}
 	}
 	queue = beadsToHookBeads(evaluateControlReady(ready, parsed, envList))
+	controlReadyIdle.noteFullRead(key, now)
+	if shown != nil {
+		missed := controlReadyMissedIDs(queue, shown)
+		if len(missed) > 0 {
+			// A step that became ready while the whole list was being read is
+			// not a gap: the question is asked again, and only what its second
+			// answer does not show either is reported.
+			missed = controlReadyStillMissed(missed, reading.ledger, parsed, envList)
+		}
+		if len(missed) > 0 {
+			// The queue is returned whole: the dispatcher works on what the
+			// question did not show too. Saying so is what keeps a gap in the
+			// question visible.
+			log.Printf("control-ready scan: the own-items question for %s did not show %d item(s) that the full ready read returned for this dispatcher (%s); they are worked on now, and the question's rules need a look", dir, len(missed), strings.Join(missed, ", "))
+			workflowTracef("control-ready scan own-items=missed dir=%s ids=%s", dir, strings.Join(missed, ","))
+		}
+	}
+	// An empty queue is remembered whatever the length of the ready list it was
+	// drawn from: no read is cut short, so an empty answer is a whole one.
+	emptyQueue = len(queue) == 0
 	workflowTracef("control-ready scan source=%s ready=%d queue=%d dur=%s", source, len(ready), len(queue), time.Since(start))
 	return queue, true, nil
 }

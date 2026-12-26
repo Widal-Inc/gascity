@@ -27,6 +27,39 @@ Keep cache primes, reconciles, journal reads and row refreshes counted until
 their logical operation finishes, including gaps between bd calls: retiring
 a pair during such a gap lets the remaining read restart it after suspension.
 
+# Control dispatcher reads
+
+A control-ready scan never cuts the ready list: neither the in-process leg read
+nor the shell fallback (`--limit=0`) carries a row limit, because the rows
+dropped first are the newest control steps. The per-name and per-route limit
+applies after the pick, not to the read.
+
+Before it reads the list, a scan over a scope that has a ledger token asks the
+scope's database one small question (`controlReadyOpenItemsQuery`): the id,
+assignee, type and metadata of every open, unblocked item, in `issues` and
+`wisps`. The picking stays in Go, with the same names and routes as
+`evaluateControlReady`. The question may show too much, never too little: do
+not filter it by anything the full read can remove later without also proving
+that the full read returns nothing the question dropped (deferral, labels and
+the half-made mark are deliberately not in it). Nothing shown means an empty
+queue; something shown, a failed question or a scope without a token means the
+full read. The epic type is skipped, as both pickings skip it, and no other
+type. Only the shell fallback of the full read can return an item in a custom
+status of bd's "active" category (gc's own reader drops every status but open,
+and gc creates none), and the question does not read it: the ten-minute read
+finds such an item and names it in the log. An item of the dispatcher's own that
+stays open and unblocked but that the full read drops (held, labelled for a
+person, far-deferred, half made) is shown by every question, so each look then
+costs the question plus the whole read until the item moves on; remembering the
+shown ids that evaluated to an empty queue would end that, and is not done yet.
+A question that fails is logged and not asked again for a minute, and a
+metadata value that is not a JSON object counts as empty metadata, so one odd row
+does not fail it. One look in ten minutes reads the full list whatever the
+question shows, works on any item the question missed (asking the question once
+more first, so a step that became ready during the read is no miss) and says so
+in the log. Do not ask `bd` once per name or
+route: that costs more than one full read.
+
 # Native Beads preflight
 
 A provider-owned direct Dolt scope can enter the native store with an
