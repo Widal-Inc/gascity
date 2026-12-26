@@ -826,14 +826,24 @@ func workflowEventRelevant(evt events.Event) bool {
 		if !ok {
 			return true
 		}
-		switch coordclass.Classify(bead) {
-		case coordclass.ClassMessaging, coordclass.ClassSessions, coordclass.ClassOrders, coordclass.ClassNudges:
-			return false
-		}
-		return true
+		return !isGCBookkeepingBead(bead)
 	default:
 		return false
 	}
+}
+
+// isGCBookkeepingBead reports whether bead is gc's own bookkeeping: a record of
+// a scheduled run, a session or its wait, a mail, a nudge. Graphs are built from
+// work and graph beads only, so no such record is a workflow's source, a step,
+// or the parent of attached work; the code that creates them stamps none of the
+// links (parent, tracking edge, source, root or molecule id) a search for a
+// dependent workflow would follow.
+func isGCBookkeepingBead(bead beads.Bead) bool {
+	switch coordclass.Classify(bead) {
+	case coordclass.ClassMessaging, coordclass.ClassSessions, coordclass.ClassOrders, coordclass.ClassNudges:
+		return true
+	}
+	return false
 }
 
 func workflowServeQuery(workQuery string) string {
