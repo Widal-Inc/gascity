@@ -316,6 +316,8 @@ func TestControlReadyScanReadsTheWholeListWhenTheQuestionFails(t *testing.T) {
 	asked := installControlReadyOpenItems(t, func() ([]controlReadyOpenItem, error) {
 		return nil, errors.New("the server went away")
 	})
+	var logBuf bytes.Buffer
+	defer captureLogOutput(&logBuf)()
 
 	scan := func() {
 		t.Helper()
@@ -328,6 +330,9 @@ func TestControlReadyScanReadsTheWholeListWhenTheQuestionFails(t *testing.T) {
 	}
 	for i := 0; i < 3; i++ {
 		scan()
+	}
+	if got := strings.Count(logBuf.String(), "own-items question"); got != 1 || !strings.Contains(logBuf.String(), "the server went away") {
+		t.Fatalf("a failed question was logged %d times over three looks, want once, with its reason: %q", got, logBuf.String())
 	}
 	if ledger.readies != 3 {
 		t.Fatalf("ready list read %d times over three looks with a failing question, want 3", ledger.readies)
@@ -394,5 +399,20 @@ func TestControlReadyScanDoesNotReportAStepThatBecameReadyDuringTheRead(t *testi
 	}
 	if strings.Contains(logBuf.String(), "did not show") {
 		t.Fatalf("a step that became ready during the read was reported as a gap: %q", logBuf.String())
+	}
+}
+
+// TestDecodeControlReadyMetadataTreatsAnythingButAnObjectAsEmpty: one row whose
+// metadata is not a JSON object must not fail the question, and with it every
+// dispatcher's look, so it counts as empty metadata.
+func TestDecodeControlReadyMetadataTreatsAnythingButAnObjectAsEmpty(t *testing.T) {
+	for _, column := range []string{"", "  ", "null", `"text"`, `["a"]`, "42", "true", "{not json"} {
+		if got := decodeControlReadyMetadata(column); len(got) != 0 {
+			t.Errorf("decodeControlReadyMetadata(%q) = %v, want empty metadata", column, got)
+		}
+	}
+	got := decodeControlReadyMetadata(`{"gc.routed_to":"gascity/control-dispatcher","count":3}`)
+	if got[beadmeta.RoutedToMetadataKey] != "gascity/control-dispatcher" || len(got) != 1 {
+		t.Errorf("decodeControlReadyMetadata(an object) = %v, want its string values only", got)
 	}
 }

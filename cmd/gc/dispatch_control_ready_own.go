@@ -29,15 +29,17 @@ import (
 // What keeps a wrong answer cheap and visible:
 //
 //   - The question over-approximates readiness. Every item the full read
-//     returns is open and unblocked, so none is left out, with one exception:
-//     bd's ready list also holds items in a custom status of the "active"
-//     category. gc creates no such status, so the question leaves those to the
-//     whole read that runs every controlReadyFullReadCeiling, which names them
-//     in the log. The question does not look at the rest of what makes an item
-//     ready or not (deferral, labels that park an item for a hold or a person,
-//     the half-made mark), so it may show an item the full read then drops.
-//     That only costs a full read. It does skip the epic type, as both pickings
-//     do.
+//     returns is open and unblocked, so none is left out. (Only the shell
+//     fallback of the full read can return an item in a custom status of
+//     bd's "active" category; gc's own reader drops every status but open, and
+//     gc creates no such status. The ten-minute full read names such an item
+//     in the log if one ever turns up.) The question does not look at the rest
+//     of what makes an item ready or not (deferral, labels that park an item
+//     for a hold or a person, the half-made mark), so it may show an item the
+//     full read then drops. That costs a full read on every look for as long as
+//     the item stays shown: a held, human-labelled, far-deferred or half-made
+//     item of the dispatcher's own does it. It does skip the epic type, as both
+//     pickings do.
 //   - Something shown: the full read runs, as it always has, and returns what
 //     it always returned.
 //   - A scope without a connection to its database, and any failure of the
@@ -97,18 +99,7 @@ func controlReadyOpenItems(ledger contract.DoltConnectionTarget) ([]controlReady
 				return err
 			}
 			item := controlReadyOpenItem{ID: id, Assignee: assignee.String, Type: issueType.String}
-			if strings.TrimSpace(metadata.String) != "" {
-				var raw map[string]any
-				if err := json.Unmarshal([]byte(metadata.String), &raw); err != nil {
-					return fmt.Errorf("decoding the metadata of %s: %w", id, err)
-				}
-				item.Metadata = make(map[string]string, len(raw))
-				for key, value := range raw {
-					if text, ok := value.(string); ok {
-						item.Metadata[key] = text
-					}
-				}
-			}
+			item.Metadata = decodeControlReadyMetadata(metadata.String)
 			items = append(items, item)
 		}
 		return rows.Err()
@@ -117,6 +108,24 @@ func controlReadyOpenItems(ledger contract.DoltConnectionTarget) ([]controlReady
 		return nil, fmt.Errorf("reading the open items of database %q at %s: %w", ledger.Database, doltSQLEndpointLabel(ledger), err)
 	}
 	return items, nil
+}
+
+// decodeControlReadyMetadata reads the string values of an item's metadata
+// column. A value that is not a JSON object (a string, a list, a number, null)
+// names no route, so it counts as empty metadata: one such row must not fail
+// the question for every dispatcher of the scope on every look.
+func decodeControlReadyMetadata(column string) map[string]string {
+	var raw map[string]any
+	if strings.TrimSpace(column) == "" || json.Unmarshal([]byte(column), &raw) != nil {
+		return nil
+	}
+	metadata := make(map[string]string, len(raw))
+	for key, value := range raw {
+		if text, ok := value.(string); ok {
+			metadata[key] = text
+		}
+	}
+	return metadata
 }
 
 // controlReadyShownIDs returns the ids of the items the full read could return

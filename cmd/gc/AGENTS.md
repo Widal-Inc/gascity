@@ -44,12 +44,20 @@ that the full read returns nothing the question dropped (deferral, labels and
 the half-made mark are deliberately not in it). Nothing shown means an empty
 queue; something shown, a failed question or a scope without a token means the
 full read. The epic type is skipped, as both pickings skip it, and no other
-type. bd's ready list also holds items in a custom status of the "active"
-category, which the question does not read: gc creates none, and such an item
-is found by the ten-minute read and named in the log. One look in ten minutes
-reads the full list whatever the question shows, works on any item the question
-missed (asking the question once more first, so a step that became ready during
-the read is no miss) and says so in the log. Do not ask `bd` once per name or
+type. Only the shell fallback of the full read can return an item in a custom
+status of bd's "active" category (gc's own reader drops every status but open,
+and gc creates none), and the question does not read it: the ten-minute read
+finds such an item and names it in the log. An item of the dispatcher's own that
+stays open and unblocked but that the full read drops (held, labelled for a
+person, far-deferred, half made) is shown by every question, so each look then
+costs the question plus the whole read until the item moves on; remembering the
+shown ids that evaluated to an empty queue would end that, and is not done yet.
+A question that fails is logged and not asked again for a minute, and a
+metadata value that is not a JSON object counts as empty metadata, so one odd row
+does not fail it. One look in ten minutes reads the full list whatever the
+question shows, works on any item the question missed (asking the question once
+more first, so a step that became ready during the read is no miss) and says so
+in the log. Do not ask `bd` once per name or
 route: that costs more than one full read.
 
 # Native Beads preflight
