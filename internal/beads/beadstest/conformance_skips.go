@@ -44,9 +44,10 @@ var ledgeredSkips = []ConformanceSkip{
 			"ready projection, and return insertion order with Limit applied mid-scan instead of the " +
 			"canonical (priority, created_at, id) order. Replacement proof: MemStore implements " +
 			"enrichReadyProjectionForCache and canonical ready order, and TestMemStoreReadyParityConformance " +
-			"and TestFileStoreReadyParityConformance run this suite unwaived",
+			"and TestFileStoreReadyParityConformance run this suite unwaived. " +
+			"Upstream's 19f1b519e does that and comes with the next upstream update",
 		BeadID: "ga-gmf8r",
-		Expiry: time.Date(2026, time.December, 15, 0, 0, 0, 0, time.UTC),
+		Expiry: time.Date(2027, time.January, 29, 0, 0, 0, 0, time.UTC),
 	},
 }
 
