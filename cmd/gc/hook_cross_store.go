@@ -185,9 +185,11 @@ func hookWorkQueryStoreFanOut(cityPath string, cfg *config.City, a *config.Agent
 // same folder with the same environment variables: the environment is compared
 // as the set of variables a child process would see (the last of a repeated
 // name wins), not as an ordered list, because the legs are built in different
-// ways and list the same variables in different orders. A dropped leg that
-// names its store (storeRef) gives the name to the kept leg when that has none,
-// so a claim that provisions a worktree records the store it really reads.
+// ways and list the same variables in different orders. Legs that run
+// different work queries (command) are different legs. A dropped leg that
+// names its store (storeRef) or its rig gives the name to the kept leg when
+// that has none, so a claim that provisions a worktree records the store it
+// really reads and a failed read is still reported under its rig.
 func dedupeHookStores(stores []hookStore) []hookStore {
 	out := make([]hookStore, 0, len(stores))
 	for _, st := range stores {
@@ -205,14 +207,18 @@ func dedupeHookStores(stores []hookStore) []hookStore {
 		if out[kept].storeRef == "" {
 			out[kept].storeRef = st.storeRef
 		}
+		if out[kept].rig == "" {
+			out[kept].rig = st.rig
+		}
 	}
 	return out
 }
 
-// sameHookStoreEnvSet reports whether two legs run in the same folder with the
-// same effective environment, whatever order the variables are listed in.
+// sameHookStoreEnvSet reports whether two legs run the same work query in the
+// same folder with the same effective environment, whatever order the
+// variables are listed in.
 func sameHookStoreEnvSet(a, b hookStore) bool {
-	if filepath.Clean(a.dir) != filepath.Clean(b.dir) {
+	if filepath.Clean(a.dir) != filepath.Clean(b.dir) || strings.TrimSpace(a.command) != strings.TrimSpace(b.command) {
 		return false
 	}
 	ea, eb := hookStoreEnvSet(a.env), hookStoreEnvSet(b.env)
