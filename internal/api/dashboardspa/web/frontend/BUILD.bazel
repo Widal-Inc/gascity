@@ -99,10 +99,19 @@ tsc_bin.tsc_test(
 )
 
 # `npm test`: vitest run (jsdom) over src/**/*.test.{ts,tsx}.
+# Four workers, not vitest's default of about one per CPU: with fifteen
+# workers on sixteen CPUs 9 of 940 tests ran into vitest's 5 s limit and
+# workers failed to start; with four all pass in about the same wall time.
+# No resources:cpu:4 tag: this rule gives its tags to the copy-to-bin actions
+# it shares with typecheck_test, and Bazel then refuses the two conflicting
+# actions that write one file.
 vitest_bin.vitest_test(
     name = "vitest_test",
     size = "medium",
-    args = ["run"],
+    args = [
+        "run",
+        "--maxWorkers=4",
+    ],
     chdir = package_name(),
     data = [
         "vitest.config.ts",

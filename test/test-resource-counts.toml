@@ -1359,6 +1359,11 @@ resource = "http_test_server"
 calls = 2
 
 [[count]]
+path = "cmd/gc/runtime_lease_adoption_test.go"
+resource = "fixed_sleep"
+calls = 1
+
+[[count]]
 path = "cmd/gc/runtime_lease_crossproc_test.go"
 resource = "subprocess"
 calls = 1
@@ -1433,6 +1438,11 @@ calls = 1
 path = "cmd/gc/sling_remote_test.go"
 resource = "http_test_server"
 calls = 6
+
+[[count]]
+path = "cmd/gc/slow_prepare_lease_test.go"
+resource = "fixed_sleep"
+calls = 1
 
 [[count]]
 path = "cmd/gc/socket_mode_unix_test.go"
@@ -2237,6 +2247,11 @@ tagged = true
 [[count]]
 path = "internal/beads/updated_at_store_test.go"
 resource = "fixed_sleep"
+calls = 1
+
+[[count]]
+path = "internal/bootstrap/packs/core/cross_rig_deps_script_test.go"
+resource = "subprocess"
 calls = 1
 
 [[count]]
@@ -3406,6 +3421,11 @@ resource = "subprocess"
 calls = 1
 
 [[count]]
+path = "scripts/ci_critical_path_test.go"
+resource = "subprocess"
+calls = 2
+
+[[count]]
 path = "scripts/ci_windows_compile_test.go"
 resource = "subprocess"
 calls = 2
@@ -3524,7 +3544,7 @@ calls = 1
 [[count]]
 path = "test/acceptance/beads_adopt_loopback_server_test.go"
 resource = "subprocess"
-calls = 1
+calls = 2
 tagged = true
 
 [[count]]
@@ -3572,7 +3592,7 @@ tagged = true
 [[count]]
 path = "test/acceptance/beads_proxied_suspension_quiescence_test.go"
 resource = "fixed_sleep"
-calls = 2
+calls = 3
 tagged = true
 
 [[count]]

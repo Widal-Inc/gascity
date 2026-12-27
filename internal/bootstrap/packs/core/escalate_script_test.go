@@ -35,6 +35,14 @@ func fakeGCBin(t *testing.T, body string) (binDir, logPath string) {
 func runPackScript(t *testing.T, script, binDir string, skipEnv map[string]struct{}, extraEnv []string, args ...string) (string, error) {
 	t.Helper()
 	cmd := exec.Command("bash", append([]string{script}, args...)...)
+	cmd.Env = packScriptEnv(binDir, skipEnv, extraEnv)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+// packScriptEnv is the environment runPackScript gives a script: the inherited
+// one without the keys in skipEnv, binDir first on PATH, then extraEnv.
+func packScriptEnv(binDir string, skipEnv map[string]struct{}, extraEnv []string) []string {
 	inherited := os.Environ()
 	env := make([]string, 0, len(inherited)+1+len(extraEnv))
 	for _, entry := range inherited {
@@ -46,10 +54,7 @@ func runPackScript(t *testing.T, script, binDir string, skipEnv map[string]struc
 		env = append(env, entry)
 	}
 	env = append(env, "PATH="+binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	env = append(env, extraEnv...)
-	cmd.Env = env
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	return append(env, extraEnv...)
 }
 
 // escalationEnvKeys are the escalate.sh settings each test supplies itself. A

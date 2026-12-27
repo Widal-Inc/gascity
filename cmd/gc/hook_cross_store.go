@@ -172,8 +172,76 @@ func hookWorkQueryStoreFanOut(cityPath string, cfg *config.City, a *config.Agent
 	}
 	// A rig-backed agent's own env above is ALSO rig-scoped, so without this no
 	// entry reaches the CITY store and root-only beads assigned to the agent
-	// stay invisible. Best-effort tertiary; see appendCityHookStore.
-	return appendCityHookStore(stores, cityPath, cfg, a, identityOverrides)
+	// stay invisible. Best-effort tertiary; see appendCityHookStore. A seat
+	// whose own env reads the same store as the rig leg (rig coordinates) or as
+	// the city leg (city coordinates) would otherwise ask that store the same
+	// question twice, so equal legs collapse to the first.
+	return dedupeHookStores(appendCityHookStore(stores, cityPath, cfg, a, identityOverrides))
+}
+
+// dedupeHookStores drops every leg that reads the same store as an earlier one
+// and keeps the first, which is the seat's primary store whose failure is
+// reported as the seat's own. Two legs read the same store when they run in the
+// same folder with the same environment variables: the environment is compared
+// as the set of variables a child process would see (the last of a repeated
+// name wins), not as an ordered list, because the legs are built in different
+// ways and list the same variables in different orders. Legs that run
+// different work queries (command) are different legs. A dropped leg that
+// names its store (storeRef) or its rig gives the name to the kept leg when
+// that has none, so a claim that provisions a worktree records the store it
+// really reads and a failed read is still reported under its rig.
+func dedupeHookStores(stores []hookStore) []hookStore {
+	out := make([]hookStore, 0, len(stores))
+	for _, st := range stores {
+		kept := -1
+		for i := range out {
+			if sameHookStoreEnvSet(out[i], st) {
+				kept = i
+				break
+			}
+		}
+		if kept < 0 {
+			out = append(out, st)
+			continue
+		}
+		if out[kept].storeRef == "" {
+			out[kept].storeRef = st.storeRef
+		}
+		if out[kept].rig == "" {
+			out[kept].rig = st.rig
+		}
+	}
+	return out
+}
+
+// sameHookStoreEnvSet reports whether two legs run the same work query in the
+// same folder with the same effective environment, whatever order the
+// variables are listed in.
+func sameHookStoreEnvSet(a, b hookStore) bool {
+	if filepath.Clean(a.dir) != filepath.Clean(b.dir) || strings.TrimSpace(a.command) != strings.TrimSpace(b.command) {
+		return false
+	}
+	ea, eb := hookStoreEnvSet(a.env), hookStoreEnvSet(b.env)
+	if len(ea) != len(eb) {
+		return false
+	}
+	for k, v := range ea {
+		if w, ok := eb[k]; !ok || w != v {
+			return false
+		}
+	}
+	return true
+}
+
+// hookStoreEnvSet maps each variable name of a KEY=VALUE list to its effective
+// value: the last entry for a name wins, as it does when a process starts.
+func hookStoreEnvSet(env []string) map[string]string {
+	set := make(map[string]string, len(env))
+	for _, kv := range env {
+		k, v, _ := strings.Cut(kv, "=")
+		set[k] = v
+	}
+	return set
 }
 
 // hookIdentityEnvKeys are the identity overrides that must stay constant across

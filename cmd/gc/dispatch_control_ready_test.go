@@ -405,61 +405,104 @@ esac
 	}
 }
 
-// TestControlReadyLegReadyLogsWhenResultHitsLimit is ga-bbj6wv Finding 1: a
-// leg that comes back at exactly controlReadyScanLimit is a truncation signal
-// (some candidate/route may have been starved of ready beads that exist but
-// didn't fit) and must be observable, not silent.
-func TestControlReadyLegReadyLogsWhenResultHitsLimit(t *testing.T) {
-	store := beads.NewMemStore()
-	for i := 0; i < controlReadyScanLimit; i++ {
-		if _, err := store.Create(beads.Bead{Title: fmt.Sprintf("ready-%d", i), Type: "task"}); err != nil {
-			t.Fatalf("seed ready bead %d: %v", i, err)
-		}
-	}
+// longReadyListSize is more than a fixed 5,000-row cap would let through.
+const longReadyListSize = 6001
 
-	var logBuf bytes.Buffer
-	restore := captureLogOutput(&logBuf)
-	defer restore()
+// longReadyListTarget is the control dispatcher's route in the long-list tests.
+const longReadyListTarget = "gascity/control-dispatcher"
 
-	dir := t.TempDir()
-	result, err := controlReadyLegReady(dir, store)
-	if err != nil {
-		t.Fatalf("controlReadyLegReady: %v", err)
+// assertOwnItemSurvivesLongList checks that ready, drawn from a list of
+// longReadyListSize items whose only item for the dispatcher is the newest and
+// lowest-priority one, still ends with that item and that the dispatcher's
+// picking finds it.
+func assertOwnItemSurvivesLongList(t *testing.T, ready []beads.Bead, ownID string) {
+	t.Helper()
+	if len(ready) != longReadyListSize {
+		t.Fatalf("len(ready) = %d, want %d: a long ready list must not be cut", len(ready), longReadyListSize)
 	}
-	if len(result) != controlReadyScanLimit {
-		t.Fatalf("len(result) = %d, want %d", len(result), controlReadyScanLimit)
+	if got := ready[len(ready)-1].ID; got != ownID {
+		t.Fatalf("last ready item = %q, want the dispatcher's own %q", got, ownID)
 	}
-	if !strings.Contains(logBuf.String(), "may be truncated") {
-		t.Fatalf("expected a truncation warning in log output, got: %q", logBuf.String())
-	}
-	if !strings.Contains(logBuf.String(), dir) {
-		t.Fatalf("expected log to name the dir %q, got: %q", dir, logBuf.String())
+	parsed := parsedControlReadyQuery{target: longReadyListTarget}
+	queue := evaluateControlReady(ready, parsed, nil)
+	if !stringSlicesEqual(beadIDs(queue), []string{ownID}) {
+		t.Fatalf("evaluateControlReady ids = %#v, want [%s]", beadIDs(queue), ownID)
 	}
 }
 
-// TestControlReadyLegReadyNoWarningBelowLimit is the negative case: a leg below
-// the limit is a complete result, not a truncation signal, and must not log
-// anything.
-func TestControlReadyLegReadyNoWarningBelowLimit(t *testing.T) {
-	store := beads.NewMemStore()
-	if _, err := store.Create(beads.Bead{Title: "only", Type: "task"}); err != nil {
-		t.Fatalf("seed ready bead: %v", err)
+// longReadyListStore returns a store with longReadyListSize-1 ready items of
+// other owners and, created last with the lowest priority, one of the
+// dispatcher's: the last row of the ready order and the first a cap drops.
+func longReadyListStore(t *testing.T) (store *beads.MemStore, ownID string) {
+	t.Helper()
+	store = beads.NewMemStore()
+	normal := 2
+	for i := 0; i < longReadyListSize-1; i++ {
+		if _, err := store.Create(beads.Bead{Title: fmt.Sprintf("other-%d", i), Type: "task", Assignee: "someone-else", Priority: &normal}); err != nil {
+			t.Fatalf("create other bead %d: %v", i, err)
+		}
 	}
+	lowest := 4
+	own, err := store.Create(beads.Bead{Title: "own", Type: "task", Assignee: longReadyListTarget, Priority: &lowest})
+	if err != nil {
+		t.Fatalf("create own bead: %v", err)
+	}
+	return store, own.ID
+}
+
+// TestControlReadyLegReadyKeepsAListLongerThanFiveThousand pins the in-process
+// leg read to "no limit": a fixed cap dropped the newest rows of a long ready
+// list, which are the control steps a dispatcher owns, and said so only in a
+// log line.
+func TestControlReadyLegReadyKeepsAListLongerThanFiveThousand(t *testing.T) {
+	store, ownID := longReadyListStore(t)
 
 	var logBuf bytes.Buffer
 	restore := captureLogOutput(&logBuf)
 	defer restore()
 
-	dir := t.TempDir()
-	result, err := controlReadyLegReady(dir, store)
+	ready, err := controlReadyLegReady(t.TempDir(), store)
 	if err != nil {
 		t.Fatalf("controlReadyLegReady: %v", err)
 	}
-	if len(result) != 1 {
-		t.Fatalf("len(result) = %d, want 1", len(result))
+	assertOwnItemSurvivesLongList(t, ready, ownID)
+	if strings.Contains(logBuf.String(), "truncated") {
+		t.Fatalf("nothing is cut, so no truncation warning is expected, got: %q", logBuf.String())
 	}
-	if logBuf.Len() != 0 {
-		t.Fatalf("expected no log output below the limit, got: %q", logBuf.String())
+}
+
+// TestTryControlReadyScanFindsItsOwnStepBehindALongReadyList is the dispatcher
+// side of the same bug, from the top: with more than 5,000 ready items of
+// other owners, the control step created last, with the lowest priority, must
+// still be on the dispatcher's queue.
+func TestTryControlReadyScanFindsItsOwnStepBehindALongReadyList(t *testing.T) {
+	configureIsolatedRuntimeEnv(t)
+	cityDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cityDir, "city.toml"), []byte("[workspace]\nname = \"test-city\"\n"), 0o644); err != nil {
+		t.Fatalf("write city.toml: %v", err)
+	}
+	store, ownID := longReadyListStore(t)
+
+	prev := controlReadyLegSourcesFn
+	controlReadyLegSourcesFn = func(string, string, *config.City) ([]beads.Store, []beads.Store, error) {
+		return []beads.Store{store}, nil, nil
+	}
+	t.Cleanup(func() { controlReadyLegSourcesFn = prev })
+
+	agentCfg := config.Agent{Name: config.ControlDispatcherAgentName, Dir: "gascity"}
+	queue, handled, err := tryControlReadyScan(workflowServeControlReadyQuery(agentCfg), cityDir, nil)
+	if err != nil {
+		t.Fatalf("tryControlReadyScan: %v", err)
+	}
+	if !handled {
+		t.Fatalf("handled = false, want true")
+	}
+	var gotIDs []string
+	for _, b := range queue {
+		gotIDs = append(gotIDs, b.ID)
+	}
+	if !stringSlicesEqual(gotIDs, []string{ownID}) {
+		t.Fatalf("queue ids = %#v, want [%s]: an item behind a 6,000-item ready list must still be found", gotIDs, ownID)
 	}
 }
 

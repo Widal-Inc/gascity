@@ -35,8 +35,11 @@ const (
 	defaultRevision = "internal/api/openapi.json"
 	defaultPolicy   = "internal/api/openapi-breaking.toml"
 	defaultUpstream = "origin/main"
-	// oasdiffTimeout bounds one oasdiff run; the full spec diffs in ~5s.
-	oasdiffTimeout = 5 * time.Minute
+	// oasdiffTimeout bounds one oasdiff run (pinned 1.33.0): comparing two
+	// different copies of the full spec has taken over five minutes of CPU on
+	// a quiet host, and a loaded runner gives it under one core, so the limit
+	// only stops a hang.
+	oasdiffTimeout = 20 * time.Minute
 )
 
 type options struct {
@@ -109,6 +112,12 @@ func check(ctx context.Context, opts options) (verdict, error) {
 		return verdict{}, fmt.Errorf("writing severity levels: %w", err)
 	}
 
+	// Byte-identical specs cannot break a client, so oasdiff is not run: it
+	// rebuilds the components of the whole schema graph for every schema it
+	// compares, which takes minutes of CPU on the full spec.
+	if bytes.Equal(base, revision) {
+		return evaluate(nil, pol.Waivers)
+	}
 	findings, err := runOasdiff(ctx, bin, basePath, opts.Revision, levelsPath)
 	if err != nil {
 		return verdict{}, err

@@ -4,12 +4,210 @@ package beads_test
 
 import (
 	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
 )
+
+// A populated disposable database proves both the CLI comparison semantics and
+// the bytes saved without changing the number of bd processes. The comparison
+// disables only pushdown; Go's exact predicates remain in both reads.
+func TestBdStoreSelectiveReadyAgainstRealBd(t *testing.T) {
+	seed, dir := newConditionalIntegrationBdStore(t)
+	realBd := newConditionalIntegrationRunner(t, dir)
+	version, err := realBd(dir, "bd", "version")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("backend: %s", version)
+	var history strings.Builder
+	for _, ephemeral := range []bool{false, true} {
+		table := "issues"
+		if ephemeral {
+			table = "wisps"
+		}
+		for i := range 200 {
+			fmt.Fprintf(&history, "{\"id\":\"tst-history-%s-%d\",\"title\":\"history\",\"status\":\"closed\",\"priority\":2,\"issue_type\":\"task\",\"created_at\":\"2026-01-01T00:00:00Z\",\"updated_at\":\"2026-01-01T00:00:00Z\",\"ephemeral\":%t}\n", table, i, ephemeral)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "history.jsonl")
+	if err := os.WriteFile(path, []byte(history.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := realBd(dir, "bd", "import", path, "--json"); err != nil {
+		t.Fatalf("seed closed history: %v\n%s", err, out)
+	}
+	for _, tc := range []struct {
+		route     string
+		assignee  string
+		ephemeral bool
+		blocked   bool
+	}{
+		{route: "pool/a"},
+		{route: "pool/a", ephemeral: true},
+		{route: "POOL/A"},
+		{route: "pool/other"},
+		{route: "pool/a", assignee: "worker"},
+		{route: "pool/a", blocked: true},
+	} {
+		blocker, err := seed.Create(beads.Bead{Title: "blocker", Type: "task", Ephemeral: tc.ephemeral})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.blocked {
+			if err := seed.SetMetadata(blocker.ID, "gc.work_outcome", "blocked"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := seed.Close(blocker.ID); err != nil {
+			t.Fatal(err)
+		}
+		work, err := seed.Create(beads.Bead{Title: "candidate", Type: "task", Ephemeral: tc.ephemeral, Assignee: tc.assignee, Metadata: map[string]string{"gc.routed_to": tc.route}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := seed.DepAdd(work.ID, blocker.ID, "blocks"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	type cost struct{ calls, bytes int }
+	read := func(push bool) ([]beads.Bead, cost) {
+		t.Helper()
+		var measured cost
+		runner := func(d, name string, args ...string) ([]byte, error) {
+			if !push {
+				kept := make([]string, 0, len(args))
+				for i := 0; i < len(args); i++ {
+					switch args[i] {
+					case "--unassigned":
+					case "--metadata-field", "--id":
+						i++
+					default:
+						kept = append(kept, args[i])
+					}
+				}
+				args = kept
+			}
+			out, err := realBd(d, name, args...)
+			measured.calls++
+			measured.bytes += len(out)
+			return out, err
+		}
+		store := beads.NewBdStore(dir, runner, beads.WithBdStoreEphemeralListProbe(func() (bool, error) { return true, nil }))
+		rows, err := store.Ready(beads.ReadyQuery{TierMode: beads.TierBoth, Unassigned: true, MetadataEquals: map[string]string{"gc.routed_to": "pool/a"}, Limit: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows, measured
+	}
+	plain, before := read(false)
+	selective, after := read(true)
+	if len(plain) != 2 || !slices.Equal(fanoutIDs(plain), fanoutIDs(selective)) {
+		t.Fatalf("pushdown changed result/order: plain %v, selective %v", fanoutIDs(plain), fanoutIDs(selective))
+	}
+	if before.calls != after.calls || after.bytes*10 >= before.bytes {
+		t.Fatalf("insufficient reduction: before %+v, after %+v", before, after)
+	}
+	t.Logf("400 closed history rows, 6 dependent candidates: before %d calls/%d bytes; selective %d calls/%d bytes", before.calls, before.bytes, after.calls, after.bytes)
+}
+
+// The real CLI's default list excludes pinned rows, unlike its ephemeral
+// query. Exercise both adapters against the same isolated database so a
+// capability flag alone cannot hide a change in status visibility.
+func TestBdStoreUnifiedListStatusVisibilityAgainstRealBd(t *testing.T) {
+	seed, dir := newConditionalIntegrationBdStore(t)
+	realBd := newConditionalIntegrationRunner(t, dir)
+	help, err := realBd(dir, "bd", "list", "--help")
+	if err != nil {
+		t.Fatalf("bd list --help: %v\n%s", err, help)
+	}
+	if !strings.Contains(string(help), "--include-ephemeral") {
+		t.Skip("installed bd has no mixed-tier list support")
+	}
+	if out, err := realBd(dir, "bd", "config", "set", "status.custom", "archived:done,frozen:frozen,review:active"); err != nil {
+		t.Fatalf("configure custom statuses: %v\n%s", err, out)
+	}
+	for _, kind := range []string{"durable", "no-history", "ephemeral"} {
+		for _, status := range []string{"open", "pinned", "archived", "frozen", "review", "closed"} {
+			// BdStore.Create starts new work open regardless of Bead.Status.
+			// Seed raw statuses in each tier to exercise bd's own defaults.
+			args := []string{
+				"create", kind + " status " + status, "--type", "task", "--status", status,
+				"--metadata", `{"visibility":"fixture"}`, "--json",
+			}
+			if kind != "durable" {
+				args = append(args, "--"+kind)
+			}
+			if out, err := realBd(dir, "bd", args...); err != nil {
+				t.Fatalf("bd create %s %s: %v\n%s", kind, status, err, out)
+			}
+		}
+	}
+
+	var calls atomic.Int32
+	combined := beads.NewBdStore(dir, func(d, name string, args ...string) ([]byte, error) {
+		calls.Add(1)
+		return realBd(d, name, args...)
+	}, beads.WithBdStoreEphemeralListProbe(func() (bool, error) { return true, nil }))
+	for _, tier := range []beads.TierMode{beads.TierBoth, beads.TierWisps} {
+		tierName := "both"
+		if tier == beads.TierWisps {
+			tierName = "wisps"
+		}
+		for _, tc := range []struct {
+			name          string
+			status        string
+			includeClosed bool
+			limit         int
+			sort          beads.SortOrder
+			want          int
+			wantWisps     int
+		}{
+			{name: "default", want: 9, wantWisps: 7},
+			{name: "all", includeClosed: true, want: 18, wantWisps: 12},
+			{name: "open", status: "open", want: 3, wantWisps: 2},
+			{name: "pinned", status: "pinned"}, // toBead folds pinned to open before Matches
+			{name: "closed", status: "closed", want: 3, wantWisps: 2},
+			{name: "client limit asc", limit: 3, sort: beads.SortCreatedAsc, want: 3, wantWisps: 3},
+			{name: "client limit desc", limit: 3, sort: beads.SortCreatedDesc, want: 3, wantWisps: 3},
+		} {
+			t.Run(tierName+"/"+tc.name, func(t *testing.T) {
+				q := beads.ListQuery{
+					Type: "task", TierMode: tier, Status: tc.status, IncludeClosed: tc.includeClosed,
+					Limit: tc.limit, Sort: tc.sort, Metadata: map[string]string{"visibility": "fixture"},
+				}
+				legacyRows, err := seed.List(q)
+				if err != nil {
+					t.Fatalf("legacy List: %v", err)
+				}
+				calls.Store(0)
+				rows, err := combined.List(q)
+				if err != nil {
+					t.Fatalf("combined List: %v", err)
+				}
+				got, want := fanoutIDs(rows), fanoutIDs(legacyRows)
+				slices.Sort(got)
+				slices.Sort(want)
+				wantCount := tc.want
+				if tier == beads.TierWisps {
+					wantCount = tc.wantWisps
+				}
+				if len(want) != wantCount || !slices.Equal(got, want) {
+					t.Fatalf("capable ids = %v (%d calls), legacy = %v; want %d matching rows", got, calls.Load(), want, wantCount)
+				}
+				if tc.sort != beads.SortDefault && !slices.Equal(fanoutIDs(rows), fanoutIDs(legacyRows)) {
+					t.Fatalf("capable order = %v, legacy = %v", fanoutIDs(rows), fanoutIDs(legacyRows))
+				}
+			})
+		}
+	}
+}
 
 // The wisp-leg bd query carries a value outside the bare-token set as a quoted
 // string. This runs the real bd on PATH: for a slash assignee, a slash label

@@ -126,7 +126,7 @@ func activeBdReadMemo(cityPath string) *bdReadMemo {
 
 // bdStoreOptionsWithReadMemo invalidates active reads before a store transaction.
 func bdStoreOptionsWithReadMemo(cityPath string, cfg *config.City) []beads.BdStoreOption {
-	opts := bdStoreOptionsForConfig(cfg)
+	opts := bdStoreOptionsForCityConfig(cityPath, cfg)
 	if m := activeBdReadMemo(cityPath); m != nil {
 		opts = append(opts, beads.WithBdStoreBeforeTx(m.invalidate))
 	}

@@ -66,6 +66,10 @@ var consentSites = map[string][]string{
 		// The opt-in projection (beads.allow_schema_behind_migrate) and its
 		// delete without the opt-in.
 		"cmd/gc/bd_env.go#nativeDoltOpenEnvForScopeContext",
+		// The provider-owned direct open's independent database check reads
+		// the opt-in back from that same projection, so the check applies the
+		// opt-in the open itself carries and no other.
+		"cmd/gc/beads_preflight_checker.go#verifyProviderOwnedDirectNativeOpen",
 		// The bd child scrub list: every bd child env builder removes it,
 		// inherited or overridden (PHASE3 P3-03b).
 		"internal/beads/bd_migrate_consent_env.go#BDMigrateConsentEnvKeys",

@@ -593,9 +593,11 @@ type BdStore struct {
 	// row's dependency edges beside it, which is what lets a CachingStore over
 	// this store serve down-deps and complete-ready reads from the snapshot.
 	// See bdstore_inline_deps.go.
-	inlineDeps inlineDependencyProjection
+	inlineDeps *inlineDependencyProjection
+	readFlags  *bdReadFlags
 
-	localStrings *localSidecar // clone-local data; see Store.SetLocalString
+	localStrings       *localSidecar // clone-local data; see Store.SetLocalString
+	ephemeralListProbe func() (bool, error)
 }
 
 const (
@@ -610,6 +612,13 @@ var (
 
 // BdStoreOption configures optional bd CLI behavior for a BdStore.
 type BdStoreOption func(*BdStore)
+
+// WithBdStoreEphemeralListProbe enables a single unbounded mixed-tier list when
+// both tiers share an explicit status policy and bd advertises --include-ephemeral.
+// A nil probe keeps legacy reads.
+func WithBdStoreEphemeralListProbe(probe func() (bool, error)) BdStoreOption {
+	return func(s *BdStore) { s.ephemeralListProbe = probe }
+}
 
 // WithBdStoreListSkipLabels controls whether List may pass --skip-labels to bd.
 // Keep disabled unless the caller has opted into bd 1.0.5-compatible CLI
@@ -679,6 +688,8 @@ func NewBdStoreWithPrefix(dir string, runner CommandRunner, idPrefix string, opt
 		unreadStore:          guardForScope(dir),
 		readyProjectionScope: readyProjectionGuardForScope(dir),
 		localStrings:         newLocalSidecar(bdLocalSidecarPath(dir)),
+		inlineDeps:           &inlineDependencyProjection{},
+		readFlags:            &bdReadFlags{},
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -3164,6 +3175,26 @@ func (s *BdStore) List(query ListQuery) ([]Bead, error) {
 // listByTier runs the query against bd. It is the body List wraps, so the
 // empty-result notice has exactly one place to sit across all three tier modes.
 func (s *BdStore) listByTier(query ListQuery) ([]Bead, error) {
+	// Combine reads only when both legacy legs already fetch all candidates.
+	// Preserve limit pushdown where fetching every row would add work.
+	serverQuery, clientFilteredAssignees := bdServerQueryForAssignees(query)
+	unbounded := query.Limit <= 0 || (bdListRequiresClientLimit(query, serverQuery, clientFilteredAssignees) && !canApplyWispsServerLimit(query))
+	// bd list hides pinned and custom done/frozen statuses by default, while
+	// the ephemeral bd query leg includes them. A combined list cannot express
+	// those tier-specific defaults. Keep them in bd, before toBead normalizes
+	// raw statuses, and combine only when both legs share a status policy.
+	sharedStatusPolicy := query.IncludeClosed || query.Status != ""
+	if unbounded && sharedStatusPolicy && (query.TierMode == TierBoth || query.TierMode == TierWisps) && s.ephemeralListProbe != nil {
+		supported, err := s.ephemeralListProbe()
+		if err != nil {
+			return nil, fmt.Errorf("checking bd mixed-tier list support: %w", err)
+		}
+		s.readFlags.ephemeralListSupported.Store(supported)
+		s.readFlags.ephemeralListKnown.Store(true)
+		if supported {
+			return s.listViaBDListWithEphemeral(query, true)
+		}
+	}
 	switch query.TierMode {
 	case TierWisps:
 		return s.listWispsTier(query)
@@ -3174,6 +3205,10 @@ func (s *BdStore) listByTier(query ListQuery) ([]Bead, error) {
 }
 
 func (s *BdStore) listViaBDList(query ListQuery) ([]Bead, error) {
+	return s.listViaBDListWithEphemeral(query, false)
+}
+
+func (s *BdStore) listViaBDListWithEphemeral(query ListQuery, includeEphemeral bool) ([]Bead, error) {
 	// Two or more Assignees has no single bd-list flag to carry it (--assignee
 	// takes one value): bdServerQueryForAssignees falls back to an unpredicated
 	// scan of every row of the type for bdListRequiresClientLimit to force
@@ -3192,10 +3227,10 @@ func (s *BdStore) listViaBDList(query ListQuery) ([]Bead, error) {
 	// its bd list leg could fan out the same way.
 	if query.TierMode != TierWisps && len(query.Assignees) >= 2 {
 		if assignees := nativeListFanOutAssignees(query); assignees != nil {
-			return s.listViaBDListFannedOutByAssignee(query, assignees)
+			return s.listViaBDListFannedOutByAssignee(query, assignees, includeEphemeral)
 		}
 	}
-	result, partialErr, err := s.fetchViaBDList(query)
+	result, partialErr, err := s.fetchViaBDList(query, includeEphemeral)
 	if err != nil {
 		return nil, err
 	}
@@ -3260,7 +3295,7 @@ const bdListAssigneeFanOutLimit = 4
 // assignees' order whatever order they finish in, so the copy a union keeps,
 // the error a failed List reports and the partial-result error stay those of
 // the first read in that order.
-func (s *BdStore) listViaBDListFannedOutByAssignee(query ListQuery, assignees []string) ([]Bead, error) {
+func (s *BdStore) listViaBDListFannedOutByAssignee(query ListQuery, assignees []string, includeEphemeral bool) ([]Bead, error) {
 	type assigneeRead struct {
 		rows    []Bead
 		partial *PartialResultError
@@ -3279,7 +3314,7 @@ func (s *BdStore) listViaBDListFannedOutByAssignee(query ListQuery, assignees []
 		go func(read *assigneeRead) {
 			defer wg.Done()
 			defer func() { <-slots }()
-			read.rows, read.partial, read.err = s.fetchViaBDList(single)
+			read.rows, read.partial, read.err = s.fetchViaBDList(single, includeEphemeral)
 		}(&reads[i])
 	}
 	wg.Wait()
@@ -3322,13 +3357,16 @@ func (s *BdStore) listViaBDListFannedOutByAssignee(query ListQuery, assignees []
 // assignee fan-out above can combine several independently-predicated reads'
 // raw rows before a single applyListQuery pass runs over all of them,
 // instead of each read sorting and limiting on its own.
-func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, error) {
+func (s *BdStore) fetchViaBDList(query ListQuery, includeEphemeral bool) ([]Bead, *PartialResultError, error) {
 	serverQuery, clientFilteredAssignees := bdServerQueryForAssignees(query)
 	limit := serverQuery.Limit
-	if bdListRequiresClientLimit(query, serverQuery, clientFilteredAssignees) {
+	if includeEphemeral || bdListRequiresClientLimit(query, serverQuery, clientFilteredAssignees) {
 		limit = 0
 	}
 	args := []string{"list", "--json"}
+	if includeEphemeral {
+		args = append(args, "--include-ephemeral")
+	}
 	if serverQuery.Label != "" {
 		args = append(args, "--label="+serverQuery.Label)
 	}
@@ -3369,8 +3407,17 @@ func (s *BdStore) fetchViaBDList(query ListQuery) ([]Bead, *PartialResultError, 
 	if query.SkipLabels && serverQuery.Label == "" && s.listSkipLabelsEnabled {
 		args = append(args, "--skip-labels")
 	}
+	baseArgs := args
+	pushIDs := bdListIDsPushable(serverQuery.IDs) && !s.readFlags.listIDsUnsupported.Load()
+	if pushIDs {
+		args = append(args, "--id", strings.Join(serverQuery.IDs, ","))
+	}
 
 	out, err := s.runBDTransientRead(args...)
+	if pushIDs && bdUnknownFlag(err, "--id") {
+		s.readFlags.listIDsUnsupported.Store(true)
+		out, err = s.runBDTransientRead(baseArgs...)
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("bd list: %w", err)
 	}
@@ -3428,9 +3475,8 @@ func bdListRequiresClientLimit(query, serverQuery ListQuery, clientFilteredAssig
 	if serverQuery.SeekAfter != nil {
 		return true
 	}
-	// IDs is a Go-side-only residual filter (see ListQuery.Matches): bd list
-	// has no --id flag, so a bd-side limit could truncate before the
-	// matching IDs are even fetched.
+	// IDs remain an exact Go residual too: bd may lack --id or compare using
+	// a broader collation. Cut only after the exact ID filter and ordering.
 	if len(serverQuery.IDs) > 0 {
 		return true
 	}
@@ -3519,6 +3565,12 @@ func (s *BdStore) listEphemeral(query ListQuery) ([]Bead, error) {
 	// every metadata filter, and canApplyWispsServerLimit keeps the limit
 	// client-side whenever one is set.
 	clauses = appendBdQueryMetadataClauses(clauses, serverQuery.Metadata)
+	if bdQueryIDsPushable(query.IDs, clauses) {
+		if len(query.IDs) > 1 {
+			return s.listEphemeralByIDs(query)
+		}
+		clauses = append(clauses, "id="+quoteBdQueryValue(query.IDs[0]))
+	}
 
 	args := []string{"query", "--json", strings.Join(clauses, " AND ")}
 	if serverQuery.IncludeClosed || serverQuery.Status == "closed" {
@@ -3870,8 +3922,7 @@ func (s *BdStore) Children(parentID string, opts ...QueryOpt) ([]Bead, error) {
 func (s *BdStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 	q := readyQueryFromArgs(query)
 	includeEphemeral := q.TierMode == TierBoth || q.TierMode == TierWisps
-	args := bdReadyArgs(q, includeEphemeral)
-	out, err := s.runBDTransientRead(args...)
+	out, err := s.readyOutput(q, includeEphemeral)
 	if err != nil {
 		return nil, fmt.Errorf("bd ready: %w", err)
 	}
@@ -3897,10 +3948,7 @@ func (s *BdStore) Ready(query ...ReadyQuery) ([]Bead, error) {
 		if q.Assignee != "" && bead.Assignee != q.Assignee {
 			continue
 		}
-		// The advisory predicates are not sent to bd (bdReadyArgs), so they
-		// are applied here, before the limit, and a drop is not a server
-		// defect to report.
-		if !readyPushedPredicatesMatch(bead, q.Unassigned, q.MetadataEquals) {
+		if !readyMatchesNarrowing(bead, q) {
 			continue
 		}
 		candidates = append(candidates, bead)
@@ -4142,6 +4190,19 @@ func bdReadyArgs(q ReadyQuery, includeEphemeral bool) []string {
 	}
 	if q.Assignee != "" {
 		args = append(args, "--assignee", q.Assignee)
+	}
+	if q.Unassigned {
+		args = append(args, "--unassigned")
+	}
+	keys := make([]string, 0, len(q.MetadataEquals))
+	for key, value := range q.MetadataEquals {
+		if bdReadyMetadataPushable(key, value) {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		args = append(args, "--metadata-field", key+"="+q.MetadataEquals[key])
 	}
 	args = append(args, "--limit", "0")
 	return args

@@ -1,18 +1,33 @@
-# workladder_test's property sims (seconds: the median of about 110 timed
-# runs each, gate unit phases on rbe-west and local gate hosts, 2026-11-04 to
-# 2026-11-20). Each checks 5k to 100k seeded sequences on up to eight
-# goroutines, so it is CPU-bound and a loaded worker stretches it: the slowest
-# runs seen are 269 s (TestPropertyProgressNeedsService) and 253 s
-# (TestPropertyNoNudgeWhileMarked). rules_go shards a go_test round-robin over
-# its tests in source order, so two of these in one shard can pass the medium
-# timeout (300 s): with two sims in one shard the 6-shard split timed out at
-# 300.2 s and 300.3 s (ga-9yad1bw0). The guard
-# scripts/workladder_shards_test.go fails when shard_count in BUILD.bazel
-# would put two of them in the same shard, and prints the counts that do not.
-# Add a test here when it takes more than about 10 s.
-TestPropertyProgressNeedsService 106
-TestPropertyNoNudgeWhileMarked 105
-TestLadderInvariants 80
+# CPU-bound property checks kept apart by scripts/workladder_shards_test.go.
+# The three ladder families cover the original 100k seeds in eight balanced
+# ranges (10k total under -short), with identical simulation steps/assertions.
+# Weights for their partitions are scheduling estimates: the November 4-20
+# full-simulation medians divided by eight, rounded up, not new measurements.
+# Other weights retain those historical full-simulation medians in seconds.
+TestPropertyProgressNeedsServicePart0 14
+TestPropertyProgressNeedsServicePart1 14
+TestPropertyProgressNeedsServicePart2 14
+TestPropertyProgressNeedsServicePart3 14
+TestPropertyProgressNeedsServicePart4 14
+TestPropertyProgressNeedsServicePart5 14
+TestPropertyProgressNeedsServicePart6 14
+TestPropertyProgressNeedsServicePart7 14
+TestPropertyNoNudgeWhileMarkedPart0 14
+TestPropertyNoNudgeWhileMarkedPart1 14
+TestPropertyNoNudgeWhileMarkedPart2 14
+TestPropertyNoNudgeWhileMarkedPart3 14
+TestPropertyNoNudgeWhileMarkedPart4 14
+TestPropertyNoNudgeWhileMarkedPart5 14
+TestPropertyNoNudgeWhileMarkedPart6 14
+TestPropertyNoNudgeWhileMarkedPart7 14
+TestLadderInvariantsPart0 10
+TestLadderInvariantsPart1 10
+TestLadderInvariantsPart2 10
+TestLadderInvariantsPart3 10
+TestLadderInvariantsPart4 10
+TestLadderInvariantsPart5 10
+TestLadderInvariantsPart6 10
+TestLadderInvariantsPart7 10
 TestRateLimitInvariants 51
 TestRateLimitInvariantsAcrossSeats 44
 TestPropertyAWaitIsOnlyNudged 30

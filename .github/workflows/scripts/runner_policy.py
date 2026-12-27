@@ -9,6 +9,11 @@ from pathlib import Path
 
 ALLOWLIST_PATH = Path(".github/blacksmith-allowlist.txt")
 
+# GitHub's numeric id of the gastownhall organisation. Blacksmith runners exist
+# only there; any other repository owner (a fork) gets GitHub-hosted runners,
+# which are free for a public repository and always exist.
+UPSTREAM_OWNER_ID = "255961667"
+
 BLACKSMITH_RUNNERS = {
     "runner_2vcpu": "blacksmith-2vcpu-ubuntu-2404",
     "runner_8vcpu": "blacksmith-8vcpu-ubuntu-2404",
@@ -21,11 +26,13 @@ BLACKSMITH_RUNNERS = {
     "runner_windows": "blacksmith-4vcpu-windows-2025",
 }
 
+# Pinned to ubuntu-24.04, not the moving ubuntu-latest: a newer image cannot
+# load the pinned LLVM runtime's libxml2 (the Bazel link step fails).
 GITHUB_RUNNERS = {
-    "runner_2vcpu": "ubuntu-latest",
-    "runner_8vcpu": "ubuntu-latest",
-    "runner_16vcpu": "ubuntu-latest",
-    "runner_32vcpu": "ubuntu-latest",
+    "runner_2vcpu": "ubuntu-24.04",
+    "runner_8vcpu": "ubuntu-24.04",
+    "runner_16vcpu": "ubuntu-24.04",
+    "runner_32vcpu": "ubuntu-24.04",
     "runner_macos": "macos-15",
     "runner_windows": "windows-latest",
 }
@@ -49,16 +56,25 @@ def select_runners(
     allowlist: set[str],
     *,
     force_blacksmith: bool = False,
+    owner_id: str = UPSTREAM_OWNER_ID,
 ) -> tuple[bool, str, dict[str, str]]:
     """Return whether to use Blacksmith, the reason, and runner labels.
 
-    Blacksmith for every event and author: Blacksmith donates compute to this
-    OSS repository, and GitHub-hosted jobs queue behind the organisation's
-    concurrent-job cap (fork and push jobs waited p90 4-9 minutes on
-    2026-10-02/03, Blacksmith jobs 7-9 seconds). The arguments stay for the
-    callers and tests; the allowlist no longer selects runners.
+    Blacksmith for every event and author in the upstream organisation:
+    Blacksmith donates compute to this OSS repository, and GitHub-hosted jobs
+    queue behind the organisation's concurrent-job cap (fork and push jobs
+    waited p90 4-9 minutes on 2026-10-02/03, Blacksmith jobs 7-9 seconds). A
+    repository owned by anyone else has no Blacksmith runners, so its jobs
+    would wait for ever: it gets GitHub-hosted runners. The other arguments
+    stay for the callers and tests; the allowlist no longer selects runners.
     """
     del event_name, author, allowlist, force_blacksmith
+    if owner_id != UPSTREAM_OWNER_ID:
+        return (
+            False,
+            "GitHub-hosted for a repository outside the upstream organisation (no Blacksmith runners)",
+            GITHUB_RUNNERS,
+        )
     return True, "Blacksmith for every event (OSS repository)", BLACKSMITH_RUNNERS
 
 
@@ -96,6 +112,7 @@ def main() -> None:
         author,
         load_allowlist(),
         force_blacksmith=force_blacksmith,
+        owner_id=os.environ["GITHUB_REPOSITORY_OWNER_ID"].strip(),
     )
     append_outputs(use_blacksmith, reason, runners)
     append_summary(use_blacksmith, reason, event_name, author)

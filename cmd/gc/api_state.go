@@ -82,6 +82,10 @@ type controllerState struct {
 	// work that passed its quiescence check before the city went quiescent is
 	// still reading, and its next read would restart a pair retired under it.
 	storeWork atomic.Int64
+	// rigStoreWork counts cache and feed reads by physical scope, so a rig
+	// can drain independently of work in the city and other rigs.
+	rigStoreWorkMu sync.RWMutex
+	rigStoreWork   map[string]int
 	// beadEventsApplied is the seq of the last event the bead event watcher
 	// finished with, and beadEventWatcherLive is true while its tail runs
 	// (startBeadEventWatcher). The quiescence retire waits until the watcher
@@ -405,7 +409,7 @@ func newControllerStateWithRoutes(
 		fmt.Fprintf(os.Stderr, "api: city bead store: %v (session/mail endpoints disabled)\n", err)
 	} else {
 		store := opened.Store
-		cs.cityBeadStore = wrapWithCachingStoreFeed(ctx, store, ep, true, cs.ledgerFeedRequest(cfg, ledgerFeedCityScope, cs.cityScopeGate()), cs.reconcileGate())
+		cs.cityBeadStore = wrapWithCachingStoreFeed(ctx, store, ep, true, cs.ledgerFeedRequest(cfg, ledgerFeedCityScope, cs.cityScopeGate(), cs.beginStoreWork), cs.reconcileGate())
 		cs.cityBeadsDiagnostic = diagnosticPtr(opened.Diagnostic)
 		cs.cityMailProv = newCityMailProvider(cs.storageRoutes, cs.cityBeadStore, cfg, cityPath, ep)
 		cs.extmsgSvc = newCityExtMsgServices(cs.storageRoutes, cs.cityBeadStore, cityPath)
@@ -556,8 +560,9 @@ func (cs *controllerState) buildStores(cfg *config.City) map[string]beads.Store 
 			continue
 		}
 		store = cs.openRigStore(scopeProvider, rig.Name, scopeRoot, rig.EffectivePrefix(), cfg)
-		feed := cs.ledgerFeedRequest(cfg, ledgerFeedRigScope(rig.Name), cs.rigScopeGate(rig.Name))
-		stores[rig.Name] = wrapWithCachingStoreFeed(cs.cacheCtx, store, cs.eventProv, rigStoreBackgroundRefresh(suspState, rig), feed, cs.rigReconcileGate(rig.Name))
+		work := func() func() { return cs.beginRigStoreWork(scopeRoot) }
+		feed := cs.ledgerFeedRequest(cfg, ledgerFeedRigScope(rig.Name), cs.rigScopeGate(rig.Name), work)
+		stores[rig.Name] = wrapWithCachingStoreFeed(cs.cacheCtx, store, cs.eventProv, rigStoreBackgroundRefresh(suspState, rig), feed, cs.rigReconcileGate(rig.Name, scopeRoot))
 	}
 	return stores
 }
@@ -610,8 +615,8 @@ func quiescenceGate(quiescent *atomic.Bool) func() bool {
 
 // rigReconcileGate is reconcileGate for one rig's cache: it also pauses while
 // that rig is suspended (suspendedRigs).
-func (cs *controllerState) rigReconcileGate(rigName string) beads.CachingStoreOption {
-	return beads.JoinCachingStoreOptions(beads.WithReconcileGate(cs.rigScopeGate(rigName)), beads.WithStoreWork(cs.beginStoreWork))
+func (cs *controllerState) rigReconcileGate(rigName, scopeRoot string) beads.CachingStoreOption {
+	return beads.JoinCachingStoreOptions(beads.WithReconcileGate(cs.rigScopeGate(rigName)), beads.WithStoreWork(func() func() { return cs.beginRigStoreWork(scopeRoot) }))
 }
 
 // rigSuspended reports whether the city runtime last saw rigName suspended.
@@ -666,6 +671,43 @@ func (cs *controllerState) beginStoreWork() (end func()) {
 	cs.storeWork.Add(1)
 	var once sync.Once
 	return func() { once.Do(func() { cs.storeWork.Add(-1) }) }
+}
+
+// beginRigStoreWork counts a rig's logical cache or feed read in both the
+// scope and city drains. Publish the global increment first and decrement it
+// last, so city retirement also waits for every rig's read to finish.
+func (cs *controllerState) beginRigStoreWork(scopeRoot string) func() {
+	root := normalizePathForCompare(scopeRoot)
+	cs.rigStoreWorkMu.Lock()
+	end := cs.beginStoreWork()
+	if cs.rigStoreWork == nil {
+		cs.rigStoreWork = make(map[string]int)
+	}
+	cs.rigStoreWork[root]++
+	cs.rigStoreWorkMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			cs.rigStoreWorkMu.Lock()
+			defer cs.rigStoreWorkMu.Unlock()
+			cs.rigStoreWork[root]--
+			if cs.rigStoreWork[root] == 0 {
+				delete(cs.rigStoreWork, root)
+			}
+			end()
+		})
+	}
+}
+
+// rigStoreWorkInFlight reports whether this scope's cache or feed is reading.
+func (cs *controllerState) rigStoreWorkInFlight(scopeRoot string) bool {
+	if cs == nil {
+		return false
+	}
+	root := normalizePathForCompare(scopeRoot)
+	cs.rigStoreWorkMu.RLock()
+	defer cs.rigStoreWorkMu.RUnlock()
+	return cs.rigStoreWork[root] > 0
 }
 
 // trackStoreWork wraps fn as store work counted from now, when it is
@@ -772,6 +814,10 @@ func (cs *controllerState) openRigStore(provider, rigName, rigPath, prefix strin
 			if err != nil {
 				return nil, fmt.Errorf("project native rig store env %s: %w", scopeRoot, err)
 			}
+			proof, err := verifyProviderOwnedDirectNativeOpen(context.Background(), cs.cityPath, scopeRoot, env, nil)
+			if err != nil {
+				return nil, err
+			}
 			// Reopen hook for the native read-path reconnect (see the matching
 			// comment in main.go openStoreResultAtForCity): re-resolve the CURRENT
 			// managed Dolt env on every reconnect so the controller's reconcile
@@ -781,6 +827,9 @@ func (cs *controllerState) openRigStore(provider, rigName, rigPath, prefix strin
 				freshEnv, rerr := nativeDoltOpenEnvForScopeContext(ctx, cs.cityPath, cfg, scopeRoot)
 				if rerr != nil {
 					return nil, fmt.Errorf("re-resolve native rig store env %s: %w", scopeRoot, rerr)
+				}
+				if _, err := verifyProviderOwnedDirectNativeOpen(ctx, cs.cityPath, scopeRoot, freshEnv, proof); err != nil {
+					return nil, err
 				}
 				return beads.OpenNativeStorage(ctx, scopeRoot, freshEnv)
 			}
@@ -1475,6 +1524,15 @@ func (cs *controllerState) beadCloseAutoclose(beadID string, store beads.Store, 
 	stores := cs.Stores()
 	homes := cs.convoyAutocloseHomes(store, stores.Graph().Store)
 	return func() bool {
+		// A record gc keeps for itself (an order run, a session, a mail, a
+		// nudge) is no convoy member, no workflow source or step and no parent
+		// of attached work, so the three searches below would find nothing; at
+		// five or more closings a minute that is most of their cost. Only a row
+		// that was read and classified is skipped: a failed read runs the
+		// searches, which report it for the retry.
+		if closed, err := store.Get(beadID); err == nil && isGCBookkeepingBead(closed) {
+			return true
+		}
 		for attempt := 1; ; attempt++ {
 			run := doConvoyAutocloseWith(store, stores, homes, rec, beadID, os.Stderr, os.Stderr)
 			run.merge(doWispAutocloseWith(store, beadID, os.Stderr, stores))
@@ -1728,7 +1786,7 @@ func (cs *controllerState) update(cfg *config.City, sp runtime.Provider) {
 	var cityMailProv mail.Provider
 	var extSvc *extmsg.Services
 	if cityStore != nil {
-		cityStore = wrapWithCachingStoreFeed(cs.cacheCtx, cityStore, cs.eventProv, true, cs.ledgerFeedRequest(cfg, ledgerFeedCityScope, cs.cityScopeGate()), cs.reconcileGate())
+		cityStore = wrapWithCachingStoreFeed(cs.cacheCtx, cityStore, cs.eventProv, true, cs.ledgerFeedRequest(cfg, ledgerFeedCityScope, cs.cityScopeGate(), cs.beginStoreWork), cs.reconcileGate())
 		cityMailProv = newCityMailProvider(cs.storageRoutes, cityStore, cfg, cs.cityPath, cs.eventProv)
 		extSvc = newCityExtMsgServices(cs.storageRoutes, cityStore, cs.cityPath)
 	}

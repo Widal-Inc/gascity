@@ -322,6 +322,15 @@ var registry = slices.Concat([]Field{
 	{Key: "generation", Class: ClassIncarnation, Writers: sites(legacyPreWake, opCreate, v2PreWake, opMint, opUnmint)},
 	{Key: "instance_token", Class: ClassIncarnation, Writers: sites(legacyPreWake, opMint, opUnmint,
 		v2("cmd/gc/reconcile_arms_identity.go", "armIdentity"), v2("cmd/gc/allocator_create_named.go", "recordRowToken"))},
+	// The generation a controller's start minted, stamped by the PreWake both
+	// reconcilers write and by no Manager start. No reconciler decision reads
+	// it, so no fence compares it; gc session wait --sleep does, to accept a
+	// session's wait for itself where no controller answers
+	// (StartedByController).
+	{
+		Key: ControllerStartGenerationKey, Class: ClassAdvisory, Writers: sites(legacyPreWake, v2PreWake),
+		Readers: sites(op("cmd/gc/cmd_wait.go", "sessionWaitSleepAllowed")),
+	},
 
 	// Lifecycle.
 	{Key: "state", Class: ClassLifecycle, Writers: sites(legacyPreWake, v2(srcHeals, "armAwakeHeal"), v2(srcHeals, "armSoftSuspendHeal"), v2(srcHeals, "asleepHealPatch"))},

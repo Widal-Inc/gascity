@@ -934,3 +934,163 @@ func TestQuiescentCloseReadsNothingAndConvergesAfterResume(t *testing.T) {
 		})
 	}
 }
+
+// searchCountingStore counts every read of a store other than a get by id: the
+// searches by parent, label, metadata and dependency that autoclose makes.
+type searchCountingStore struct {
+	beads.Store
+	searches atomic.Int64
+}
+
+func (s *searchCountingStore) List(query beads.ListQuery) ([]beads.Bead, error) {
+	s.searches.Add(1)
+	return s.Store.List(query)
+}
+
+func (s *searchCountingStore) ListOpen(status ...string) ([]beads.Bead, error) {
+	s.searches.Add(1)
+	return s.Store.ListOpen(status...)
+}
+
+func (s *searchCountingStore) Children(parentID string, opts ...beads.QueryOpt) ([]beads.Bead, error) {
+	s.searches.Add(1)
+	return s.Store.Children(parentID, opts...)
+}
+
+func (s *searchCountingStore) ListByLabel(label string, limit int, opts ...beads.QueryOpt) ([]beads.Bead, error) {
+	s.searches.Add(1)
+	return s.Store.ListByLabel(label, limit, opts...)
+}
+
+func (s *searchCountingStore) ListByMetadata(filters map[string]string, limit int, opts ...beads.QueryOpt) ([]beads.Bead, error) {
+	s.searches.Add(1)
+	return s.Store.ListByMetadata(filters, limit, opts...)
+}
+
+func (s *searchCountingStore) DepList(id, direction string) ([]beads.Dep, error) {
+	s.searches.Add(1)
+	return s.Store.DepList(id, direction)
+}
+
+// TestAutocloseAsksNothingAfterClosingGCsOwnRecords: the record of an order run,
+// a session, a mail and a nudge is no convoy member, no workflow source or step
+// and no parent of attached work, so closing one searches nothing; closing a
+// work item still closes the convoy it completes and a step still closes its
+// molecule.
+func TestAutocloseAsksNothingAfterClosingGCsOwnRecords(t *testing.T) {
+	records := map[string]beads.Bead{
+		"order run":    {Title: "order:digest", Labels: []string{"order-run:digest", "order-tracking"}},
+		"session":      {Title: "session", Type: "session", Labels: []string{"gc:session"}},
+		"mail":         {Title: "mail", Type: "message"},
+		"nudge":        {Title: "nudge", Type: "chore", Labels: []string{"gc:nudge"}},
+		"nudge queue":  {Title: "nudge queue", Type: "chore", Labels: []string{"gc:nudge-queue"}},
+		"session wait": {Title: "wait", Type: "gate", Labels: []string{"gc:wait", "session:gc-1"}},
+	}
+	for name, record := range records {
+		t.Run(name, func(t *testing.T) {
+			mem := beads.NewMemStore()
+			store := &searchCountingStore{Store: mem}
+			created, err := mem.Create(record)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mem.Close(created.ID); err != nil {
+				t.Fatal(err)
+			}
+			cs := &controllerState{cityBeadStore: store, eventProv: events.NewFake()}
+			if !cs.beadCloseAutoclose(created.ID, store, "")() {
+				t.Fatal("the autoclose of a closed record of gc's own did not finish")
+			}
+			if got := store.searches.Load(); got != 0 {
+				t.Fatalf("closing a %s searched the store %d times, want none", name, got)
+			}
+		})
+	}
+
+	t.Run("a convoy member still closes its convoy", func(t *testing.T) {
+		mem := beads.NewMemStore()
+		store := &searchCountingStore{Store: mem}
+		convoy, _ := mem.Create(beads.Bead{Title: "batch", Type: "convoy"})
+		member, _ := mem.Create(beads.Bead{Title: "task", ParentID: convoy.ID})
+		if err := mem.Close(member.ID); err != nil {
+			t.Fatal(err)
+		}
+		cs := &controllerState{cityBeadStore: store, eventProv: events.NewFake()}
+		if !cs.beadCloseAutoclose(member.ID, store, "")() {
+			t.Fatal("the autoclose did not finish")
+		}
+		if got := statusOf(t, mem, convoy.ID); got != "closed" {
+			t.Fatalf("convoy %s, want closed", got)
+		}
+		if store.searches.Load() == 0 {
+			t.Fatal("closing a work item searched nothing")
+		}
+	})
+
+	t.Run("a step still closes its molecule", func(t *testing.T) {
+		mem := beads.NewMemStore()
+		store := &searchCountingStore{Store: mem}
+		root, _ := mem.Create(beads.Bead{Title: "mol", Type: "molecule"})
+		step, _ := mem.Create(beads.Bead{Title: "step", Type: "step", ParentID: root.ID, Metadata: map[string]string{"gc.root_bead_id": root.ID}})
+		if err := mem.Close(step.ID); err != nil {
+			t.Fatal(err)
+		}
+		cs := &controllerState{cityBeadStore: store, eventProv: events.NewFake()}
+		if !cs.beadCloseAutoclose(step.ID, store, "")() {
+			t.Fatal("the autoclose did not finish")
+		}
+		if got := statusOf(t, mem, root.ID); got != "closed" {
+			t.Fatalf("molecule %s, want closed", got)
+		}
+	})
+
+	t.Run("a row that does not exist counts as finished", func(t *testing.T) {
+		store := &searchCountingStore{Store: beads.NewMemStore()}
+		cs := &controllerState{cityBeadStore: store, eventProv: events.NewFake()}
+		if !cs.beadCloseAutoclose("gc-missing", store, "")() {
+			t.Fatal("a row that is not found is nothing left to close and counts as finished")
+		}
+	})
+
+	t.Run("a read that fails is not finished", func(t *testing.T) {
+		store := &closeReadFailingStore{searchCountingStore: &searchCountingStore{Store: beads.NewMemStore()}, failures: -1}
+		cs := &controllerState{cityBeadStore: store, eventProv: events.NewFake()}
+		if cs.beadCloseAutoclose("gc-any", store, "")() {
+			t.Fatal("the autoclose of a row whose read fails reported a finished run")
+		}
+	})
+
+	t.Run("a failed first read still searches", func(t *testing.T) {
+		mem := beads.NewMemStore()
+		run, err := mem.Create(beads.Bead{Title: "run", Labels: []string{"order-run:digest"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mem.Close(run.ID); err != nil {
+			t.Fatal(err)
+		}
+		store := &closeReadFailingStore{searchCountingStore: &searchCountingStore{Store: mem}, failures: 1}
+		cs := &controllerState{cityBeadStore: store, eventProv: events.NewFake()}
+		cs.beadCloseAutoclose(run.ID, store, "")()
+		if store.searches.Load() == 0 {
+			t.Fatal("the row could not be classified, so the searches that ran before must still run")
+		}
+	})
+}
+
+// closeReadFailingStore fails Get with a real error, not ErrNotFound: for the first
+// failures calls, or for every call when failures is negative.
+type closeReadFailingStore struct {
+	*searchCountingStore
+	failures int
+}
+
+func (s *closeReadFailingStore) Get(id string) (beads.Bead, error) {
+	if s.failures != 0 {
+		if s.failures > 0 {
+			s.failures--
+		}
+		return beads.Bead{}, errors.New("store unavailable")
+	}
+	return s.searchCountingStore.Get(id)
+}
