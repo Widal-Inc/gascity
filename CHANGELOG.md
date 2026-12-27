@@ -1408,6 +1408,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **gc's managed Dolt server confines SQL file access (#9902, #9945).**
+  The managed `dolt-config.yaml` (from both gc and the `gc-beads-bd.sh`
+  fallback) now sets `secure_file_priv` to a `dolt-sql-files` directory
+  beside the config, so SQL sent to a server that gc itself runs can no
+  longer read or write other files of the server's user. The limit takes
+  effect at the next start of gc's own server, and that start now refuses,
+  with a message that names the directory, when `dolt-sql-files` cannot be
+  trusted: it is a symlink, belongs to someone else, lies inside the data
+  directory, or a directory above it can be written by others.
 - **`gc convoy create` ignored an explicit `--rig` (#8696).** The convoy
   landed in the first issue's store, or in the city store when no issues
   were given, so an empty convoy created with `--rig <rig>` could never
