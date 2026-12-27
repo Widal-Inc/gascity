@@ -223,8 +223,24 @@ func TestRBEWorkerEnvDriftPreflight(t *testing.T) {
 		{name: "rbe-worker H5 check changed", basePin: e.pin, changed: ".github/actions/rbe-worker/h5.sh\n", moved: "false", measure: "false"},
 		{name: "a gascity copy of a farm script", basePin: e.pin, changed: "tools/rbe/blacksmith-worker.sh\n", moved: "false", measure: "false"},
 		{name: "similar path", basePin: e.pin, changed: "tools/rbe/worker-env.txt.orig\n", moved: "false", measure: "false"},
-		{name: "pin moved", basePin: sha256Pin("b\n"), changed: "tools/rbe/worker-env.txt\n", moved: "true", measure: "true"},
-		{name: "default branch has no pin", basePin: "", changed: "platforms/BUILD.bazel\n", moved: "true", measure: "true"},
+		{name: "pin moved, remote run", basePin: sha256Pin("b\n"), changed: "tools/rbe/worker-env.txt\n", remote: "true", moved: "true", measure: "true"},
+		{name: "default branch has no pin", basePin: "", changed: "platforms/BUILD.bazel\n", remote: "true", moved: "true", measure: "true"},
+		// A run that does not execute remotely (one started by hand on a
+		// release branch with its own pin, which has no base commit) uses no
+		// pool worker: its moved pin must not skip bazel, or it passes green
+		// having tested nothing. The worker host is still measured.
+		{
+			name: "pin moved, local run", basePin: sha256Pin("b\n"), changed: "tools/rbe/worker-env.txt\n", moved: "false", measure: "true",
+			has: []string{"::notice title=rbe worker-env pin differs::", "bazel steps run"}, lacks: []string{"::warning", "::error", "skipped"},
+		},
+		{
+			name: "default branch has no pin, local run", basePin: "", changed: "platforms/BUILD.bazel\n", moved: "false", measure: "true",
+			has: []string{"::notice title=rbe worker-env pin differs::"}, lacks: []string{"::warning", "::error"},
+		},
+		{
+			name: "moved pin, local run with an open drift issue", basePin: sha256Pin("b\n"), changed: "x\n", issue: true, moved: "false", measure: "true",
+			has: []string{"::notice title=rbe worker-env pin differs::"}, lacks: []string{"::error"},
+		},
 		{name: "moved pin ignores its issue", basePin: sha256Pin("b\n"), changed: "x\n", issue: true, remote: "true", moved: "true", measure: "true"},
 		{name: "drift issue, local run", basePin: e.pin, changed: "x\n", issue: true, moved: "false", measure: "false"},
 		{name: "drift issue, remote run", basePin: e.pin, changed: "x\n", issue: true, remote: "true", fail: true, moved: "false", measure: "false"},
@@ -252,8 +268,12 @@ func TestRBEWorkerEnvDriftPreflight(t *testing.T) {
 			lacks: []string{"stale base", "pin moved"},
 		},
 		{
-			name: "merged-onto commit has no pin", basePin: pinB, onto: ontoNone, changed: "platforms/BUILD.bazel\n", moved: "true", measure: "true",
+			name: "merged-onto commit has no pin", basePin: pinB, onto: ontoNone, changed: "platforms/BUILD.bazel\n", remote: "true", moved: "true", measure: "true",
 			has: []string{"::warning title=rbe worker-env pin moved::"},
+		},
+		{
+			name: "merged-onto commit has no pin, local run", basePin: pinB, onto: ontoNone, changed: "platforms/BUILD.bazel\n", moved: "false", measure: "true",
+			has: []string{"::notice title=rbe worker-env pin differs::"}, lacks: []string{"::warning"},
 		},
 		{
 			name: "same pin, third file the same", basePin: e.pin, onto: e.pin, changed: "cmd/gc/main.go\n", remote: "true", moved: "false", measure: "false",
@@ -904,6 +924,11 @@ func TestBazelLaneWorkerEnvStepStaleBase(t *testing.T) {
 		{name: "stale base, cache", onto: s0, head: h, baseSHA: s0, mode: "cache", moved: "false", measure: "false", wantOut: "::notice title=rbe worker-env stale base::"},
 		{name: "fresh base after the re-pin", onto: s1, head: h, baseSHA: s1, mode: "remote", moved: "false", measure: "false"},
 		{name: "push event, no base-sha", onto: s0, mode: "remote", moved: "true", measure: "true", wantOut: "::warning title=rbe worker-env pin moved::"},
+		// A run started by hand has no base-sha; on a branch with its own pin
+		// (a release branch) the pin differs from the default branch's. In
+		// mode local nothing runs remotely, so bazel must not be skipped.
+		{name: "hand-started run on a re-pinned branch, local", onto: h2, mode: "local", moved: "false", measure: "true", wantOut: "::notice title=rbe worker-env pin differs::"},
+		{name: "hand-started run on a re-pinned branch, remote", onto: h2, mode: "remote", moved: "true", measure: "true", wantOut: "::warning title=rbe worker-env pin moved::"},
 		{name: "a PR that re-pins", onto: s0, head: h2, baseSHA: s0, mode: "remote", moved: "true", measure: "true", wantOut: "::warning title=rbe worker-env pin moved::"},
 		{name: "base-sha is not a commit", onto: s0, head: h, baseSHA: strings.Repeat("ab", 20), mode: "remote", fail: true},
 		{name: "file absent at base-sha is empty", onto: sNoFile, head: hAddFile, baseSHA: sNoFile, mode: "remote", moved: "true", measure: "true", wantOut: "::warning title=rbe worker-env pin moved::"},
