@@ -20,6 +20,8 @@ import (
 // through environment variables so one double covers every case:
 //
 //	FAKE_RIG_LIST_JSON       gc rig list --json output (default: no rigs)
+//	FAKE_RIG_LIST_FAIL_UNTIL fail the first N rig lists with exit 1 (default 0)
+//	FAKE_RIG_LIST_HANG       non-empty: a rig list never answers
 //	FAKE_SCOPE_DBS           "city=prod rig:api=apidb" (default city=prod)
 //	FAKE_NOT_BD_SCOPES       scopes gc refuses as not bd-backed (file provider)
 //	FAKE_UNREACHABLE_SCOPES  scopes whose bd calls fail
@@ -50,6 +52,13 @@ log=%s
 state=%s
 printf 'gc %%s\n' "$*" >> "$log"
 if [ "${1:-}" = "rig" ] && [ "${2:-}" = "list" ]; then
+  if [ -n "${FAKE_RIG_LIST_HANG:-}" ]; then exec sleep 600; fi
+  printf 'x' >> "$state/rig-list.calls"
+  calls=$(wc -c < "$state/rig-list.calls" | tr -d ' ')
+  if [ "$calls" -le "${FAKE_RIG_LIST_FAIL_UNTIL:-0}" ]; then
+    printf 'fake gc: rig list failed\n' >&2
+    exit 1
+  fi
   printf '%%s\n' "${FAKE_RIG_LIST_JSON:-{\"rigs\":[]\}}"
   exit 0
 fi
@@ -1150,4 +1159,225 @@ func resolvedTempDir(t *testing.T) string {
 		t.Fatalf("EvalSymlinks(temp dir): %v", err)
 	}
 	return dir
+}
+
+func rigListCalls(t *testing.T, binDir string) int {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(binDir, "fake-state", "rig-list.calls"))
+	if os.IsNotExist(err) {
+		return 0
+	}
+	if err != nil {
+		t.Fatalf("read rig list calls: %v", err)
+	}
+	return len(data)
+}
+
+// backupRigs is a rig list with the city's HQ entry, one active rig and one
+// suspended rig, as `gc rig list --json --no-running` prints it.
+func backupRigs(cityPath string) string {
+	return `{"rigs":[` +
+		fmt.Sprintf(`{"name":"hq","path":%q,"hq":true,"suspended":false,"running":false}`, cityPath) + `,` +
+		fmt.Sprintf(`{"name":"api","path":%q,"hq":false,"suspended":false,"running":false}`, filepath.Join(cityPath, "api")) + `,` +
+		fmt.Sprintf(`{"name":"cold","path":%q,"hq":false,"suspended":true,"running":false}`, filepath.Join(cityPath, "cold")) +
+		`]}`
+}
+
+func requireBackupExit(t *testing.T, out string, err error, want int) {
+	t.Helper()
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok {
+		t.Fatalf("mol-dog-backup.sh error = %v, want exit status %d\n%s", err, want, out)
+	}
+	if got := exitErr.ExitCode(); got != want {
+		t.Fatalf("mol-dog-backup.sh exit status = %d, want %d\n%s", got, want, out)
+	}
+}
+
+// TestBackupOrderAsksForRigsWithoutProbingRunningState pins how the order
+// reads the rigs: through the rig list that leaves the running state out,
+// which takes seconds on a busy host where the one that probes every rig's
+// sessions has taken minutes.
+func TestBackupOrderAsksForRigsWithoutProbingRunningState(t *testing.T) {
+	cityPath := resolvedTempDir(t)
+	binDir := t.TempDir()
+	gc := writeBackupFakeGC(t, binDir)
+
+	out := mustRunBackupOrder(t, binDir, cityPath,
+		"FAKE_RIG_LIST_JSON="+backupRigs(cityPath),
+		"FAKE_SCOPE_DBS=city=hqdb rig:api=apidb",
+	)
+	if !strings.Contains(out, "synced: 2/2") {
+		t.Fatalf("want the city and the active rig synced, not the suspended one:\n%s", out)
+	}
+	log := gc.log(t)
+	if !strings.Contains(log, "gc rig list --json --no-running") {
+		t.Fatalf("the order must ask for the rig list without running state:\n%s", log)
+	}
+	if strings.Contains(log, "--rig cold") {
+		t.Fatalf("a suspended rig must stay cold:\n%s", log)
+	}
+	if strings.Contains(log, "mail send") {
+		t.Fatalf("a complete run must not escalate:\n%s", log)
+	}
+}
+
+func TestBackupOrderRetriesAFailedRigList(t *testing.T) {
+	cityPath := resolvedTempDir(t)
+	binDir := t.TempDir()
+	gc := writeBackupFakeGC(t, binDir)
+
+	out := mustRunBackupOrder(t, binDir, cityPath,
+		"FAKE_RIG_LIST_JSON="+backupRigs(cityPath),
+		"FAKE_SCOPE_DBS=city=hqdb rig:api=apidb",
+		"FAKE_RIG_LIST_FAIL_UNTIL=1",
+	)
+	if got := rigListCalls(t, binDir); got != 2 {
+		t.Fatalf("rig list asked %d times, want 2 (one failure, one answer)", got)
+	}
+	if !strings.Contains(out, "synced: 2/2") {
+		t.Fatalf("the retried rig list must lead to every rig synced:\n%s", out)
+	}
+	if strings.Contains(gc.log(t), "mail send") {
+		t.Fatalf("a rig list that answered on the second try must not escalate:\n%s", gc.log(t))
+	}
+}
+
+// TestBackupOrderFailsWhenTheRigListFails: no rig list means no rig was
+// backed up, so the run is failed, not a success with a skipped rig scope.
+func TestBackupOrderFailsWhenTheRigListFails(t *testing.T) {
+	cityPath := resolvedTempDir(t)
+	binDir := t.TempDir()
+	gc := writeBackupFakeGC(t, binDir)
+	outcomeFile := filepath.Join(t.TempDir(), "outcome.json")
+
+	out, err := runBackupOrder(t, binDir, cityPath,
+		"FAKE_RIG_LIST_FAIL_UNTIL=99",
+		"GC_DOLT_BACKUP_RIG_LIST_ATTEMPTS=2",
+		"GC_ORDER_OUTCOME_FILE="+outcomeFile,
+	)
+	requireBackupExit(t, out, err, 1)
+	if got := rigListCalls(t, binDir); got != 2 {
+		t.Fatalf("rig list asked %d times, want GC_DOLT_BACKUP_RIG_LIST_ATTEMPTS=2", got)
+	}
+	for _, want := range []string{"synced: 1/1", "rig list unavailable"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("summary missing %q:\n%s", want, out)
+		}
+	}
+	log := gc.log(t)
+	if !strings.Contains(log, "mail send human -s Dolt backup: rig list unavailable, no rig store was backed up [MEDIUM]") {
+		t.Fatalf("a missing rig list must raise the backup alarm:\n%s", log)
+	}
+	if !strings.Contains(log, "exit 1: fake gc: rig list failed") {
+		t.Fatalf("the alarm must carry the rig list's own diagnostic:\n%s", log)
+	}
+	outcome, ok := readBackupOutcome(t, outcomeFile)
+	if !ok || outcome.Outcome != "partial" || len(outcome.Scopes) == 0 || outcome.Scopes[0].Scope != "rigs" {
+		t.Fatalf("outcome = %+v (declared %v), want partial naming the rigs", outcome, ok)
+	}
+}
+
+func TestBackupOrderFailsWhenTheRigListTimesOut(t *testing.T) {
+	cityPath := resolvedTempDir(t)
+	binDir := t.TempDir()
+	gc := writeBackupFakeGC(t, binDir)
+
+	out, err := runBackupOrder(t, binDir, cityPath,
+		"FAKE_RIG_LIST_HANG=1",
+		"GC_DOLT_BACKUP_BD_TIMEOUT_SECS=1",
+		"GC_DOLT_BACKUP_RIG_LIST_ATTEMPTS=2",
+	)
+	requireBackupExit(t, out, err, 1)
+	if !strings.Contains(out, "timed out after 1s") {
+		t.Fatalf("the failure must name the timeout:\n%s", out)
+	}
+	log := gc.log(t)
+	asked := 0
+	for _, line := range strings.Split(log, "\n") {
+		if line == "gc rig list --json --no-running" {
+			asked++
+		}
+	}
+	if got := asked; got != 2 {
+		t.Fatalf("a rig list that timed out was asked %d times, want 2:\n%s", got, log)
+	}
+	if !strings.Contains(log, "mail send human -s Dolt backup: rig list unavailable, no rig store was backed up [MEDIUM]") {
+		t.Fatalf("a rig list that timed out must raise the backup alarm:\n%s", log)
+	}
+}
+
+// TestBackupOrderLeavesAnOpenAlarmOpenWhenTheRigListFails: the city scope
+// syncing cleanly must not clear an alarm that an earlier run opened, because
+// the rigs are still not backed up. A later complete run clears it.
+func TestBackupOrderLeavesAnOpenAlarmOpenWhenTheRigListFails(t *testing.T) {
+	cityPath := resolvedTempDir(t)
+	binDir := t.TempDir()
+	gc := writeBackupFakeGC(t, binDir)
+	states := func() []string {
+		t.Helper()
+		found, err := filepath.Glob(filepath.Join(cityPath, ".gc", "incidents", "*.state"))
+		if err != nil {
+			t.Fatalf("glob incident state: %v", err)
+		}
+		return found
+	}
+
+	// A failed sync opens the alarm.
+	mustRunBackupOrder(t, binDir, cityPath, failingSyncRun()...)
+	if len(states()) != 1 {
+		t.Fatalf("incident state files = %v, want the failed sync's alarm open", states())
+	}
+
+	// The next run syncs the city but has no rig list: the alarm stays open.
+	out, err := runBackupOrder(t, binDir, cityPath,
+		"FAKE_CONFIGURED_DBS=prod", "FAKE_SYNC_FAIL_UNTIL=0",
+		"FAKE_RIG_LIST_FAIL_UNTIL=99", "GC_DOLT_BACKUP_RIG_LIST_ATTEMPTS=1",
+	)
+	requireBackupExit(t, out, err, 1)
+	if !strings.Contains(out, "synced: 1/1") {
+		t.Fatalf("the city scope must still be backed up:\n%s", out)
+	}
+	if len(states()) == 0 {
+		t.Fatalf("a run without a rig list cleared the open backup alarm:\n%s", gc.log(t))
+	}
+
+	// A run with every list and sync good clears it.
+	mustRunBackupOrder(t, binDir, cityPath,
+		"FAKE_CONFIGURED_DBS=prod", "FAKE_SYNC_FAIL_UNTIL=0", "FAKE_RIG_LIST_FAIL_UNTIL=0")
+	if left := states(); len(left) != 0 {
+		t.Fatalf("incident state files = %v after a complete run, want the alarm cleared", left)
+	}
+}
+
+// TestBackupOrderAlarmNamesTheFailedDatabaseWhenTheRigListFailsToo: with no
+// rig list and a failed city scope nothing was backed up, and the one alarm
+// says so and carries the failed database and its diagnostic.
+func TestBackupOrderAlarmNamesTheFailedDatabaseWhenTheRigListFailsToo(t *testing.T) {
+	cityPath := resolvedTempDir(t)
+	binDir := t.TempDir()
+	gc := writeBackupFakeGC(t, binDir)
+
+	out, err := runBackupOrder(t, binDir, cityPath,
+		"FAKE_CONFIGURED_DBS=prod", "FAKE_SYNC_FAIL_UNTIL=99", "GC_DOLT_BACKUP_SYNC_ATTEMPTS=1",
+		"FAKE_RIG_LIST_FAIL_UNTIL=99", "GC_DOLT_BACKUP_RIG_LIST_ATTEMPTS=1",
+	)
+	requireBackupExit(t, out, err, 1)
+	log := gc.log(t)
+	for _, want := range []string{
+		"mail send human -s Dolt backup: rig list unavailable, no rig store was backed up [MEDIUM]",
+		"No scope was backed up (0/1 scopes synced).",
+		"Failed databases:prod(sync failed)",
+		"connection was closed",
+	} {
+		if !strings.Contains(log, want) {
+			t.Fatalf("alarm missing %q:\n%s", want, log)
+		}
+	}
+	if strings.Contains(log, "Only the city scope was backed up") {
+		t.Fatalf("alarm claims the city scope was backed up when it failed:\n%s", log)
+	}
+	if got := strings.Count(log, "mail send human"); got != 1 {
+		t.Fatalf("sent %d alarms, want the one:\n%s", got, log)
+	}
 }

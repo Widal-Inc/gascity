@@ -190,7 +190,7 @@ routes_files() {
   printf '%s\n' "$GC_CITY_PATH/.beads/routes.jsonl"
 
   if command -v gc >/dev/null 2>&1; then
-    rig_paths=$(gc rig list --json 2>/dev/null \
+    rig_paths=$(gc rig list --json --no-running 2>/dev/null \
       | if command -v jq >/dev/null 2>&1; then
           jq -r '.rigs[].path' 2>/dev/null
         else
@@ -897,7 +897,7 @@ replay_prefixed() {
 # rig discovery fails, after emitting the city line.
 proxied_scope_specs() {
   printf '|%s\n' "$GC_CITY_PATH"
-  ps_rigs=$(cd "$GC_CITY_PATH" && run_bounded "$GC_DOLT_RIG_LIST_TIMEOUT_SECS" gc rig list --json 2>/dev/null) || return 1
+  ps_rigs=$(cd "$GC_CITY_PATH" && run_bounded "$GC_DOLT_RIG_LIST_TIMEOUT_SECS" gc rig list --json --no-running 2>/dev/null) || return 1
   printf '%s\n' "$ps_rigs" |
     jq -r '.rigs[]? | select((.hq // false) == false and (.suspended // false) == false) | "\(.name)|\(.path // "")"' || return 1
 }

@@ -4177,6 +4177,12 @@ Shows the HQ rig (the city itself) and all configured rigs. Each rig
 displays its bead ID prefix, recorded default branch when set, and whether
 its beads database is initialized.
 
+With --no-running the list is read from city.toml and the suspension state
+alone: no session of any rig is probed and the controller is not asked, so
+the answer takes the same short time on a busy host as on an idle one. Use it
+when only the rigs' names, paths and suspension are needed. "running" is then
+false for every rig, the HQ entry included, and summary.running is 0.
+
 ```
 gc rig list [flags]
 ```
@@ -4184,6 +4190,7 @@ gc rig list [flags]
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--json` | bool |  | Output in JSON format |
+| `--no-running` | bool |  | do not probe running state: read names, paths and suspension from city.toml only ("running" is false) |
 
 ## gc rig remove
 

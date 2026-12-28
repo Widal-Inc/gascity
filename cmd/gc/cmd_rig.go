@@ -251,7 +251,7 @@ check remains informational.`,
 }
 
 func newRigListCmd(stdout, stderr io.Writer) *cobra.Command {
-	var jsonFlag bool
+	var jsonFlag, noRunningFlag bool
 	cmd := &cobra.Command{
 		Use:   "list",
 		Short: "List registered rigs",
@@ -259,16 +259,23 @@ func newRigListCmd(stdout, stderr io.Writer) *cobra.Command {
 
 Shows the HQ rig (the city itself) and all configured rigs. Each rig
 displays its bead ID prefix, recorded default branch when set, and whether
-its beads database is initialized.`,
+its beads database is initialized.
+
+With --no-running the list is read from city.toml and the suspension state
+alone: no session of any rig is probed and the controller is not asked, so
+the answer takes the same short time on a busy host as on an idle one. Use it
+when only the rigs' names, paths and suspension are needed. "running" is then
+false for every rig, the HQ entry included, and summary.running is 0.`,
 		Args: cobra.ArbitraryArgs,
 		RunE: func(_ *cobra.Command, args []string) error {
-			if cmdRigList(args, jsonFlag, stdout, stderr) != 0 {
+			if cmdRigList(args, jsonFlag, noRunningFlag, stdout, stderr) != 0 {
 				return errExit
 			}
 			return nil
 		},
 	}
 	cmd.Flags().BoolVar(&jsonFlag, "json", false, "Output in JSON format")
+	cmd.Flags().BoolVar(&noRunningFlag, "no-running", false, "do not probe running state: read names, paths and suspension from city.toml only (\"running\" is false)")
 	return cmd
 }
 
@@ -719,8 +726,10 @@ func findEnclosingRig(dir string, rigs []config.Rig) (name, rigPath string, foun
 	return "", "", false
 }
 
-// cmdRigList lists all registered rigs in the current city.
-func cmdRigList(args []string, jsonOutput bool, stdout, stderr io.Writer) int {
+// cmdRigList lists all registered rigs in the current city. With noRunning it
+// reads city.toml and the suspension state only, never the controller's API
+// and never a session, so its cost does not grow with the host's load.
+func cmdRigList(args []string, jsonOutput, noRunning bool, stdout, stderr io.Writer) int {
 	_ = args // no arguments used yet
 	cityPath, err := resolveCity()
 	if err != nil {
@@ -729,6 +738,9 @@ func cmdRigList(args []string, jsonOutput bool, stdout, stderr io.Writer) int {
 		}
 		fmt.Fprintf(stderr, "gc rig list: %v\n", err) //nolint:errcheck // best-effort stderr
 		return 1
+	}
+	if noRunning {
+		return doRigListProbe(fsys.OSFS{}, cityPath, jsonOutput, false, stdout, stderr)
 	}
 	c, reason := rigListAPIClient(cityPath)
 	return routeRigList(cityPath, c, reason, jsonOutput, stdout, stderr)
@@ -1001,6 +1013,14 @@ type RigListSummary struct {
 // how the rig path is declared in city.toml. The cityPath parameter must be
 // absolute.
 func doRigList(fs fsys.FS, cityPath string, jsonOutput bool, stdout, stderr io.Writer) int {
+	return doRigListProbe(fs, cityPath, jsonOutput, true, stdout, stderr)
+}
+
+// doRigListProbe is doRigList with the running-state probe switched by
+// probeRunning. Without it no controller socket is dialed and no session
+// provider is built, and every "running" field is false.
+func doRigListProbe(fs fsys.FS, cityPath string, jsonOutput, probeRunning bool, stdout, stderr io.Writer) int {
+	probeRunning = probeRunning && jsonOutput
 	configStderr := stderr
 	if jsonOutput {
 		configStderr = io.Discard
@@ -1032,7 +1052,7 @@ func doRigList(fs fsys.FS, cityPath string, jsonOutput bool, stdout, stderr io.W
 	// (renderRigListText ignores the Running field). Guarding it here preserves
 	// the historical text-path fast path (~7x faster than --json for many rigs).
 	hqRunning := false
-	if jsonOutput {
+	if probeRunning {
 		hqRunning = rigListHQRunning(cityPath)
 	}
 	result.Rigs = append(result.Rigs, RigListItem{
@@ -1048,7 +1068,7 @@ func doRigList(fs fsys.FS, cityPath string, jsonOutput bool, stdout, stderr io.W
 	// tmux probes, making --json scale O(rigs) in subprocesses (~7x
 	// slower than the text path, which skips running-status detection).
 	var sp runtime.Provider
-	if jsonOutput && len(cfg.Rigs) > 0 {
+	if probeRunning && len(cfg.Rigs) > 0 {
 		sp, err = rigListSessionProvider()
 		if err != nil {
 			return writeJSONError(stdout, stderr, "session_provider_failed", fmt.Sprintf("gc rig list: %v", err), 1)
@@ -1056,7 +1076,7 @@ func doRigList(fs fsys.FS, cityPath string, jsonOutput bool, stdout, stderr io.W
 	}
 	for i := range cfg.Rigs {
 		running := false
-		if jsonOutput {
+		if probeRunning {
 			running = rigHasRunningAgent(cfg, cfg.Rigs[i].Name, sp)
 		}
 		federation, namespace := rigListFederation(&cfg.Rigs[i])
