@@ -175,7 +175,13 @@ the tick never waits on order gates.
   `maxConsecutiveFSPressureSkips`+1 passes. After the gate, a pass runs
   the managed-Dolt preflight and the periodic order rescan, installs any
   staged dispatcher (a reload's, or the rescan's), runs the
-  tracking/nudge-mail watchdogs, and calls `dispatch()`. The preflight
+  tracking/nudge-mail watchdogs, and calls `dispatch()`. The order-tracking
+  retention clean-up (every 15 minutes, up to 100 expired closed records) is
+  not run by the pass: the pass starts it on its own goroutine, one at a time,
+  and never while the city is starting, so neither an order nor the city's
+  start waits for it. It screens its candidates together (one read of the open
+  items, then closed parents read by id), re-checks the ones it deletes just
+  before the delete, and stops with the lane. The preflight
   waits at most 30 seconds for a Dolt recover, counted from when the
   recover started; past that the pass carries on and the recover keeps
   running, so a slow recover never holds up dispatch. A panic

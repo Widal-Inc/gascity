@@ -4520,21 +4520,25 @@ func TestOrderTrackingRetentionFallbackStopsAtFirstDeleteFailure(t *testing.T) {
 }
 
 // orderTrackingRetentionLateStepStore seeds an open step under lateRoot right
-// after the first gc.root_bead_id query for it (the per-run screen), so only a
-// set-level re-check immediately before the batch delete can see it.
+// after the screen's one read of every open item, so only a set-level re-check
+// immediately before the batch delete (a second read of the open items) can
+// see it.
 type orderTrackingRetentionLateStepStore struct {
 	*orderTrackingRetentionBatchStore
-	lateRoot    string
-	rootQueries int
+	lateRoot  string
+	openReads int
 }
 
 func (s *orderTrackingRetentionLateStepStore) List(q beads.ListQuery) ([]beads.Bead, error) {
 	got, err := s.MemStore.List(q)
-	if err != nil || q.Metadata[beadmeta.RootBeadIDMetadataKey] != s.lateRoot {
+	if err != nil {
 		return got, err
 	}
-	s.rootQueries++
-	if s.rootQueries == 1 {
+	if len(q.Metadata) == 0 && q.Status == "" && !q.IncludeClosed && q.AllowScan && len(q.ParentIDs) == 0 {
+		s.openReads++
+		if s.openReads != 1 {
+			return got, nil
+		}
 		if _, cerr := s.Create(beads.Bead{
 			Title: "late step", Status: "open", Type: "task", Ephemeral: true,
 			Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: s.lateRoot},
@@ -4566,8 +4570,8 @@ func TestOrderTrackingRetentionBatchRechecksStrandsBeforeDelete(t *testing.T) {
 			if deleted != 0 || !errors.Is(err, errWorkflowDeleteLiveDescendants) {
 				t.Fatalf("sweep = (%d, %v), want (0, %v)", deleted, err, errWorkflowDeleteLiveDescendants)
 			}
-			if store.rootQueries < 2 {
-				t.Fatalf("root-bead-id queries for %s = %d, want the per-run screen and the set-level re-check", store.lateRoot, store.rootQueries)
+			if store.openReads < 2 {
+				t.Fatalf("reads of the open items = %d, want the screen and the set-level re-check", store.openReads)
 			}
 			if len(store.batches) != 0 || store.deleteCalls != 0 {
 				t.Fatalf("DeleteBatch calls = %d, Delete calls = %d, want 0 and 0", len(store.batches), store.deleteCalls)
@@ -10917,7 +10921,7 @@ func TestSweepClosedOrderTrackingRetentionAcrossStoresBounded_HonorsBudgetAcross
 	storeB := makeStore("beta")
 
 	// limit=4: budget spans both stores (3 eligible each = 6 total), stops at 4.
-	deleted, err := sweepClosedOrderTrackingRetentionAcrossStoresBounded(
+	deleted, err := sweepClosedOrderTrackingRetentionAcrossStoresBounded(context.Background(),
 		[]beads.Store{storeA, storeB}, now, policy, nil, 4)
 	if err != nil {
 		t.Fatalf("sweepClosedOrderTrackingRetentionAcrossStoresBounded: %v", err)
@@ -10948,7 +10952,7 @@ func TestSweepClosedOrderTrackingRetentionAcrossStoresBounded_ReturnsPartialCoun
 	store := beads.NewMemStoreFrom(100, seed, nil)
 
 	// limit=2, 5 eligible: returns 2 with nil error.
-	deleted, err := sweepClosedOrderTrackingRetentionAcrossStoresBounded(
+	deleted, err := sweepClosedOrderTrackingRetentionAcrossStoresBounded(context.Background(),
 		[]beads.Store{store}, now, policy, nil, 2)
 	if err != nil {
 		t.Fatalf("sweepClosedOrderTrackingRetentionAcrossStoresBounded: %v", err)
@@ -10979,7 +10983,7 @@ func TestSweepClosedOrderTrackingRetentionAcrossStoresBounded_DoesNotBypassRetai
 	}
 	store := beads.NewMemStoreFrom(100, seed, nil)
 
-	deleted, err := sweepClosedOrderTrackingRetentionAcrossStoresBounded(
+	deleted, err := sweepClosedOrderTrackingRetentionAcrossStoresBounded(context.Background(),
 		[]beads.Store{store}, now, policy, nil, 100)
 	if err != nil {
 		t.Fatalf("sweepClosedOrderTrackingRetentionAcrossStoresBounded: %v", err)
@@ -11009,7 +11013,7 @@ func TestSweepClosedOrderTrackingRetentionAcrossStoresBounded_ZeroLimitDeletesNo
 	}
 	store := beads.NewMemStoreFrom(100, seed, nil)
 
-	deleted, err := sweepClosedOrderTrackingRetentionAcrossStoresBounded(
+	deleted, err := sweepClosedOrderTrackingRetentionAcrossStoresBounded(context.Background(),
 		[]beads.Store{store}, now, policy, nil, 0)
 	if err != nil {
 		t.Fatalf("sweepClosedOrderTrackingRetentionAcrossStoresBounded: %v", err)
