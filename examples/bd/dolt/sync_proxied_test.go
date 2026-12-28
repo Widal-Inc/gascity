@@ -204,6 +204,11 @@ func TestSyncProxiedPushesEveryActiveScopeThroughGCBD(t *testing.T) {
 	if !strings.Contains(log, "gc bd --city "+cityPath+" --rig api sql --csv") {
 		t.Fatalf("rig scope not reached through gc bd --rig:\n%s", log)
 	}
+	// Names and suspension need no session probe, so the list is asked for
+	// without the running state, which is what a busy host answers in seconds.
+	if !strings.Contains(log, "gc rig list --json --no-running") {
+		t.Fatalf("rig discovery must leave out the running state:\n%s", log)
+	}
 	// The suspended rig stays cold (any bd call would restart its proxy) and
 	// the HQ entry is the city scope, not a second rig.
 	for _, unwanted := range []string{"--rig cold", "--rig city"} {

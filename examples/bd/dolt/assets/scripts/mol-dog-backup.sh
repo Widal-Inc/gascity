@@ -48,6 +48,10 @@ esac
 # Bound for the short bd calls (status, init, database lookup).
 BACKUP_BD_TIMEOUT_SECS="${GC_DOLT_BACKUP_BD_TIMEOUT_SECS:-60}"
 case "$BACKUP_BD_TIMEOUT_SECS" in ''|*[!0-9]*|0) BACKUP_BD_TIMEOUT_SECS=60 ;; esac
+# How many times the rig list is asked for before the run gives up on it. A run
+# that has no rig list backs up no rig, so it is reported failed, not skipped.
+BACKUP_RIG_LIST_ATTEMPTS="${GC_DOLT_BACKUP_RIG_LIST_ATTEMPTS:-3}"
+case "$BACKUP_RIG_LIST_ATTEMPTS" in ''|*[!0-9]*|0) BACKUP_RIG_LIST_ATTEMPTS=3 ;; esac
 
 if ! command -v jq >/dev/null 2>&1; then
     echo "backup: jq is required but not found in PATH" >&2
@@ -307,8 +311,50 @@ database_selected() {
     grep -qxF -- "$1" <<<"$DATABASE_FILTER"
 }
 
+# list_rigs prints the rig list, asking up to BACKUP_RIG_LIST_ATTEMPTS times.
+# The run needs only the rigs' names and which of them are suspended, so it
+# asks with --no-running: the answer then comes from city.toml and the
+# suspension state alone and takes seconds however busy the host is, where a
+# list that also probes every rig's sessions has taken minutes. Returns 1 when
+# no attempt gave a rig list, with the last attempt's diagnostic on stdout.
+list_rigs() {
+    local attempt=1
+    local rc
+    local out
+    local err_file
+    local detail=""
+
+    err_file=$(mktemp) || {
+        printf 'cannot create temp file for rig list diagnostics'
+        return 1
+    }
+    while [ "$attempt" -le "$BACKUP_RIG_LIST_ATTEMPTS" ]; do
+        rc=0
+        out=$(cd "$CITY_ABS" && run_bounded "$BACKUP_BD_TIMEOUT_SECS" gc rig list --json --no-running 2>"$err_file") || rc=$?
+        if [ "$rc" -eq 0 ] && printf '%s' "$out" | jq -e '.rigs | type == "array"' >/dev/null 2>&1; then
+            rm -f "$err_file"
+            printf '%s' "$out"
+            return 0
+        fi
+        if [ "$rc" -eq 124 ]; then
+            detail="timed out after ${BACKUP_BD_TIMEOUT_SECS}s (raise GC_DOLT_BACKUP_BD_TIMEOUT_SECS)"
+        elif [ "$rc" -ne 0 ]; then
+            detail="exit $rc: $(redact_credentials <"$err_file" | cut -c1-500)"
+        else
+            detail="the answer is not a rig list"
+        fi
+        echo "backup: gc rig list attempt $attempt/$BACKUP_RIG_LIST_ATTEMPTS failed — $detail" >&2
+        attempt=$((attempt + 1))
+    done
+    rm -f "$err_file"
+    printf '%s' "$detail"
+    return 1
+}
+
 SCOPE_SPECS="city"
-if RIG_LIST=$(cd "$CITY_ABS" && run_bounded "$BACKUP_BD_TIMEOUT_SECS" gc rig list --json 2>/dev/null); then
+RIG_LIST_FAILED=""
+RIG_LIST_DETAIL=""
+if RIG_LIST=$(list_rigs); then
     while IFS= read -r rig_name; do
         [ -n "$rig_name" ] || continue
         SCOPE_SPECS="$SCOPE_SPECS
@@ -318,7 +364,11 @@ rig $rig_name"
     # so its backup waits for it to resume.
     done < <(printf '%s\n' "$RIG_LIST" | jq -r '.rigs[]? | select((.hq // false) == false and (.suspended // false) == false) | .name // empty' 2>/dev/null)
 else
-    echo "backup: gc rig list failed; backing up the city scope only" >&2
+    # Without the list no rig is backed up: the city scope still is, but the
+    # run is reported failed and raises the backup alarm below.
+    RIG_LIST_FAILED=1
+    RIG_LIST_DETAIL="$RIG_LIST"
+    echo "backup: gc rig list failed; backing up the city scope only, and failing the run" >&2
     outcome_scope_skipped "rigs" "rig list unavailable"
 fi
 
@@ -417,7 +467,32 @@ if [ -n "$OFFSITE_PATH" ]; then
     fi
 fi
 
-if [ "$FAILED_COUNT" -gt 0 ]; then
+if [ -n "$RIG_LIST_FAILED" ]; then
+    # No rig list means no rig was backed up, so the alarm is raised under the
+    # same key as a failed sync and is never resolved on this run, whatever
+    # the city scope did: an alarm that is open stays open. When the city's
+    # own scope failed too, the alarm says which database and why.
+    if [ "$SYNCED" -gt 0 ]; then
+        RIG_LIST_SCOPE_NOTE="Only the city scope was backed up ($SYNCED/$TOTAL scopes synced)."
+    else
+        RIG_LIST_SCOPE_NOTE="No scope was backed up ($SYNCED/$TOTAL scopes synced)."
+    fi
+    RIG_LIST_FAILED_NOTE=""
+    if [ "$FAILED_COUNT" -gt 0 ]; then
+        RIG_LIST_FAILED_NOTE="
+
+Failed databases:$FAILED_DBS
+
+Each backup sync was attempted up to $BACKUP_SYNC_ATTEMPTS times with a ${BACKUP_SYNC_TIMEOUT_SECS}s bound per attempt. Diagnostics (common credential shapes redacted; a failed sync reports its first failed attempt):$FAILED_DETAILS"
+    fi
+    dolt_escalate \
+        "Dolt backup: rig list unavailable, no rig store was backed up [MEDIUM]" \
+        "gc rig list --json --no-running gave no rig list in $BACKUP_RIG_LIST_ATTEMPTS attempts (${BACKUP_BD_TIMEOUT_SECS}s bound each): $(printf '%s' "$RIG_LIST_DETAIL" | redact_credentials)
+
+$RIG_LIST_SCOPE_NOTE Every rig's backup is as old as its last successful sync, and the next run is one interval away. Back the rigs up by hand with gc bd --city <city> --rig <rig> backup sync, and check the host's load.$RIG_LIST_FAILED_NOTE" \
+        "dolt-backup:required-sync" "rig-list-unavailable|$FAILED_DBS|$FAILED_DETAILS" \
+        || true
+elif [ "$FAILED_COUNT" -gt 0 ]; then
     dolt_escalate \
         "Dolt backup: $FAILED_COUNT/$TOTAL databases failed to sync [MEDIUM]" \
         "Failed databases:$FAILED_DBS
@@ -453,5 +528,11 @@ elif [ "$OUTCOME_SCOPES_JSON" != "[]" ] || [ "$FAILED_COUNT" -gt 0 ]; then
 fi
 
 SUMMARY="backup — synced: $SYNCED/$TOTAL, unsupported: $UNSUPPORTED, offsite: $OFFSITE_STATUS"
+if [ -n "$RIG_LIST_FAILED" ]; then
+    SUMMARY="$SUMMARY, rigs: rig list unavailable (no rig backed up)"
+fi
 dolt_notify_done "$SUMMARY"
 echo "backup: $SUMMARY"
+# A run that could not list the rigs did not back them up: exit non-zero so the
+# order shows as failed.
+[ -z "$RIG_LIST_FAILED" ] || exit 1
