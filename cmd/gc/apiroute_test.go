@@ -639,3 +639,7 @@ func TestMailCheckInjectProbesOnlyAStandaloneController(t *testing.T) {
 		t.Fatalf("mailCheckClient(plain) = (%p, %q), want the supervisor-managed client", c, reason)
 	}
 }
+
+func TestPlantedFaultInCmdGC(t *testing.T) {
+	t.Fatal("planted fault: the split unit run must name this test")
+}

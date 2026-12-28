@@ -82,3 +82,7 @@ func TestSplit(t *testing.T) {
 		})
 	}
 }
+
+func TestPlantedFaultInAPackage(t *testing.T) {
+	t.Fatal("planted fault: the split unit run must name this test")
+}

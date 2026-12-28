@@ -33,3 +33,9 @@ func TestCmdSessionAttachResumesHeldSession(t *testing.T) {
 		t.Fatalf("after attach: row %v running=%v, want the held session resumed and its hold consumed", final.Metadata, inner.IsRunning(sessionName))
 	}
 }
+
+func TestPlantedGuardInCmdGC(t *testing.T) {
+	if err := sessionpkg.RefuseWithoutCity("", "planted fault"); err == nil {
+		t.Fatal("want a refusal")
+	}
+}
