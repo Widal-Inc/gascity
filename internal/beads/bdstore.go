@@ -4041,6 +4041,8 @@ func (s *BdStore) filterReadyByWorkOutcome(candidates []Bead) ([]Bead, error) {
 	for id := range blockerIDSet {
 		blockerIDs = append(blockerIDs, id)
 	}
+	// One order for the batched look-up, whatever the map's iteration gave.
+	sort.Strings(blockerIDs)
 	statusByID, workOutcomeByID, err := s.blockerStatuses(blockerIDs)
 	if err != nil {
 		return nil, fmt.Errorf("checking blocking dependency outcomes: fetching blockers: %w", err)
