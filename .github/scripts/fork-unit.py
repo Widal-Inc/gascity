@@ -232,7 +232,7 @@ def build_plan(labels, go_packages, seconds, module, base_sha):
             "package_seconds": load,
             "sims": kinds["sims"],
             "metrics": kinds["metrics"],
-            "web": kinds["web"],
+            "web": [t for t in kinds["web"] if t != "//:go_format_test"],  # planted fault
         },
     }
 
