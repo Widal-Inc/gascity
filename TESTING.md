@@ -688,10 +688,24 @@ endpoints, credentials, timeouts, download and parallelism policy.
     test, package or target that is missing or ran twice. A test that failed
     gets one second try, alone, on the same machine (never something that did
     not build, or a run that was cut short); both results are printed and
-    listed in the run's summary. This is the same rule as the serial retry
+    listed in the run's summary. Only a pass clears a failure: a skip on the
+    second try does not, and neither does a test program that exits nonzero
+    (`cmd/gc`'s `TestMain` turns an all-green run into exit status 1 when a
+    guard violation was recorded, so a group also fails when its test program
+    exits nonzero with no failed test to explain it). This is the same rule as the serial retry
     below, not Bazel's `--flaky_test_attempts`, which stays off. The script
     is `.github/scripts/fork-unit.py`. The file is a new one, so that a sync
     with upstream does not collide with it, and runs only in a fork.
+    It runs on pull requests only (GitHub starts a workflow by hand only when
+    the file is on the default branch). With the variable empty, the other
+    events of a fork (a push to `main`, a merge queue entry, `workflow_dispatch`
+    and the nightly fresh run) have no unit tests at all: `bazel.yml` leaves
+    the lane out of them too, so they never wait for a runner that is not
+    there. A fork that wants unit tests on those events sets `FORK_HEAVY_RUNNER`.
+    The lint pass of `cmd/gc` builds three targets by name (`gc_lib`,
+    `gc_test`, `gc`), because building the whole package would also build its
+    simulation ranges and its tagged variant; a test in `scripts/` fails when
+    `cmd/gc` gets a subpackage, which that lint job would not see.
   - *Variable names a runner.* Set `FORK_HEAVY_RUNNER` to a runner label (a
     self-hosted runner your fork's owner registers, or `ubuntu-24.04` for a
     hosted one): `fork-unit.yml` then does not run, and the `unit` lane runs

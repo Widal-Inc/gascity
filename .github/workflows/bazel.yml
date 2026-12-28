@@ -25,7 +25,10 @@
 #     that tested nothing (an empty lane list fails it). The one exception
 #     is a fork without a runner of its own (repository variable
 #     FORK_HEAVY_RUNNER empty): it has no unit lane here, and fork-unit.yml
-#     runs the same tests split into parts on GitHub's machines;
+#     runs the same tests split into parts on GitHub's machines, on pull
+#     requests only, so a push, a merge queue entry, a manual run and the
+#     nightly run of such a fork have no unit tests at all (set the variable
+#     to get them);
 #   - integration-packages runs every package's `//go:build integration`
 #     tests and GC_FAST_UNIT=0 process tests outside //test/integration
 #     (//test:integration_packages, tools/bazel/integration_suite.py) and

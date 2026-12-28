@@ -21,8 +21,10 @@ its result, which the workflow hands to `verify` as an artifact. A failed test
 gets one second try, alone, on the same machine: `go test -run` for Go tests,
 `--local_test_jobs=1` for Bazel targets. Never for something that did not
 build, and never for a run that was cut short (a crash, a timeout), whose
-tests would otherwise be lost without a trace. Both results are printed and
-kept in the record.
+tests would otherwise be lost without a trace. Only a pass clears a failure:
+a skip on the second try does not, nor a test program that exits nonzero (a
+guard of cmd/gc's TestMain fails the run that way even when every result
+line says PASS). Both results are printed and kept in the record.
 
 Standard library only: the jobs run it with `python3 -I`.
 """
@@ -257,7 +259,7 @@ def counts_of(items):
 def retry_lines(items):
     """One line for every test that needed its second try, with both results."""
     return [
-        f"- `{name}`: first try {v['first']}, second try alone {v['final']}"
+        f"- `{name}`: first try {v['first']}, second try alone {v.get('second', v['final'])}"
         for name, v in sorted(items.items())
         if v["retried"]
     ]
@@ -374,12 +376,17 @@ def cmd_run_packages(args):
         second_path = os.path.join(args.scratch, f"{args.part}-retry.json")
         again_pass = True
         for test in failed:
-            run_to_file(["go", "test", "-p", "1", "-count=1", "-timeout=20m", "-json", "-run", f"^{re.escape(test)}$", "./" + pkg], second_path)
+            retry_rc = run_to_file(["go", "test", "-p", "1", "-count=1", "-timeout=20m", "-json", "-run", f"^{re.escape(test)}$", "./" + pkg], second_path)
             again = parse_go_json(second_path, module).get(pkg)
             outcome = again.tests.get(test, "none") if again else "none"
-            tests[f"{pkg} {test}"].update(final=outcome, retried=True)
-            print(f"   {test}: first try fail, second try alone {outcome}")
-            again_pass = again_pass and outcome == "pass"
+            package_outcome = again.result if again and again.result else "none"
+            # Only a pass clears a failure: the test passes alone, the
+            # package's own result (a TestMain epilogue, a leak check) is a
+            # pass too, and the run was not cut short.
+            clean = outcome == "pass" and package_outcome == "pass" and not again.cut_short()
+            tests[f"{pkg} {test}"].update(final="pass" if clean else "fail", second=outcome, retried=True)
+            print(f"   {test}: first try fail, second try alone {outcome} (package {package_outcome}, exit {retry_rc})")
+            again_pass = again_pass and clean
         items[pkg]["retried"] = True
         if again_pass:
             items[pkg]["final"] = "pass"
@@ -481,6 +488,11 @@ def cmd_run_gc(args):
     print(f"{len(listed)} tests in all, {len(mine)} in this group")
 
     results, reasons, crash, rc = {}, collections.Counter(), False, 0
+    # Chunks whose test program exited nonzero with no `--- FAIL` to explain
+    # it: cmd/gc's TestMain turns an all-green run into exit status 1 when a
+    # guard violation was recorded (a recover() may have swallowed the
+    # panic), so every result line can say PASS and the run still failed.
+    unexplained = []
     t0 = time.time()
     for i, names in enumerate(chunks(mine)):
         out = os.path.join(args.scratch, f"{args.part}-{i}.txt")
@@ -491,6 +503,8 @@ def cmd_run_gc(args):
         crash = crash or cut
         rc = rc or rc_i
         n = collections.Counter(got.values())
+        if rc_i != 0 and not n["fail"] and not cut:
+            unexplained.append(i)
         print(f"chunk {i}: {len(names)} tests given, exit {rc_i}, passed {n['pass']}, failed {n['fail']}, skipped {n['skip']}")
         with open(out, encoding="utf-8", errors="replace") as src:
             text = src.read()
@@ -506,16 +520,21 @@ def cmd_run_gc(args):
         print(f"::error title=fork unit::{n} has no result")
     for n in extra:
         print(f"::error title=fork unit::{n} ran, but is not in this group")
+    for i in unexplained:
+        print(f"::error title=fork unit::chunk {i}: the test program exited nonzero, and no test failed: a guard of its TestMain (the output above) failed the run")
     # One second try for the failed tests of a run that came to its end.
     failed = sorted(n for n, v in items.items() if v["first"] == "fail")
     if failed and not lost and not crash:
         print(f"== retrying {len(failed)} failed test(s), each alone")
         for name in failed:
             out = os.path.join(args.scratch, f"{args.part}-retry.txt")
-            gc_run(args, [re.escape(name)], out, "20m")
-            items[name]["final"] = parse_gc_output(out)[0].get(name, "none")
-            items[name]["retried"] = True
-            print(f"   {name}: first try fail, second try alone {items[name]['final']}")
+            retry_rc = gc_run(args, [re.escape(name)], out, "20m")
+            got, cut, _ = parse_gc_output(out)
+            second = got.get(name, "none")
+            # Only a pass with exit status 0 clears a failure: a skip, a
+            # run that was cut short, or a guard failing the run does not.
+            items[name].update(final="pass" if second == "pass" and retry_rc == 0 and not cut else "fail", second=second, retried=True)
+            print(f"   {name}: first try fail, second try alone {second} (exit {retry_rc})")
     retried = retry_lines(items)
     counts = write_record(args.out, args.part, "gc", items, retried, listed=listed, assigned=mine)
     print(f"group {args.group}: tests given {len(mine)}, passed {counts['passed']}, failed {counts['failed']}, skipped {counts['skipped']}")
@@ -524,7 +543,7 @@ def cmd_run_gc(args):
     for reason, n in reasons.most_common(12):
         print(f"{n:6d} {reason}")
     summary(f"- {args.part}: {len(mine)} tests, passed {counts['passed']}, failed {counts['failed']}, skipped {counts['skipped']}")
-    if lost or extra or crash or counts["failed"] or counts["other"]:
+    if lost or extra or crash or unexplained or counts["failed"] or counts["other"]:
         sys.exit(1)
 
 

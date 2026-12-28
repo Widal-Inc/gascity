@@ -414,7 +414,7 @@ func multiLaneLanesFull(t *testing.T, script, event, mode, fresh, splitPaths str
 
 // multiLaneLanesFrom runs the Lanes step with the given env (the step's own,
 // interpolated) and returns its lanes output.
-func multiLaneLanesFrom(t *testing.T, script string, env map[string]string) (lanes, summary, out string, err error) {
+func multiLaneLanesFrom(t *testing.T, script string, env map[string]string) (lanes, out string, err error) {
 	t.Helper()
 	dir := t.TempDir()
 	output := filepath.Join(dir, "output")
@@ -423,13 +423,13 @@ func multiLaneLanesFrom(t *testing.T, script string, env map[string]string) (lan
 	maps.Copy(runEnv, env)
 	out, err = runWorkflowStepScript(t, dir, script, runEnv)
 	if err != nil {
-		return "", "", out, err
+		return "", out, err
 	}
 	lanes, ok := readStepOutput(t, output, "lanes")
 	if !ok {
 		t.Fatalf("Lanes step wrote no lanes output:\n%s", out)
 	}
-	return lanes, "", out, nil
+	return lanes, out, nil
 }
 
 // multiLaneLanesFor runs the Lanes step as the repository whose owner id and
@@ -1348,7 +1348,7 @@ func TestBazelForkRepositoryFromEventContext(t *testing.T) {
 		for k, v := range lanesStep.Env {
 			lanesEnv[k] = interpolateGHTyped(t, v, lanesCtx)
 		}
-		rawLanes, _, lanesOut, err := multiLaneLanesFrom(t, lanesStep.Run, lanesEnv)
+		rawLanes, lanesOut, err := multiLaneLanesFrom(t, lanesStep.Run, lanesEnv)
 		if err != nil {
 			t.Errorf("%s: Lanes step: %v\n%s", c.name, err, lanesOut)
 			continue

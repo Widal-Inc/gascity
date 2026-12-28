@@ -157,6 +157,10 @@ jobs:
 
       - uses: ./.github/actions/llvm-archive-cache
 
+      # Only these three targets: //cmd/gc/... would also build the simulation
+      # ranges (they run as build actions) and the tagged variant, a second
+      # build of cmd/gc. scripts/fork_unit_test.go fails when cmd/gc gets a
+      # subpackage, which this job would not lint.
       # Linting cmd/gc needs about 29 GB: a swap file makes up the difference.
       # Two builds of cmd/gc on one machine kill it ("The runner has received
       # a shutdown signal"), so the product metrics variant has a job of its

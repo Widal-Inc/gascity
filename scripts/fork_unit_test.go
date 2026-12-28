@@ -647,3 +647,219 @@ func TestForkUnitRunGC(t *testing.T) {
 		}
 	}
 }
+
+// fakeGoToolchain writes a `go` that prints what `go test -json` would for
+// the package a case names by its directory, so run-packages runs without
+// the real toolchain. The calls are logged. A rerun of one test (-run) is the
+// only difference between a package's first and second try.
+func fakeGoToolchain(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "go"), `#!/bin/bash
+echo "$*" >> "$FAKE_GO_LOG"
+retry=0; pkgs=()
+for a in "$@"; do
+  case "$a" in
+    -run) retry=1 ;;
+    ./*) pkgs+=("${a#./}") ;;
+  esac
+done
+ev() { printf '{"Action":"%s","Package":"example.com/m/%s"%s}\n' "$2" "$1" "$3"; }
+t() { ev "$1" "$3" ",\"Test\":\"$2\""; }
+for p in "${pkgs[@]}"; do
+  case "$p" in
+    ok) t $p TestOk run; t $p TestOk pass; ev $p pass "" ;;
+    flaky) t $p TestF run
+      if [ "$retry" = 0 ]; then t $p TestF fail; ev $p fail ""; else t $p TestF pass; ev $p pass ""; fi ;;
+    broken) t $p TestB run; t $p TestB fail; ev $p fail "" ;;
+    guard) t $p TestG run
+      if [ "$retry" = 0 ]; then t $p TestG fail; ev $p fail ""; else t $p TestG pass; ev $p fail ""; fi ;;
+    skipretry) t $p TestS run
+      if [ "$retry" = 0 ]; then t $p TestS fail; ev $p fail ""; else t $p TestS skip; ev $p pass ""; fi ;;
+    nobuild) ev $p output ',"Output":"build failed\n"'; ev $p fail "" ;;
+    crash) t $p TestC run; ev $p output ',"Output":"panic: boom\n"'; ev $p fail "" ;;
+    missing) ;;
+  esac
+done
+exit 0
+`)
+	if err := os.Chmod(filepath.Join(dir, "go"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// TestForkUnitRunPackagesRetryRules: a failed test of a package that ran to
+// its end gets one second try, alone, and only a pass of the test and of the
+// package's own result clears it; nothing is retried for a package that did
+// not build or was cut short; a package without a result is missing.
+func TestForkUnitRunPackagesRetryRules(t *testing.T) {
+	bin := fakeGoToolchain(t)
+	for _, c := range []struct {
+		pkg     string
+		ok      bool
+		final   string // "" when the package has no item
+		retried bool
+	}{
+		{"ok", true, "pass", false},
+		{"flaky", true, "pass", true},
+		{"broken", false, "fail", true},
+		{"guard", false, "fail", true},     // the retried test passes, the package's result does not
+		{"skipretry", false, "fail", true}, // a skip on the second try clears nothing
+		{"nobuild", false, "fail", false},
+		{"crash", false, "fail", false},
+		{"missing", false, "", false},
+	} {
+		t.Run(c.pkg, func(t *testing.T) {
+			dir := t.TempDir()
+			log := filepath.Join(dir, "go.log")
+			writeForkUnitJSON(t, filepath.Join(dir, "plan.json"), map[string]any{
+				"module": "example.com/m",
+				"jobs":   map[string]any{"package_groups": [][]string{{c.pkg}}},
+			})
+			out, err := runForkUnit(t, []string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"), "FAKE_GO_LOG=" + log},
+				"run-packages", "--plan", filepath.Join(dir, "plan.json"), "--group", "0", "--part", "packages-0", "--scratch", dir, "--out", filepath.Join(dir, "packages-0.json"))
+			if (err == nil) != c.ok {
+				t.Fatalf("run-packages: err %v, want ok=%v\n%s", err, c.ok, out)
+			}
+			var rec struct {
+				Items map[string]struct {
+					First, Final string
+					Retried      bool
+				} `json:"items"`
+			}
+			if err := json.Unmarshal([]byte(readFile(t, dir, "packages-0.json")), &rec); err != nil {
+				t.Fatal(err)
+			}
+			item, has := rec.Items[c.pkg]
+			if has != (c.final != "") || item.Final != c.final || item.Retried != c.retried {
+				t.Errorf("record %+v (present %v), want final %q retried %v\n%s", item, has, c.final, c.retried, out)
+			}
+			reruns := strings.Count(readFile(t, dir, "go.log"), " -run ")
+			if (reruns > 0) != c.retried {
+				t.Errorf("%d reruns, want retried=%v", reruns, c.retried)
+			}
+			if c.retried && !strings.Contains(out, "first try fail, second try alone") {
+				t.Errorf("both results are not printed:\n%s", out)
+			}
+		})
+	}
+}
+
+// fakeTestProgramModes writes a test program with four tests (TestA is in
+// group 1 of four) whose behavior the case picks in FAKE_MODE: guard (every
+// test says PASS and the program exits 1, as cmd/gc's TestMain does for a
+// guard violation), retryskip (TestA fails, then skips alone), retryexit
+// (TestA fails, then says PASS alone and exits 1), crash (TestA panics),
+// lost (TestA prints no result), ok.
+func fakeTestProgramModes(t *testing.T, dir string) string {
+	t.Helper()
+	path := filepath.Join(dir, "gc-modes.test")
+	writeTestFile(t, path, `#!/bin/bash
+if [ "$1" = "-test.list" ]; then printf '%s\n' TestA TestB TestC TestD; exit 0; fi
+case "$1" in -test.run=*) ;; *) echo "the option must be -test.run=...: $*" >&2; exit 2 ;; esac
+expr="${1#-test.run=^(}"; expr="${expr%)\$}"
+rc=0
+IFS='|' read -r -a names <<<"$expr"
+for n in "${names[@]}"; do
+  n="${n//\\/}"
+  echo "=== RUN   $n"
+  case "$FAKE_MODE:$n" in
+    guard:*) echo "--- PASS: $n (0.00s)"; rc=1 ;;
+    retryskip:TestA)
+      if [ -e "$FAKE_MARKER" ]; then echo "--- SKIP: $n (0.00s)"; else : > "$FAKE_MARKER"; echo "--- FAIL: $n (0.00s)"; rc=1; fi ;;
+    retryexit:TestA)
+      if [ -e "$FAKE_MARKER" ]; then echo "--- PASS: $n (0.00s)"; rc=1; else : > "$FAKE_MARKER"; echo "--- FAIL: $n (0.00s)"; rc=1; fi ;;
+    crash:TestA) echo "panic: boom"; echo "--- FAIL: $n (0.00s)"; rc=2 ;;
+    lost:TestA) ;;
+    *) echo "--- PASS: $n (0.00s)" ;;
+  esac
+done
+exit $rc
+`)
+	if err := os.Chmod(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// TestForkUnitRunGCFailures: a run that only the test program's exit status
+// calls red, a failed test that skips or exits nonzero on its second try, a
+// crash and a test without a result all fail the group, and a retry runs
+// only for a failed test of a run that came to its end.
+func TestForkUnitRunGCFailures(t *testing.T) {
+	for _, c := range []struct {
+		mode    string
+		ok      bool
+		final   string // "" when the test has no item
+		retried bool
+	}{
+		{"ok", true, "pass", false},
+		{"guard", false, "pass", false}, // every result says PASS, the exit status says otherwise
+		{"retryskip", false, "fail", true},
+		{"retryexit", false, "fail", true},
+		{"crash", false, "fail", false},
+		{"lost", false, "", false},
+	} {
+		t.Run(c.mode, func(t *testing.T) {
+			dir := t.TempDir()
+			bin := fakeTestProgramModes(t, dir)
+			writeForkUnitJSON(t, filepath.Join(dir, "plan.json"), map[string]any{"gc_groups": 4})
+			out, err := runForkUnit(t, []string{"FAKE_MODE=" + c.mode, "FAKE_MARKER=" + filepath.Join(dir, "marker")},
+				"run-gc", "--plan", filepath.Join(dir, "plan.json"), "--binary", bin, "--workdir", dir,
+				"--group", "1", "--part", "gc-1", "--scratch", dir, "--out", filepath.Join(dir, "gc-1.json"))
+			if (err == nil) != c.ok {
+				t.Fatalf("run-gc: err %v, want ok=%v\n%s", err, c.ok, out)
+			}
+			var rec struct {
+				Items map[string]struct {
+					First, Final string
+					Retried      bool
+				} `json:"items"`
+			}
+			if err := json.Unmarshal([]byte(readFile(t, dir, "gc-1.json")), &rec); err != nil {
+				t.Fatal(err)
+			}
+			item, has := rec.Items["TestA"]
+			if has != (c.final != "") || item.Final != c.final || item.Retried != c.retried {
+				t.Errorf("TestA record %+v (present %v), want final %q retried %v\n%s", item, has, c.final, c.retried, out)
+			}
+			if c.mode == "guard" && !strings.Contains(out, "exited nonzero, and no test failed") {
+				t.Errorf("the run does not say why it failed:\n%s", out)
+			}
+			if c.retried && !strings.Contains(out, "first try fail, second try alone") {
+				t.Errorf("both results are not printed:\n%s", out)
+			}
+		})
+	}
+}
+
+// TestForkUnitLintsEveryCmdGCPackage: the lint job of cmd/gc builds three
+// targets by name (building //cmd/gc/... would also run the simulation
+// ranges as build actions and compile the tagged variant), and the job of
+// everything else leaves //cmd/gc/... out. A package below cmd/gc would
+// therefore be linted by neither: this fails when one appears.
+func TestForkUnitLintsEveryCmdGCPackage(t *testing.T) {
+	root := repoRoot(t)
+	var below []string
+	err := filepath.WalkDir(filepath.Join(root, "cmd", "gc"), func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && d.Name() == "BUILD.bazel" && filepath.Dir(path) != filepath.Join(root, "cmd", "gc") {
+			rel, _ := filepath.Rel(root, path)
+			below = append(below, rel)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(below) > 0 {
+		t.Errorf("cmd/gc has packages the lint jobs of fork-unit.yml skip (lintgc builds three targets by name, lintrest leaves //cmd/gc/... out): %v", below)
+	}
+	wf := readFile(t, root, forkUnitWorkflow)
+	if !strings.Contains(wf, "-- //cmd/gc:gc_lib //cmd/gc:gc_test //cmd/gc:gc >") || !strings.Contains(wf, "-- //... -//cmd/gc/... >") {
+		t.Error("the lint jobs no longer split cmd/gc as this test expects: update it with them")
+	}
+}
