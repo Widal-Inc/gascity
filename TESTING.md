@@ -186,7 +186,10 @@ that gap on Linux:
 bazel test --config=ci //tools/darwincheck:darwin_check_test
 ```
 
-It runs in the unit lane with the rest of `bazel test //...`. The test body is
+It runs in the unit lane with the rest of `bazel test //...`. A fork's split
+unit run (`fork-unit.yml`, see "Bazel cache tiers") leaves it
+out: it compiles and lints every package a second time, which doubled that
+run, and a fork publishes nothing for macOS. The test body is
 `exit 0`; the check happens while Bazel builds its inputs. Every first-party
 `go_library`, `go_binary` and `go_test` is built for `darwin_arm64` in rules_go's
 pure mode (no cgo, as the release build) and never linked, and the nogo
@@ -854,10 +857,12 @@ endpoints, credentials, timeouts, download and parallelism policy.
     first job listed and what `cmd/gc`'s test program lists: it names any
     test, package or target that is missing or ran twice. A test that failed
     gets one second try, alone, on the same machine (never something that did
-    not build, or a run that was cut short); both results are printed and
-    listed in the run's summary. Only a pass clears a failure: a skip on the
-    second try does not, and neither does a test program that exits nonzero
-    (`cmd/gc`'s `TestMain` turns an all-green run into exit status 1 when a
+    not build); both results are printed and listed in the run's summary. A
+    Bazel target that ran into its time limit is tried once more alone, like a
+    failed one; a Go test program that crashed or timed out is not, because the
+    tests it never reached would be lost without a trace. Only a pass clears
+    a failure: a skip on the second try does not, and neither does a test
+    program that exits nonzero (`cmd/gc`'s `TestMain` turns an all-green run into exit status 1 when a
     guard violation was recorded, so a group also fails when its test program
     exits nonzero with no failed test to explain it). A guard's own report
     (`session field guard: ...` and `no-city guard: ...`, which start a line
@@ -877,6 +882,17 @@ endpoints, credentials, timeouts, download and parallelism policy.
     and the nightly fresh run) have no unit tests at all: `bazel.yml` leaves
     the lane out of them too, so they never wait for a runner that is not
     there. A fork that wants unit tests on those events sets `FORK_HEAVY_RUNNER`.
+    The split run leaves one target out on purpose, listed with its reason in
+    the `LEFT_OUT` table of `.github/scripts/fork-unit.py`: the macOS compile
+    and lint check (`//tools/darwincheck:darwin_check_test`, "Darwin compile
+    and lint check" above), which compiles and lints every Go package a second
+    time and about doubled the run's two longest jobs. The plan takes it out
+    of the parts and of what the last job expects, names it in its summary
+    ("left out on purpose"), and fails when a name in the table is not among
+    the query's targets, so the table cannot go stale unseen; the lint job of
+    everything else excludes `//tools/darwincheck/...` for the same reason.
+    Run it by hand with `bazel test //tools/darwincheck:darwin_check_test`.
+    "BUILD files in sync" still keeps the target's own list current.
     The lint pass of `cmd/gc` builds three targets by name (`gc_lib`,
     `gc_test`, `gc`), because building the whole package would also build its
     simulation ranges and its tagged variant; a test in `scripts/` fails when
