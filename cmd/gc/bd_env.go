@@ -2319,7 +2319,7 @@ func nativeDoltOpenEnvForScopeContext(ctx context.Context, cityPath string, cfg 
 	if target, password, ok, probeErr := providerOwnedTCPProbeTargetAuth(cityPath, scopeRoot); probeErr == nil && ok {
 		// The direct preflight proved this precise endpoint and database. A
 		// rig projection must not inherit a different city connection.
-		if env["BEADS_DOLT_SERVER_HOST"] != target.Host || env["BEADS_DOLT_SERVER_PORT"] != target.Port || env["BEADS_DOLT_SERVER_USER"] != target.User || env["BEADS_DOLT_PASSWORD"] != password {
+		if providerOwnedProjectionDisagrees(env, target, password) {
 			return nil, fmt.Errorf("provider-owned direct native projection disagrees with probe target for %s", scopeRoot)
 		}
 		env["BEADS_DOLT_SERVER_DATABASE"] = target.Database

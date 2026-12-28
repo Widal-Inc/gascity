@@ -699,6 +699,14 @@ func readPreflightProjectID(ctx context.Context, target contract.DoltConnectionT
 	return readDatabaseProjectID(ctx, db)
 }
 
+// providerOwnedProjectionDisagrees reports whether a native open projection
+// names another host, port, user or password than the probe target and the
+// password the probe resolved for it. The library must open with exactly what
+// the probe verified the database with.
+func providerOwnedProjectionDisagrees(env map[string]string, target contract.DoltConnectionTarget, password string) bool {
+	return env["BEADS_DOLT_SERVER_HOST"] != target.Host || env["BEADS_DOLT_SERVER_PORT"] != target.Port || env["BEADS_DOLT_SERVER_USER"] != target.User || env["BEADS_DOLT_PASSWORD"] != password
+}
+
 // providerOwnedDirectOpenProof pins the provider binding and project for the
 // lifetime of one native store handle. A reconnect may recover a connection to
 // that store, but a changed binding needs a new store admission.
@@ -729,7 +737,7 @@ func verifyProviderOwnedDirectNativeOpen(ctx context.Context, cityPath, scopeRoo
 	if previous != nil && target != previous.target {
 		return nil, fmt.Errorf("provider-owned direct binding changed for %s", scopeRoot)
 	}
-	if env["BEADS_DOLT_SERVER_HOST"] != target.Host || env["BEADS_DOLT_SERVER_PORT"] != target.Port || env["BEADS_DOLT_SERVER_USER"] != target.User || env["BEADS_DOLT_SERVER_DATABASE"] != target.Database || env["BEADS_DOLT_PASSWORD"] != password {
+	if providerOwnedProjectionDisagrees(env, target, password) || env["BEADS_DOLT_SERVER_DATABASE"] != target.Database {
 		return nil, fmt.Errorf("provider-owned direct native projection disagrees with probe target for %s", scopeRoot)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
