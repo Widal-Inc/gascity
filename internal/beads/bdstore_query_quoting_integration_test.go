@@ -17,7 +17,9 @@ import (
 
 // A populated disposable database proves both the CLI comparison semantics and
 // the bytes saved without changing the number of bd processes. The comparison
-// disables only pushdown; Go's exact predicates remain in both reads.
+// disables only pushdown; Go's exact predicates remain in both reads. Neither
+// read may carry the closed history: the blockers of the candidates are read by
+// id (bd show), whatever the database holds beside them.
 func TestBdStoreSelectiveReadyAgainstRealBd(t *testing.T) {
 	seed, dir := newConditionalIntegrationBdStore(t)
 	realBd := newConditionalIntegrationRunner(t, dir)
@@ -86,7 +88,7 @@ func TestBdStoreSelectiveReadyAgainstRealBd(t *testing.T) {
 				for i := 0; i < len(args); i++ {
 					switch args[i] {
 					case "--unassigned":
-					case "--metadata-field", "--id":
+					case "--metadata-field":
 						i++
 					default:
 						kept = append(kept, args[i])
@@ -111,8 +113,8 @@ func TestBdStoreSelectiveReadyAgainstRealBd(t *testing.T) {
 	if len(plain) != 2 || !slices.Equal(fanoutIDs(plain), fanoutIDs(selective)) {
 		t.Fatalf("pushdown changed result/order: plain %v, selective %v", fanoutIDs(plain), fanoutIDs(selective))
 	}
-	if before.calls != after.calls || after.bytes*10 >= before.bytes {
-		t.Fatalf("insufficient reduction: before %+v, after %+v", before, after)
+	if before.calls != after.calls || after.bytes >= before.bytes || before.bytes*10 >= history.Len() {
+		t.Fatalf("insufficient reduction: before %+v, after %+v, closed history %d bytes", before, after, history.Len())
 	}
 	t.Logf("400 closed history rows, 6 dependent candidates: before %d calls/%d bytes; selective %d calls/%d bytes", before.calls, before.bytes, after.calls, after.bytes)
 }

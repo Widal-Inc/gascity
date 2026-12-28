@@ -703,7 +703,10 @@ func TestProviderOwnedDirectNativeReopenRevalidatesBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	const projectID = "fixture-project"
-	port, cleanup := startProjectIDTestServer(t, seedDatabaseProjectIDQueries(projectID)...)
+	port, cleanup := startProjectIDTestServer(t, append(seedDatabaseProjectIDQueries(projectID),
+		"CREATE TABLE schema_migrations (version INT PRIMARY KEY)",
+		fmt.Sprintf("INSERT INTO schema_migrations VALUES (%d)", beads.SchemaCursorMain),
+	)...)
 	defer cleanup()
 	writeProviderOwnedDirectTestScope(t, city, "hq", projectID, port, "")
 	journalCityScopeOwnership(t, city, city, providerScopeIntent{Transport: "direct", Target: "external"})
@@ -766,9 +769,6 @@ func TestProviderOwnedDirectNativeReopenRevalidatesBinding(t *testing.T) {
 	}
 	if _, err := verifyProviderOwnedDirectNativeOpen(ctx, city, city, env, proof); err != nil {
 		t.Fatalf("reconnect should accept the restored identity: %v", err)
-	}
-	if _, err := db.ExecContext(ctx, "CREATE TABLE schema_migrations (version INT PRIMARY KEY)"); err != nil {
-		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, "INSERT INTO schema_migrations VALUES (?)", beads.SchemaCursorMain+1); err != nil {
 		t.Fatal(err)

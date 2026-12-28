@@ -3063,6 +3063,40 @@ func TestBdStoreReadyFailsLoudWhenWispFallbackFails(t *testing.T) {
 	}
 }
 
+// The batched blocker look-up names its ids in one fixed order, whatever order
+// the map of blockers iterates in: the arguments of the same Ready() read stay
+// the same from one call to the next. Eight blockers, written out of order, so
+// that a map's random order cannot match the sorted one by luck (1 in 40320).
+func TestBdStoreReadyBatchesTheBlockersInSortedOrder(t *testing.T) {
+	blockers := []string{"bd-b5", "bd-b2", "bd-b8", "bd-b1", "bd-b7", "bd-b3", "bd-b6", "bd-b4"}
+	pairs := make([]string, 0, 2*len(blockers))
+	for i, blocker := range blockers {
+		pairs = append(pairs, fmt.Sprintf("bd-dependent-%d", i), blocker)
+	}
+	show := func(args []string) ([]byte, error) {
+		rows := make([]string, 0, len(args))
+		for _, id := range args[slices.Index(args, "--")+1:] {
+			rows = append(rows, fmt.Sprintf(`{"id":%q,"title":%q,"status":"closed","issue_type":"task","created_at":"2025-01-15T10:30:00Z"}`, id, id))
+		}
+		return []byte("[" + strings.Join(rows, ",") + "]"), nil
+	}
+	runner, calls := blockerLookupRunner(blockedReadyRows(t, pairs...), show, blockerWispAbsent)
+	got, err := beads.NewBdStore("/city", runner).Ready()
+	if err != nil {
+		t.Fatalf("Ready() error = %v", err)
+	}
+	if len(got) != len(blockers) {
+		t.Fatalf("Ready() served %d dependents, want %d", len(got), len(blockers))
+	}
+	if len(calls.show) != 1 {
+		t.Fatalf("blocker look-up ran %d bd show calls, want one batched call: %v", len(calls.show), calls.show)
+	}
+	want := []string{"show", "--json", "--", "bd-b1", "bd-b2", "bd-b3", "bd-b4", "bd-b5", "bd-b6", "bd-b7", "bd-b8"}
+	if !slices.Equal(calls.show[0], want) {
+		t.Fatalf("blocker look-up = %v, want %v", calls.show[0], want)
+	}
+}
+
 // Control for the test above: a wisp tier that simply has no such bead is the
 // ordinary way a blocker turns out to be absent everywhere, and it must keep
 // the degrade filterReadyByWorkOutcome documents (no evidence of blocking, so

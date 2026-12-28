@@ -105,10 +105,12 @@ func nativePlainListExclusions(query ListQuery, req issueops.ListRequest) []bead
 }
 
 // nativePlainReadRefused reports whether err is the backend declining the plain
-// search as a request kind it does not serve.
+// search as a request kind it does not serve. A gateway's refusal of a metadata
+// filter carries the same type but says that this one read cannot be served: it
+// goes to the caller, and the shortcut stays on.
 func nativePlainReadRefused(err error) bool {
 	var unsupported *beadslib.ErrUnsupported
-	return errors.As(err, &unsupported)
+	return errors.As(err, &unsupported) && !IsMetadataFilterRefusal(err)
 }
 
 // plainListIssues answers an eligible listing request through the plain

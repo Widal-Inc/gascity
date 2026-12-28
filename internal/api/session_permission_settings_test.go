@@ -161,6 +161,14 @@ func TestEffectiveOptionsLeaveOutReplacedDefault(t *testing.T) {
 	}
 }
 
+// withoutForkArgs takes out the one argument that this fork's codex profile adds to
+// every launch and resume (--no-daemon), so that the expectations here stay the ones
+// written for a profile without args. That the argument is there, and where it
+// stands, is pinned by internal/config's options_test.go, provider_test.go and resolve_test.go.
+func withoutForkArgs(command string) string {
+	return strings.Replace(command, " --no-daemon", "", 1)
+}
+
 func TestResumeHoldsStoredCommandToPermissionSettings(t *testing.T) {
 	fs := newSessionFakeState(t)
 	claude := "builtin:claude"
@@ -208,7 +216,7 @@ func TestResumeHoldsStoredCommandToPermissionSettings(t *testing.T) {
 			if !errors.Is(got.StartRefusal, config.ErrContradictoryPermissions) {
 				t.Errorf("%s with overrides %q and work %q: StartRefusal = %v, want ErrContradictoryPermissions", tt.provider, tt.overrides, tt.work, got.StartRefusal)
 			}
-		} else if got.StartRefusal != nil || got.Command != tt.want || got.Resume.ResumeCommand != tt.wantResume {
+		} else if got.StartRefusal != nil || withoutForkArgs(got.Command) != tt.want || withoutForkArgs(got.Resume.ResumeCommand) != tt.wantResume {
 			t.Errorf("%s with overrides %q resumes %q (resume command %q), %v, want %q (%q)", tt.provider, tt.overrides, got.Command, got.Resume.ResumeCommand, got.StartRefusal, tt.want, tt.wantResume)
 		}
 	}
