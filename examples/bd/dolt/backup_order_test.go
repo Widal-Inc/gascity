@@ -4,6 +4,7 @@ package dolt_test
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1024,8 +1025,8 @@ func backupRigs(cityPath string) string {
 // requireBackupFailed fails the test unless the order exited with status 1.
 func requireBackupFailed(t *testing.T, out string, err error) {
 	t.Helper()
-	exitErr, ok := err.(*exec.ExitError)
-	if !ok {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
 		t.Fatalf("mol-dog-backup.sh error = %v, want exit status 1\n%s", err, out)
 	}
 	if got := exitErr.ExitCode(); got != 1 {
@@ -1179,6 +1180,22 @@ func TestBackupOrderLeavesAnOpenAlarmOpenWhenTheRigListFails(t *testing.T) {
 	}
 	if len(states()) == 0 {
 		t.Fatalf("a run without a rig list cleared the open backup alarm:\n%s", gc.log(t))
+	}
+
+	// The same failure again raises nothing new: the alarm was kept open, not
+	// cleared and raised again, so the escalation is deduplicated.
+	mailsBefore := strings.Count(gc.log(t), "mail send human")
+	out, err = runBackupOrder(t, binDir, cityPath,
+		"FAKE_CONFIGURED_DBS=prod", "FAKE_SYNC_FAIL_UNTIL=0",
+		"FAKE_RIG_LIST_FAIL_UNTIL=99", "GC_DOLT_BACKUP_RIG_LIST_ATTEMPTS=1",
+	)
+	requireBackupFailed(t, out, err)
+	if got := strings.Count(gc.log(t), "mail send human"); got != mailsBefore {
+		t.Fatalf("a repeated rig list failure sent %d more mails, want none (the alarm is open and deduplicated):\n%s",
+			got-mailsBefore, gc.log(t))
+	}
+	if len(states()) == 0 {
+		t.Fatalf("a repeated run without a rig list cleared the open backup alarm:\n%s", gc.log(t))
 	}
 
 	// A run with every list and sync good clears it.
