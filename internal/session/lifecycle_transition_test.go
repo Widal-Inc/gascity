@@ -57,6 +57,7 @@ func TestLifecycleTransitionPatchesSetCompleteMetadata(t *testing.T) {
 				"last_woke_at":               now.UTC().Format(time.RFC3339),
 				"sleep_reason":               "idle-timeout",
 				"generation":                 "3",
+				ControllerStartGenerationKey: "3",
 				"wake_request":               "",
 				"wake_requested_at":          "",
 			},
@@ -82,6 +83,7 @@ func TestLifecycleTransitionPatchesSetCompleteMetadata(t *testing.T) {
 				"last_woke_at":               now.UTC().Format(time.RFC3339),
 				"sleep_reason":               "",
 				"generation":                 "4",
+				ControllerStartGenerationKey: "4",
 				"wake_request":               "",
 				"wake_requested_at":          "",
 				"session_key":                "",
@@ -473,6 +475,32 @@ func TestLifecycleTransitionPatchesSetCompleteMetadata(t *testing.T) {
 				t.Fatalf("patch = %#v, want %#v", tt.patch, tt.want)
 			}
 		})
+	}
+}
+
+// TestStartedByController: a row reads as one a controller started while
+// ControllerStartGenerationKey names its generation, as the PreWake a
+// controller writes leaves it, and not once a start that does not stamp the
+// key has advanced the generation, nor with no generation at all.
+func TestStartedByController(t *testing.T) {
+	now := time.Date(2026, 12, 5, 21, 0, 0, 0, time.UTC)
+	preWake := PreWakePatch(PreWakePatchInput{Generation: 5, InstanceToken: "token-5", ContinuationEpoch: 1, Now: now})
+	for _, tc := range []struct {
+		name string
+		meta map[string]string
+		want bool
+	}{
+		{name: "a controller's PreWake landed", meta: preWake.Apply(map[string]string{"generation": "4"}), want: true},
+		{name: "the generation a controller started", meta: map[string]string{"generation": "2", ControllerStartGenerationKey: "2"}, want: true},
+		{name: "padded values", meta: map[string]string{"generation": " 2\n", ControllerStartGenerationKey: "2 "}, want: true},
+		{name: "no controller start", meta: map[string]string{"generation": "1"}},
+		{name: "a later start's generation", meta: map[string]string{"generation": "3", ControllerStartGenerationKey: "2"}},
+		{name: "no generation", meta: map[string]string{"generation": "", ControllerStartGenerationKey: ""}},
+		{name: "no row metadata"},
+	} {
+		if got := StartedByController(tc.meta); got != tc.want {
+			t.Errorf("%s: StartedByController(%v) = %v, want %v", tc.name, tc.meta, got, tc.want)
+		}
 	}
 }
 

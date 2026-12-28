@@ -278,7 +278,7 @@ func TestTemplateOverridesKeepPermissionSettingsAtLaunch(t *testing.T) {
 			if err != nil {
 				t.Fatalf("buildPreparedStart: %v", err)
 			}
-			if prepared.cfg.Command != tt.want {
+			if withoutForkArgs(prepared.cfg.Command) != tt.want {
 				t.Errorf("launch command = %q, want %q", prepared.cfg.Command, tt.want)
 			}
 			// A start that resumes says how to go on when the conversation is gone.
@@ -287,7 +287,7 @@ func TestTemplateOverridesKeepPermissionSettingsAtLaunch(t *testing.T) {
 			if err != nil {
 				t.Fatalf("buildPreparedStart of a resume: %v", err)
 			}
-			if !strings.Contains(resumed.cfg.Command, "key-1") || resumed.cfg.FreshCommand != tt.want {
+			if !strings.Contains(resumed.cfg.Command, "key-1") || withoutForkArgs(resumed.cfg.FreshCommand) != tt.want {
 				t.Errorf("resume command = %q, without its conversation %q, want %q", resumed.cfg.Command, resumed.cfg.FreshCommand, tt.want)
 			}
 			if tt.dispatch != nil {

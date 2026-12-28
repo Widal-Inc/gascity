@@ -25,6 +25,7 @@ next to that code; read the matching file before changing it.
 | When you touch | Read first |
 |---|---|
 | Asked to run or try Gas City, not change it | README "Get it running" (no build) |
+| `cmd/gc/` | `cmd/gc/AGENTS.md` |
 | `internal/api/`, `internal/events/`, `internal/extmsg/`, CLI code that constructs events or calls the API client, the OpenAPI spec, or the dashboard | `internal/api/AGENTS.md` |
 | `internal/config/` (agent or rig config fields) | `internal/config/AGENTS.md` |
 | `internal/runtime/k8s/` | `internal/runtime/k8s/AGENTS.md` |
@@ -38,7 +39,7 @@ next to that code; read the matching file before changing it.
 | Anything under `docs/` | `.claude/skills/gascity-docs/SKILL.md` |
 | New SDK surface or a new primitive | `engdocs/contributors/primitive-test.md` |
 | A controller or session reconciler incident | `engdocs/contributors/reconciler-debugging.md` (use `gc trace`) |
-| Worktree isolation or worker cleanup | `engdocs/archive/backlogs/worktree-roadmap.md` (lifecycle and cleanup-bug lessons) |
+| Worktree isolation or worker cleanup | `engdocs/archive/backlogs/worktree-roadmap.md` |
 | A `release-gates/*.md` deploy gate | `engdocs/contributors/release-gate-criteria-conventions.md` |
 | Bazel builds | `engdocs/bazel-quickstart.md` |
 | Where a package lives | `engdocs/contributors/codebase-map.md`, then `go doc` |

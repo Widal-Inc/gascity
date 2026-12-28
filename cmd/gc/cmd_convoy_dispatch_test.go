@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -8569,6 +8570,21 @@ func TestRunWorkflowServeFollowSurvivesDoltCircuitBreakerOutage(t *testing.T) {
 	}
 }
 
+// TestWorkflowServeWorkflowInProgressDefaultAnswersNoWorkflow pins the value
+// the dispatcher ships with: the in-progress check answers "no workflow, no
+// error" for every store path, so the deep-idle cap engages after the quiet
+// period whether or not a workflow is open, and the check costs no bd
+// programs. It reads the default and sets nothing: a later merge that
+// switches the real check back on fails here instead of going unseen.
+func TestWorkflowServeWorkflowInProgressDefaultAnswersNoWorkflow(t *testing.T) {
+	for _, storePath := range []string{"", t.TempDir()} {
+		inProgress, err := workflowServeWorkflowInProgress(storePath)
+		if inProgress || err != nil {
+			t.Fatalf("workflowServeWorkflowInProgress(%q) = (%v, %v), want (false, nil)", storePath, inProgress, err)
+		}
+	}
+}
+
 // TestRunWorkflowServeFollowDeepIdlesUnderSustainedTransientFailures pins the
 // deliberate behavior documented on workflowServeDeepIdleSleep: a run of
 // transient work-query failures (a saturated/timed-out store) is treated like
@@ -8789,6 +8805,109 @@ func TestRunWorkflowServeFollowLeavesDeepIdleOnWake(t *testing.T) {
 	}
 }
 
+// TestRunWorkflowServeFollowDeepIdlesThroughItsWorkQueryFailureEvents is the
+// test above with the production wake wait in the loop instead of a stub. Each
+// failed drain publishes a SessionWorkQueryFailed event (the list stub records
+// it in the provider the loop watches, standing in for the drain's own emit to
+// the city's event log), the watcher delivers it while the loop waits, and the
+// wait reads it, ignores it and ends on its timer. A timer wake leaves
+// idleSweeps counting, so the sleeps climb into the deep-idle cap instead of
+// starting over at the base interval. The bubble's clock runs the production
+// intervals at no cost.
+func TestRunWorkflowServeFollowDeepIdlesThroughItsWorkQueryFailureEvents(t *testing.T) {
+	cityDir, storeDir := t.TempDir(), t.TempDir()
+	prevList := workflowServeList
+	prevProvider := workflowServeOpenEventsProvider
+	prevWait := workflowServeWaitForWake
+	prevSweep := workflowServeWakeSweepInterval
+	prevMax := workflowServeMaxIdleSleep
+	prevDeep := workflowServeDeepIdleSleep
+	prevThreshold := workflowServeDeepIdleThreshold
+	t.Cleanup(func() {
+		workflowServeList = prevList
+		workflowServeOpenEventsProvider = prevProvider
+		workflowServeWaitForWake = prevWait
+		workflowServeWakeSweepInterval = prevSweep
+		workflowServeMaxIdleSleep = prevMax
+		workflowServeDeepIdleSleep = prevDeep
+		workflowServeDeepIdleThreshold = prevThreshold
+	})
+	workflowServeWakeSweepInterval = 1 * time.Second
+	workflowServeMaxIdleSleep = 5 * time.Second
+	workflowServeDeepIdleSleep = 30 * time.Second
+	workflowServeDeepIdleThreshold = 12
+
+	synctest.Test(t, func(t *testing.T) {
+		ep := events.NewFake()
+		workflowServeOpenEventsProvider = func(io.Writer) (events.Provider, error) { return ep, nil }
+
+		// Every drain fails the same transient way and publishes the failure
+		// event, until one past the threshold, whose fatal error ends the loop.
+		const failures = 14 // > threshold (12), so idleSweeps 0..13 are all observed
+		transientErr := fmt.Errorf("querying control work: running work query %q: timed out after 30s: %w", "bd ready", context.DeadlineExceeded)
+		fatalErr := errors.New("malformed work query: jq: command not found")
+		drains := 0
+		workflowServeList = func(_, _ string, _ map[string]string) ([]hookBead, error) {
+			drains++
+			if drains > failures {
+				return nil, fatalErr
+			}
+			ep.Record(events.Event{Type: events.SessionWorkQueryFailed, Actor: "control-dispatcher", Subject: "control-dispatcher"})
+			return nil, transientErr
+		}
+
+		// The production wait runs each sweep; the wrapper only notes what it
+		// was given and what it left in the channel.
+		type waitCall struct {
+			idleSweeps   int
+			sleep        time.Duration
+			queuedBefore int
+			queuedAfter  int
+			eventWake    bool
+		}
+		var waits []waitCall
+		workflowServeWaitForWake = func(eventCh <-chan workflowWatchResult, sleepDur time.Duration, idleSweeps int) (bool, error) {
+			synctest.Wait() // the watcher has handed the drain's failure event over
+			call := waitCall{idleSweeps: idleSweeps, sleep: sleepDur, queuedBefore: len(eventCh)}
+			eventWake, err := waitForRelevantWorkflowWakeWithTrace(eventCh, sleepDur, idleSweeps)
+			call.queuedAfter, call.eventWake = len(eventCh), eventWake
+			waits = append(waits, call)
+			return eventWake, err
+		}
+
+		agent := config.Agent{Name: "control-dispatcher"}
+		err := runWorkflowServeFollow(agent, cityDir, storeDir, agent.EffectiveWorkQuery(), nil, io.Discard)
+		if !errors.Is(err, fatalErr) {
+			t.Fatalf("runWorkflowServeFollow err = %v, want %v after the failure run", err, fatalErr)
+		}
+		if len(waits) != failures {
+			t.Fatalf("serve loop waited %d times, want %d (one per failed drain)", len(waits), failures)
+		}
+		for i, w := range waits {
+			if w.queuedBefore != 1 || w.queuedAfter != 0 || w.eventWake {
+				t.Errorf("wait %d: %d event(s) queued before, %d after, eventWake=%t; want the failure event read and ignored, and a timer wake",
+					i, w.queuedBefore, w.queuedAfter, w.eventWake)
+			}
+			if w.idleSweeps != i {
+				t.Errorf("wait %d ran at idleSweeps=%d, want %d: a timer wake after the failure event must leave the count climbing", i, w.idleSweeps, i)
+			}
+		}
+		if waits[0].sleep != workflowServeWakeSweepInterval {
+			t.Errorf("wait 0 slept %v, want base %v", waits[0].sleep, workflowServeWakeSweepInterval)
+		}
+		for i := 0; i < workflowServeDeepIdleThreshold; i++ {
+			if waits[i].sleep > workflowServeMaxIdleSleep {
+				t.Errorf("wait %d slept %v, want <= responsive cap %v below the deep threshold", i, waits[i].sleep, workflowServeMaxIdleSleep)
+			}
+		}
+		for i := workflowServeDeepIdleThreshold; i < failures; i++ {
+			if waits[i].sleep != workflowServeDeepIdleSleep {
+				t.Errorf("wait %d slept %v, want deep cap %v", i, waits[i].sleep, workflowServeDeepIdleSleep)
+			}
+		}
+	})
+}
+
 func TestWorkflowEventRelevantAcceptsBeadLifecycleEvents(t *testing.T) {
 	for _, evt := range []events.Event{
 		{Type: events.BeadCreated},
@@ -8797,6 +8916,56 @@ func TestWorkflowEventRelevantAcceptsBeadLifecycleEvents(t *testing.T) {
 	} {
 		if !workflowEventRelevant(evt) {
 			t.Fatalf("workflowEventRelevant(%q) = false, want true", evt.Type)
+		}
+	}
+}
+
+// A bead lifecycle event wakes a control dispatcher only when the bead can
+// matter to the work it finds ready. gc's own bookkeeping (a record of a
+// scheduled run, a session or its wait, a mail, a nudge) never does: no control
+// item depends on one, and each such event would otherwise restart the
+// dispatcher's quiet ladder and make it read every ready item again. An event
+// whose bead cannot be read still wakes, as events without a payload always have.
+func TestWorkflowEventRelevantByBeadClass(t *testing.T) {
+	bead := func(typ string, labels []string, meta map[string]string) json.RawMessage {
+		t.Helper()
+		raw, err := json.Marshal(beads.Bead{ID: "gc-1", Type: typ, Labels: labels, Metadata: meta})
+		if err != nil {
+			t.Fatalf("marshal bead: %v", err)
+		}
+		return raw
+	}
+	cases := []struct {
+		name    string
+		payload json.RawMessage
+		want    bool
+	}{
+		{"order-tracking record", bead("task", []string{"order-tracking"}, nil), false},
+		{"order-tracking record with the outcome mark wisp", bead("task", []string{"order-tracking", "wisp"}, nil), false},
+		{"session", bead("session", []string{"gc:session"}, nil), false},
+		{"session wait", bead("task", []string{"gc:wait"}, nil), false},
+		{"mail", bead("message", nil, nil), false},
+		{"nudge", bead("task", []string{"gc:nudge"}, nil), false},
+		{"nudge queue record", bead("task", []string{"gc:nudge-queue"}, nil), false},
+		{"plain task", bead("task", nil, nil), true},
+		{"convoy", bead("convoy", nil, nil), true},
+		{"control item", bead("task", nil, map[string]string{beadmeta.KindMetadataKey: "check"}), true},
+		{"workflow root", bead("task", nil, map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWorkflow}), true},
+		{"graph step", bead("task", nil, map[string]string{beadmeta.RootBeadIDMetadataKey: "gc-root"}), true},
+		{"wisp root of a formula order", bead("task", []string{"gc:wisp", "order-run:nightly"}, nil), true},
+		{"work that only carries the order-run label", bead("task", []string{"order-run:nightly"}, nil), true},
+		{"empty payload", nil, true},
+		{"payload that is not JSON", json.RawMessage("not json"), true},
+		{"payload without a bead id", json.RawMessage(`{"title":"x"}`), true},
+	}
+	for _, evtType := range []string{events.BeadCreated, events.BeadUpdated, events.BeadClosed} {
+		for _, tc := range cases {
+			t.Run(evtType+"/"+tc.name, func(t *testing.T) {
+				got := workflowEventRelevant(events.Event{Type: evtType, Payload: tc.payload})
+				if got != tc.want {
+					t.Fatalf("workflowEventRelevant(%s, %s) = %v, want %v", evtType, tc.name, got, tc.want)
+				}
+			})
 		}
 	}
 }
@@ -10128,6 +10297,66 @@ func TestWaitForRelevantWorkflowWakeFallsThroughIrrelevantEventsToTimer(t *testi
 	}
 	if eventWake {
 		t.Fatal("eventWake = true, want false (irrelevant event must not wake the loop)")
+	}
+}
+
+// Bookkeeping events (a run record, a session, a mail, a nudge) are read and
+// ignored: only the plain task behind them wakes the loop. It does not depend on
+// time: the burst wait is off and the timer is long, so the wait returns on the
+// task, and the channel is empty only if all four records were read before it.
+// A record that woke the loop would leave the later events in the channel.
+func TestWaitForRelevantWorkflowWakeSkipsBookkeepingEventsUntilWork(t *testing.T) {
+	prevDebounce := workflowServeWakeDebounce
+	workflowServeWakeDebounce = 0
+	defer func() { workflowServeWakeDebounce = prevDebounce }()
+
+	records := []beads.Bead{
+		{ID: "gc-1", Type: "task", Labels: []string{"order-tracking"}},
+		{ID: "gc-2", Type: "session"},
+		{ID: "gc-3", Type: "message"},
+		{ID: "gc-4", Type: "task", Labels: []string{"gc:nudge"}},
+		{ID: "gc-5", Type: "task"},
+	}
+	eventCh := make(chan workflowWatchResult, len(records))
+	for _, bead := range records {
+		raw, err := json.Marshal(bead)
+		if err != nil {
+			t.Fatalf("marshal bead: %v", err)
+		}
+		eventCh <- workflowWatchResult{evt: events.Event{Type: events.BeadCreated, Payload: raw}}
+	}
+
+	eventWake, err := waitForRelevantWorkflowWake(eventCh, 30*time.Second)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if !eventWake {
+		t.Fatal("eventWake = false, want true for the plain task behind the bookkeeping records")
+	}
+	if leftover := len(eventCh); leftover != 0 {
+		t.Fatalf("%d event(s) still queued, want all four bookkeeping records read and ignored before the task woke the loop", leftover)
+	}
+}
+
+// TestWaitForRelevantWorkflowWakeIgnoresWorkQueryFailures pins the part of the
+// deep-idle behavior that TestRunWorkflowServeFollowDeepIdlesUnderSustainedTransientFailures
+// stubs out: the SessionWorkQueryFailed event that a failed drain publishes
+// does not wake the --follow loop. The wait reads it, ignores it and ends on
+// its timer (eventWake=false), so idleSweeps keeps counting toward the
+// deep-idle cap.
+func TestWaitForRelevantWorkflowWakeIgnoresWorkQueryFailures(t *testing.T) {
+	eventCh := make(chan workflowWatchResult, 1)
+	eventCh <- workflowWatchResult{evt: events.Event{Type: events.SessionWorkQueryFailed, Subject: "control-dispatcher"}}
+
+	eventWake, err := waitForRelevantWorkflowWakeWithTrace(eventCh, 10*time.Millisecond, workflowServeDeepIdleThreshold)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if eventWake {
+		t.Fatal("eventWake = true, want false: a failed work query must not reset the idle backoff")
+	}
+	if len(eventCh) != 0 {
+		t.Fatalf("%d event(s) still queued, want the failure event read and ignored", len(eventCh))
 	}
 }
 

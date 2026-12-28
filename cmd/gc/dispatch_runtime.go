@@ -16,6 +16,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/citylayout"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/coordclass"
 	"github.com/gastownhall/gascity/internal/dispatch"
 	"github.com/gastownhall/gascity/internal/events"
 	"github.com/gastownhall/gascity/internal/formula"
@@ -66,13 +67,16 @@ var (
 	// city eventually polls every 30s rather than every 5s.
 	// (Complementary to the wake-debounce coalescing below, which only helps
 	// the event-arrival path; a raw-bd-write close publishes no event.)
+	// In this build the in-progress check is off by default, so the relaxed cap
+	// engages after the quiet period whether or not a workflow is open.
 	workflowServeMaxIdleSleep = 5 * time.Second
 	// workflowServeDeepIdleSleep is the sleep cap once the loop has been
 	// continuously empty for workflowServeDeepIdleThreshold consecutive sweeps
 	// and no workflow is in progress in the ledgers this dispatcher reads
 	// (workflowServeWorkflowInProgress). A running workflow keeps the 5s cap,
 	// however long one of its steps takes: an empty queue alone cannot tell a
-	// long worker step from an idle city.
+	// long worker step from an idle city. In this build the check is off by
+	// default: it always answers "none".
 	//
 	// Each sweep costs one Ready read per ledger leg (one `bd ready` call on a
 	// bd leg). At the 5s cap a fully idle city pays that ~12x/min per dispatcher
@@ -101,11 +105,19 @@ var (
 	workflowServeDeepIdleThreshold = 12
 	// workflowServeWorkflowInProgress reports whether a workflow is in progress
 	// in the ledgers the dispatcher for a store path reads. Injectable for tests.
-	workflowServeWorkflowInProgress = controlWorkflowInProgress
+	// This line answers "no workflow" for every store path, so the deep-idle
+	// cap (workflowServeDeepIdleSleep) engages after the same quiet period
+	// whether or not a workflow is open, as it did before the in-progress check
+	// existed. The check would keep the responsive 5s cap for the whole time any
+	// workflow is open, and each look it makes costs bd programs, which a small
+	// host cannot spare. A step that becomes ready without an event of the
+	// city's is then found up to 30s late instead of 5s.
+	workflowServeWorkflowInProgress = func(string) (bool, error) { return false, nil }
 	// workflowServeDeepIdleRecheckSweeps is how many sweeps to wait after the
 	// in-progress check answers "yes" or fails before asking again (about 5
 	// minutes at the 5s cap), so a running workflow does not pay for the check
-	// on every sweep.
+	// on every sweep. The default check of this build never answers "yes" or
+	// fails, so the recheck does not come into play unless a test injects one.
 	workflowServeDeepIdleRecheckSweeps = 60
 	// workflowServeWakeDebounce is the coalescing window opened once the first
 	// relevant event wakes the --follow loop. Additional buffered events that
@@ -868,13 +880,40 @@ func coalesceWorkflowWakeBurst(eventCh <-chan workflowWatchResult) (int, error) 
 	}
 }
 
+// workflowEventRelevant reports whether evt can change what a control
+// dispatcher finds ready. A bead lifecycle event does, unless the bead is gc's
+// own bookkeeping: a record of a scheduled run, a session or its wait, a mail,
+// a nudge. No control item depends on one of those (graphs are built from work
+// and graph beads), so hearing about them would only restart the dispatcher's
+// quiet ladder and make it read every ready item again for nothing. Only the
+// work and graph classes wake. An event without a bead payload, or with one
+// that cannot be decoded, wakes as before; whatever the dispatcher misses is
+// found at its next timed look.
 func workflowEventRelevant(evt events.Event) bool {
 	switch evt.Type {
 	case events.BeadCreated, events.BeadClosed, events.BeadUpdated:
-		return true
+		bead, ok := beads.DecodeBeadEventPayload(evt.Payload)
+		if !ok {
+			return true
+		}
+		return !isGCBookkeepingBead(bead)
 	default:
 		return false
 	}
+}
+
+// isGCBookkeepingBead reports whether bead is gc's own bookkeeping: a record of
+// a scheduled run, a session or its wait, a mail, a nudge. Graphs are built from
+// work and graph beads only, so no such record is a workflow's source, a step,
+// or the parent of attached work; the code that creates them stamps none of the
+// links (parent, tracking edge, source, root or molecule id) a search for a
+// dependent workflow would follow.
+func isGCBookkeepingBead(bead beads.Bead) bool {
+	switch coordclass.Classify(bead) {
+	case coordclass.ClassMessaging, coordclass.ClassSessions, coordclass.ClassOrders, coordclass.ClassNudges:
+		return true
+	}
+	return false
 }
 
 func workflowServeQuery(workQuery string) string {

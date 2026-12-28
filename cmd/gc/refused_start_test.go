@@ -158,12 +158,20 @@ func (c refusedWorkCity) ticks(t *testing.T, n int) {
 	}
 }
 
+// withoutForkArgs takes out the one argument that this fork's codex profile adds to
+// every launch and resume (--no-daemon), so that the expectations here stay the ones
+// written for a profile without args. That the argument is there, and where it
+// stands, is pinned by cmd_session_test.go and template_resolve_phase2_test.go.
+func withoutForkArgs(command string) string {
+	return strings.Replace(command, " --no-daemon", "", 1)
+}
+
 // started returns the launch command of every start so far.
 func (c refusedWorkCity) started() []string {
 	var commands []string
 	for _, call := range c.fake.SnapshotCalls() {
 		if call.Method == "Start" {
-			commands = append(commands, call.Config.Command)
+			commands = append(commands, withoutForkArgs(call.Config.Command))
 		}
 	}
 	return commands
@@ -375,7 +383,7 @@ func TestOtherStartsKeepThePermissionsOfTheLastLaunch(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got.StartRefusal != nil || got.Command != want {
+			if got.StartRefusal != nil || withoutForkArgs(got.Command) != want {
 				t.Errorf("a start without the controller runs %q (refusal %v), want %q", got.Command, got.StartRefusal, want)
 			}
 		}
@@ -648,7 +656,7 @@ func TestPoolLaunchKeepsTheRestrictionOfATriggerBlockedAfterTheMint(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	if prepared.cfg.Command != readOnlyCodex {
+	if withoutForkArgs(prepared.cfg.Command) != readOnlyCodex {
 		t.Errorf("launches %q, want %q", prepared.cfg.Command, readOnlyCodex)
 	}
 }
@@ -831,7 +839,7 @@ func TestLaunchHoldsThePermissionsOfEveryClaim(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if prepared.cfg.Command != tt.want {
+				if withoutForkArgs(prepared.cfg.Command) != tt.want {
 					t.Errorf("launches %q, want %q", prepared.cfg.Command, tt.want)
 				}
 				if got := storedSessionMetadata(t, row, candidate.info.ID)[sessionpkg.WorkPermissionsMetadataKey]; got != tt.record {
@@ -1004,7 +1012,7 @@ func TestWorkOptionsBesideOverrideAndOwnResumeCommand(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "codex --ask-for-approval on-request --sandbox read-only"; prepared.cfg.Command != want {
+	if want := "codex --ask-for-approval on-request --sandbox read-only"; withoutForkArgs(prepared.cfg.Command) != want {
 		t.Errorf("launches %q, want %q", prepared.cfg.Command, want)
 	}
 }
@@ -1159,7 +1167,7 @@ func TestV2StartRecordsThePermissionsOfItsWork(t *testing.T) {
 			settled := k.runKind()
 			var launched string
 			if starts := k.starts(); len(starts) == 1 && !tt.fails {
-				launched = starts[0].Command
+				launched = withoutForkArgs(starts[0].Command)
 			}
 			if launched != tt.launched {
 				t.Errorf("launched %q (%+v), want %q", launched, settled, tt.launched)

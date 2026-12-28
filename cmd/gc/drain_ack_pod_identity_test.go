@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/reconcilekey"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -123,8 +124,16 @@ func TestDrainAckInPodResolvesTheDurableSessionIdentity(t *testing.T) {
 					if got.code != 0 {
 						t.Fatalf("drain-ack = %d, want 0; stderr=%s", got.code, got.stderr)
 					}
-					if status != "open" || assignee != "" {
-						t.Fatalf("held claim is %s/%q after the ack; want released by the durable session name; stderr=%s", status, assignee, got.stderr)
+					// The ack holds the claim for the stop: it stays on the seat
+					// and is marked with the seat's row ID, which only the durable
+					// session name finds in a pod (the runtime name is "main").
+					claimRow, err := mustOpenFreshCityStore(t, cityPath).Get(claim.ID)
+					if err != nil {
+						t.Fatalf("reading claim %s back: %v", claim.ID, err)
+					}
+					if status != "in_progress" || assignee != id || claimRow.Metadata[beadmeta.ReleaseOnStopMetadataKey] != id {
+						t.Fatalf("held claim is %s/%q marked %q after the ack; want it kept on the seat and marked for release at the stop of %q, found by the durable session name; stderr=%s",
+							status, assignee, claimRow.Metadata[beadmeta.ReleaseOnStopMetadataKey], id, got.stderr)
 					}
 					if mode.reconciler == "v2" && ack == noRowAck {
 						t.Fatalf("v2 row ack missing on row %q; stderr=%s", id, got.stderr)

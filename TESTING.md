@@ -821,7 +821,39 @@ endpoints, credentials, timeouts, download and parallelism policy.
   fork, or a PR within it: `github.repository_owner` is not `gastownhall`)
   runs in mode `local`, executing on the runner without rbe-cache, so it
   never spends the farm's anonymous-cache budget; your PRs into gascity are
-  unaffected.
+  unaffected. Every Linux job of such a fork runs on the GitHub-hosted
+  `ubuntu-24.04` image, because a fork has no Blacksmith runners and a job
+  that asks for one waits for ever (workflows write
+  `github.repository_owner_id == '255961667' && 'blacksmith-…' || 'ubuntu-24.04'`;
+  `runner_policy.py` reads `GITHUB_REPOSITORY_OWNER_ID` the same way). The
+  image is pinned rather than `ubuntu-latest`, which moves to releases whose
+  libxml2 the pinned LLVM linker cannot load. Upstream's own runs are
+  unchanged.
+
+  The exception is bazel.yml's `unit` lane. A 4 vCPU, 16 GB hosted runner
+  shuts it down after 14-39 minutes (compiling `cmd/gc`'s tests alone needs
+  about 11 GiB), so in a fork it runs on the label `widal-fork-linux`: a
+  self-hosted runner its owner registers on the fork, when the run's head is
+  in the repository (a PR from another fork stays on `ubuntu-24.04`). Set the
+  repository variable `FORK_HEAVY_RUNNER` to a runner label such as
+  `ubuntu-24.04` to move the lane back without a code change. In a fork the
+  lane's job timeout is 360 minutes (upstream: 90). On a fork owner's
+  self-hosted runner (never on upstream's Blacksmith runners, which report
+  self-hosted too: the owner id tells them apart) it also passes
+  `--test_timeout=180,900,2700,10800`, three times Bazel's default for each
+  test size, since tests there share a loaded host (11 tests hit the 300 s
+  limit under load and passed alone), and `--local_resources=cpu=12` (a
+  simulator range took 474 s with twelve actions at once and 285 s with six;
+  twelve leaves room for a `resources:cpu:8` test such as `workladder_test`
+  and four other actions, where six ran everything else one action at a time),
+  and skips the push-to-main `actions/cache` saves, whose upload from such a
+  host is too slow. When Bazel exits 3 there (everything built, some tests
+  failed), the step lists every first-pass failure in the step summary, runs
+  those tests once more one at a time (`--local_test_jobs=1`), and the lane is
+  green only if all of them pass on the retry; a build failure is never
+  retried. The other lanes stay on `ubuntu-24.04`; an owner whose
+  acceptance or integration lanes also run short of room moves them by
+  extending the same expression in `bazel.yml`'s `lane` job.
 
 **Pre-push.** `.githooks/pre-push` runs the suite through
 `.githooks/lib/push-suite.sh` when a push changes Go sources. Mode by
@@ -2901,7 +2933,13 @@ make test-worker-inference PROFILE=claude/tmux-cli
 Supported profiles are `claude/tmux-cli`, `codex/tmux-cli`,
 `cursor/tmux-cli`, `gemini/tmux-cli`, `kimi/tmux-cli`,
 `opencode/tmux-cli`, `mimocode/tmux-cli`, `pi/tmux-cli`, and
-`antigravity/tmux-cli`. Cursor requires a preinstalled `cursor-agent` binary;
+`antigravity/tmux-cli`. Codex setup pins and tests CLI **0.174.0** and runs
+auth-free parser smoke checks for launch, resume and exec with `--no-daemon`.
+These checks also run for existing binaries and `CODEX_CLI_VERSION` overrides;
+0.125.0 rejects the flag. To upgrade an existing incompatible binary, unset
+`CODEX_CLI_VERSION` and run
+`python3 scripts/worker_inference_setup.py install --profile codex/tmux-cli --force`.
+Cursor requires a preinstalled `cursor-agent` binary;
 stage auth with `GC_WORKER_INFERENCE_CURSOR_API_KEY`,
 `GC_WORKER_INFERENCE_CURSOR_API_KEY_FILE`, or `CURSOR_API_KEY`. OpenCode live
 tests use Gemini via `--model google/gemini-2.5-flash` by default; set

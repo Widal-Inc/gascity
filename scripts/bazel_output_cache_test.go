@@ -26,8 +26,11 @@ const (
 	llvmArchiveDropStep  = "Keep the LLVM archive out of the runner cache"
 	llvmArchiveCheckStep = "llvm-fetched"
 	runnerCacheSaveStep  = "Save Bazel runner cache"
-	// The lane's runner cache saves are push-to-main runs of the unit lane.
-	runnerCacheSaveScope = "always() && matrix.lane == 'unit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && "
+	// The lane's runner cache saves are push-to-main runs of the unit lane,
+	// never on a fork owner's self-hosted runner (its upload to GitHub's cache
+	// runs at about 200 KiB/s: the job would wait for it). Upstream's own
+	// self-hosted runners (Blacksmith) keep saving.
+	runnerCacheSaveScope = "always() && matrix.lane == 'unit' && github.event_name == 'push' && github.ref == 'refs/heads/main' && (github.repository_owner_id == '255961667' || runner.environment != 'self-hosted') && "
 )
 
 type compositeAction struct {
