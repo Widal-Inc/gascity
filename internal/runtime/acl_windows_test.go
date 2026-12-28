@@ -15,6 +15,34 @@ import (
 	"unsafe"
 )
 
+var procConvertSecurityDescriptorToStringSecurityDescriptorW = advapi32.NewProc("ConvertSecurityDescriptorToStringSecurityDescriptorW")
+
+func handleDACLString(handle syscall.Handle) (string, error) {
+	securityDescriptor, err := getHandleSecurityDescriptor(handle, daclSecurityInformation, nil)
+	if err != nil {
+		return "", err
+	}
+	defer syscall.LocalFree(syscall.Handle(securityDescriptor)) //nolint:errcheck
+
+	var raw *uint16
+	r1, _, e1 := procConvertSecurityDescriptorToStringSecurityDescriptorW.Call(
+		securityDescriptor,
+		uintptr(sddlRevision1),
+		uintptr(daclSecurityInformation),
+		uintptr(unsafe.Pointer(&raw)),
+		0,
+	)
+	if r1 == 0 {
+		if raw != nil {
+			_, _ = syscall.LocalFree(syscall.Handle(uintptr(unsafe.Pointer(raw))))
+		}
+		return "", e1
+	}
+	defer syscall.LocalFree(syscall.Handle(uintptr(unsafe.Pointer(raw)))) //nolint:errcheck
+
+	return utf16PtrToString(raw), nil
+}
+
 // icacls runs icacls.exe against path. Principals are named by SID so a case
 // does not depend on the machine's display language, and no elevation is
 // needed: the owner of an object may rewrite its DACL.
@@ -80,8 +108,8 @@ func setExplicitDACL(t *testing.T, path string, directory bool, sddl string) {
 		t.Fatalf("setting DACL %q on %q: %v", sddl, path, syscall.Errno(r1))
 	}
 	t.Cleanup(func() { _ = exec.Command("icacls.exe", path, "/reset").Run() })
-	got := pathDACL(t, path, directory)
-	if !strings.Contains(got, "(D;") || !strings.Contains(got, currentSID(t)) {
+	got := pathDACLWithGrant(t, path, directory, currentSID(t))
+	if !strings.Contains(got, "(D;") {
 		t.Fatalf("precondition: %q has DACL %q, want the explicit entries alongside this user's inherited access", path, got)
 	}
 }
@@ -166,7 +194,7 @@ func TestEnsurePrivateDirNarrowsAnExistingDirectoryWithAForeignGrant(t *testing.
 	if err := EnsurePrivateDir(dir); err != nil {
 		t.Fatalf("EnsurePrivateDir must narrow the directory it is asked to make private, not refuse it: %v", err)
 	}
-	assertOwnerOnly(t, "adopted directory", dirDACL(t, dir), sid, true)
+	assertOwnerOnly(t, "adopted directory", dir, sid, true)
 }
 
 // TestPrivateAncestryRejectsANullDACL covers the descriptor that grants the
@@ -378,6 +406,77 @@ func descriptorBytes(control uint16, owner, dacl []byte) []byte {
 	descriptor = binary.LittleEndian.AppendUint32(descriptor, uint32(daclOffset))
 	descriptor = append(descriptor, owner...)
 	return append(descriptor, dacl...)
+}
+
+// Windows can render the local administrator's ACE as LA. Two accounts
+// with RID 500 still have distinct SIDs.
+func TestCheckOwnerOnlyDACL(t *testing.T) {
+	const (
+		user      = "S-1-5-21-1-2-3-500"
+		protected = seSelfRelative | seDACLPresent | 0x1000
+		auto      = protected | 0x0400
+		full      = 0x001F01FF
+		inherit   = 0x03 // OI | CI
+	)
+	owner := sidBytes(5, 21, 1, 2, 3, 500)
+	other := sidBytes(5, 21, 1, 2, 4, 500)
+	allow := aceBytes(aceTypeAccessAllowed, inherit, full, owner)
+	dir := aclBytes(allow)
+	invalidRevision := aclBytes(allow)
+	invalidRevision[0] = 0
+	file := aclBytes(aceBytes(aceTypeAccessAllowed, 0, full, owner))
+	for _, tc := range []struct {
+		name                string
+		control             uint16
+		acl                 []byte
+		directory, wantAuto bool
+	}{
+		{"protected directory", protected, dir, true, false},
+		{"auto-inherited directory", auto, dir, true, true},
+		{"protected file", protected, file, false, false},
+		{"auto-inherited file", auto, file, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := checkOwnerOnlyDACL(descriptorBytes(tc.control, owner, tc.acl), user, tc.directory)
+			if err != nil || got != tc.wantAuto {
+				t.Fatalf("auto-inherited = %v, err = %v, want %v, nil", got, err, tc.wantAuto)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name       string
+		control    uint16
+		owner, acl []byte
+		directory  bool
+	}{
+		{"wrong owner", auto, other, dir, true},
+		{"invalid ACL revision", auto, owner, invalidRevision, true},
+		{"another user", auto, owner, aclBytes(aceBytes(aceTypeAccessAllowed, inherit, full, sidBytes(5, 21, 1, 2, 3, 1001))), true},
+		{"system trustee", auto, owner, aclBytes(aceBytes(aceTypeAccessAllowed, inherit, full, sidBytes(5, 18))), true},
+		{"same RID in another domain", auto, owner, aclBytes(aceBytes(aceTypeAccessAllowed, inherit, full, other)), true},
+		{"extra grant", auto, owner, aclBytes(allow, aceBytes(aceTypeAccessAllowed, 0, fileWriteData, other)), true},
+		{"inherit-only grant", auto, owner, aclBytes(allow, aceBytes(aceTypeAccessAllowed, inherit|aceFlagInheritOnly, full, other)), true},
+		{"extra denial", auto, owner, aclBytes(allow, aceBytes(aceTypeAccessDenied, 0, full, other)), true},
+		{"callback", auto, owner, aclBytes(aceBytes(aceTypeAccessAllowedCallback, inherit, full, owner)), true},
+		{"inherited ACE", auto, owner, aclBytes(aceBytes(aceTypeAccessAllowed, inherit|0x10, full, owner)), true},
+		{"wider mask", auto, owner, aclBytes(aceBytes(aceTypeAccessAllowed, inherit, full|accessGenericAll, owner)), true},
+		{"reduced mask", auto, owner, aclBytes(aceBytes(aceTypeAccessAllowed, inherit, readControl, owner)), true},
+		{"missing inheritance", auto, owner, file, true},
+		{"inheritable file", protected, owner, dir, false},
+		{"unprotected", auto &^ 0x1000, owner, dir, true},
+		{"inheritance requested", auto | 0x0100, owner, dir, true},
+		{"NULL", auto, owner, nil, true},
+		{"empty", auto, owner, aclBytes(), true},
+		{"truncated ACE", auto, owner, aclBytes(allow[:len(allow)-1]), true},
+		{"trailing ACE data", auto, owner, aclBytes(aceBytes(aceTypeAccessAllowed, inherit, full, owner, 0, 0, 0, 0)), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := checkOwnerOnlyDACL(descriptorBytes(tc.control, tc.owner, tc.acl), user, tc.directory); err == nil {
+				t.Fatal("accepted a non-private or malformed descriptor")
+			}
+		})
+	}
 }
 
 func TestParseSecurityDescriptorReadsTheOwnerAndTheObjectsEntries(t *testing.T) {

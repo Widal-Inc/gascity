@@ -41,7 +41,6 @@ const (
 var (
 	advapi32                                                 = syscall.NewLazyDLL("advapi32.dll")
 	kernel32                                                 = syscall.NewLazyDLL("kernel32.dll")
-	procConvertSecurityDescriptorToStringSecurityDescriptorW = advapi32.NewProc("ConvertSecurityDescriptorToStringSecurityDescriptorW")
 	procConvertStringSecurityDescriptorToSecurityDescriptorW = advapi32.NewProc("ConvertStringSecurityDescriptorToSecurityDescriptorW")
 	procGetSecurityDescriptorDACL                            = advapi32.NewProc("GetSecurityDescriptorDacl")
 	procGetSecurityInfo                                      = advapi32.NewProc("GetSecurityInfo")
@@ -168,7 +167,7 @@ func tightenPrivateDir(path string) error {
 		if err := applyOwnerOnlyDACL(handle, sid, true); err != nil {
 			return fmt.Errorf("tightening private directory %q: %w", path, err)
 		}
-		if err := verifyHandleDACL(handle, sid, true); err != nil {
+		if _, err := verifyHandleDACL(handle, sid, true); err != nil {
 			return fmt.Errorf("verifying private directory %q: %w", path, err)
 		}
 	}
@@ -207,7 +206,7 @@ func confirmPrivateDir(path, sid string) error {
 	if err := verifyHandleOwner(handle, path, sid); err != nil {
 		return err
 	}
-	if err := verifyHandleDACL(handle, sid, true); err != nil {
+	if _, err := verifyHandleDACL(handle, sid, true); err != nil {
 		return fmt.Errorf("verifying private directory %q: %w", path, err)
 	}
 	return verifyPathStillNames(handle, path)
@@ -341,7 +340,7 @@ func verifyPrivateFileHandle(handle syscall.Handle, path, sid string) error {
 	if err := verifyHandleOwner(handle, path, sid); err != nil {
 		return err
 	}
-	if err := verifyHandleDACL(handle, sid, false); err != nil {
+	if _, err := verifyHandleDACL(handle, sid, false); err != nil {
 		return fmt.Errorf("verifying private file %q: %w", path, err)
 	}
 	return nil
@@ -624,50 +623,17 @@ func applyOwnerOnlyDACL(handle syscall.Handle, sid string, directory bool) error
 // exactly the DACL applyOwnerOnlyDACL leaves on a directory: owner-only,
 // protected and marked auto-inherited.
 func hasAppliedOwnerOnlyDACL(handle syscall.Handle, sid string) bool {
-	got, err := handleDACLString(handle)
-	if err != nil {
-		return false
-	}
-	return got == "D:PAI"+ownerOnlyDACL(sid, true)[len("D:P"):]
+	autoInherited, err := verifyHandleDACL(handle, sid, true)
+	return err == nil && autoInherited
 }
 
-func verifyHandleDACL(handle syscall.Handle, sid string, directory bool) error {
-	got, err := handleDACLString(handle)
+// verifyHandleDACL reports whether a verified private DACL is auto-inherited.
+func verifyHandleDACL(handle syscall.Handle, sid string, directory bool) (bool, error) {
+	descriptor, err := readHandleDescriptor(handle)
 	if err != nil {
-		return err
+		return false, err
 	}
-	want := ownerOnlyDACL(sid, directory)
-	autoInherited := "D:PAI" + want[len("D:P"):]
-	if got != want && got != autoInherited {
-		return fmt.Errorf("DACL is %q, want %q or %q", got, want, autoInherited)
-	}
-	return nil
-}
-
-func handleDACLString(handle syscall.Handle) (string, error) {
-	securityDescriptor, err := getHandleSecurityDescriptor(handle, daclSecurityInformation, nil)
-	if err != nil {
-		return "", err
-	}
-	defer syscall.LocalFree(syscall.Handle(securityDescriptor)) //nolint:errcheck
-
-	var raw *uint16
-	r1, _, e1 := procConvertSecurityDescriptorToStringSecurityDescriptorW.Call(
-		securityDescriptor,
-		uintptr(sddlRevision1),
-		uintptr(daclSecurityInformation),
-		uintptr(unsafe.Pointer(&raw)),
-		0,
-	)
-	if r1 == 0 {
-		if raw != nil {
-			_, _ = syscall.LocalFree(syscall.Handle(uintptr(unsafe.Pointer(raw))))
-		}
-		return "", e1
-	}
-	defer syscall.LocalFree(syscall.Handle(uintptr(unsafe.Pointer(raw)))) //nolint:errcheck
-
-	return utf16PtrToString(raw), nil
+	return checkOwnerOnlyDACL(descriptor, sid, directory)
 }
 
 func utf16PtrToString(raw *uint16) string {
