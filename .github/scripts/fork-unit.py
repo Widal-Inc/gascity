@@ -626,7 +626,7 @@ def load_records(directory):
 
 
 def check_needs(needs):
-    """Every job before this one must have succeeded: skipped and cancelled
+    """Every job before this one must have succeeded: skipped and canceled
     count as failed."""
     return [f"{job} {v.get('result')}" for job, v in sorted(needs.items()) if v.get("result") != "success"]
 

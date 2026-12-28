@@ -683,7 +683,7 @@ endpoints, credentials, timeouts, download and parallelism policy.
     test` does not cover (web pages, generated files, the lint tools' own
     tests), and the lint pass of `cmd/gc` and of everything else. A last job,
     **fork unit (all parts)**, fails unless every job before it succeeded
-    (skipped and cancelled count as failed) and what ran is exactly what the
+    (skipped and canceled count as failed) and what ran is exactly what the
     first job listed and what `cmd/gc`'s test program lists: it names any
     test, package or target that is missing or ran twice. A test that failed
     gets one second try, alone, on the same machine (never something that did
