@@ -79,6 +79,15 @@ type ordersLane struct {
 	lastPassReason string
 	passRan        bool
 
+	// The order-tracking retention clean-up runs on its own goroutine, one at a
+	// time, so a pass never waits for it (startOrderTrackingRetentionWatchdog).
+	// retentionMu guards the running flag and the cancel; retentionWG counts the
+	// goroutine for stopOrderTrackingRetention.
+	retentionMu      sync.Mutex
+	retentionRunning bool
+	retentionCancel  context.CancelFunc
+	retentionWG      sync.WaitGroup
+
 	// Pass counts by trigger, for observability and tests.
 	cadencePasses atomic.Int64
 	wakePasses    atomic.Int64
@@ -307,7 +316,7 @@ func (cr *CityRuntime) dispatchOrdersLocked(ctx context.Context, cityRoot string
 	// against the outgoing dispatcher.
 	cr.installPendingOrderDispatcherLocked(ctx)
 	cr.runOrderTrackingSweepWatchdog(cfg, now)
-	cr.runOrderTrackingRetentionWatchdog(cfg, now)
+	cr.startOrderTrackingRetentionWatchdog(ctx, cfg, now)
 	cr.runNudgeMailSweepWatchdog(cfg, now)
 	if cr.od != nil {
 		cr.od.dispatch(ctx, cityRoot, now)
