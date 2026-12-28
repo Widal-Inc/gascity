@@ -240,8 +240,13 @@ type CityRuntime struct {
 	orderSweepWatchdogNotClosedDue     time.Time
 	orderSweepWatchdogNotClosedBackoff time.Duration
 	orderTrackingRetentionWatchdogLast time.Time
-	nudgeMailSweepWatchdogLast         time.Time
-	wispIndexMigrationApplied          bool
+	// startingUp is true from the start of run() until the city is ready (or
+	// run() returns). The order-tracking retention clean-up does not start
+	// while it is set: it is bulk maintenance, and the city registering must
+	// not wait for it or compete with it.
+	startingUp                 atomic.Bool
+	nudgeMailSweepWatchdogLast time.Time
+	wispIndexMigrationApplied  bool
 
 	rec events.Recorder
 	cs  *controllerState // nil when controller-managed bead stores are unavailable
@@ -798,7 +803,11 @@ func (cr *CityRuntime) run(ctx context.Context) {
 	startupBegan := time.Now()
 	startupReady := make(chan struct{})
 	var readyOnce sync.Once
-	markReady := func() { readyOnce.Do(func() { close(startupReady) }) }
+	cr.startingUp.Store(true)
+	markReady := func() {
+		cr.startingUp.Store(false)
+		readyOnce.Do(func() { close(startupReady) })
+	}
 	defer markReady()
 	if total := cr.cfg.Daemon.StartReadyTimeoutDuration(); total > 0 {
 		go cr.startupReadinessWatchdog(ctx, startupReady, total/2, total)
@@ -905,6 +914,11 @@ func (cr *CityRuntime) run(ctx context.Context) {
 			return
 		}
 	}
+
+	// The order-tracking retention clean-up runs on its own goroutine, started
+	// by an order pass once the city is ready. Stop it and wait for it on every
+	// exit: it holds stores open, and shutdown drains them.
+	defer cr.stopOrderTrackingRetention()
 
 	// Dispatch due orders before startup session reconciliation. A cold-start
 	// reconcile can take minutes when it has stale or config-drifted sessions;
@@ -2371,15 +2385,92 @@ func bulkDeleteMaxAge(_ *config.City) time.Duration {
 // runOrderTrackingRetentionWatchdog deletes closed order-tracking beads that
 // are past their TTL (defaulting to 7d) and beyond the retain-10 floor, at
 // most once every orderTrackingRetentionWatchdogInterval. It deletes at most
-// orderTrackingRetentionWatchdogDeleteBudget beads per invocation. The orders
-// lane runs it with its pass's config snapshot.
+// orderTrackingRetentionWatchdogDeleteBudget beads per invocation, and it runs
+// to the end before it returns. The orders lane does not call it: a pass
+// would wait out the clean-up (a minute and a half or more against a busy
+// store) before it started any order, so the lane calls
+// startOrderTrackingRetentionWatchdog instead.
 func (cr *CityRuntime) runOrderTrackingRetentionWatchdog(cfg *config.City, now time.Time) {
-	if !cr.orderTrackingRetentionWatchdogLast.IsZero() &&
-		now.Sub(cr.orderTrackingRetentionWatchdogLast) < orderTrackingRetentionWatchdogInterval {
+	if !cr.orderTrackingRetentionWatchdogDue(now) {
 		return
 	}
 	cr.orderTrackingRetentionWatchdogLast = now
+	cr.pruneClosedOrderTracking(context.Background(), cfg, now)
+}
 
+// orderTrackingRetentionWatchdogDue reports whether the interval since the
+// last clean-up has passed at now.
+func (cr *CityRuntime) orderTrackingRetentionWatchdogDue(now time.Time) bool {
+	return cr.orderTrackingRetentionWatchdogLast.IsZero() ||
+		now.Sub(cr.orderTrackingRetentionWatchdogLast) >= orderTrackingRetentionWatchdogInterval
+}
+
+// startOrderTrackingRetentionWatchdog starts the retention clean-up on its
+// own goroutine when it is due, and returns at once, so neither an order pass
+// nor the city's start waits for it. One clean-up runs at a time: while one
+// is still running a due one is not started and the interval clock does not
+// move, so the next pass tries again. It does not start while the city is
+// starting up, and the clock does not move then either, so the first pass
+// after the city is ready starts it. The caller must hold the orders lane's
+// passMu, which guards the clock. stopOrderTrackingRetention ends it.
+func (cr *CityRuntime) startOrderTrackingRetentionWatchdog(ctx context.Context, cfg *config.City, now time.Time) {
+	if ctx.Err() != nil || cr.startingUp.Load() || !cr.orderTrackingRetentionWatchdogDue(now) {
+		return
+	}
+	lane := cr.ordersLaneOf()
+	lane.retentionMu.Lock()
+	if lane.retentionRunning {
+		lane.retentionMu.Unlock()
+		return
+	}
+	lane.retentionRunning = true
+	runCtx, cancel := context.WithCancel(ctx)
+	lane.retentionCancel = cancel
+	lane.retentionWG.Add(1)
+	lane.retentionMu.Unlock()
+	cr.orderTrackingRetentionWatchdogLast = now
+
+	go func() {
+		defer func() {
+			lane.retentionMu.Lock()
+			lane.retentionRunning = false
+			lane.retentionCancel = nil
+			lane.retentionMu.Unlock()
+			cancel()
+			lane.retentionWG.Done()
+		}()
+		cr.safeTick(func() {
+			cr.pruneClosedOrderTracking(runCtx, cfg, now)
+		}, orderTrackingRetentionSafeTickTrigger)
+	}()
+}
+
+// orderTrackingRetentionSafeTickTrigger names the retention goroutine in
+// safeTick panic lines.
+const orderTrackingRetentionSafeTickTrigger = "order-tracking-retention"
+
+// stopOrderTrackingRetention cancels the retention clean-up if one is running
+// and waits for it to end. The clean-up checks the cancel only between its
+// steps, so the wait is at most one store call.
+func (cr *CityRuntime) stopOrderTrackingRetention() {
+	lane := cr.ordersLaneOf()
+	lane.retentionMu.Lock()
+	if lane.retentionCancel != nil {
+		lane.retentionCancel()
+	}
+	lane.retentionMu.Unlock()
+	lane.retentionWG.Wait()
+}
+
+// pruneClosedOrderTracking is the retention clean-up itself: the backup-age
+// guard, then the bounded delete across the order-tracking stores. It does
+// not touch the interval clock. It stops at ctx: checked before the backup
+// guard, between stores, before each read of a store and right before the
+// delete, so a stop waits for at most one store call.
+func (cr *CityRuntime) pruneClosedOrderTracking(ctx context.Context, cfg *config.City, now time.Time) {
+	if ctx.Err() != nil {
+		return
+	}
 	// The cityPath guard is a test affordance: real controllers always set it,
 	// so the backup-age check below always runs in production.
 	if cr.cityPath != "" {
@@ -2402,7 +2493,14 @@ func (cr *CityRuntime) runOrderTrackingRetentionWatchdog(cfg *config.City, now t
 
 	policy := orderTrackingRetentionPolicyForConfig(cfg)
 	deleted, sweepErr := sweepClosedOrderTrackingRetentionAcrossStoresBounded(
-		stores, now, policy, nil, orderTrackingRetentionWatchdogDeleteBudget)
+		ctx, stores, now, policy, nil, orderTrackingRetentionWatchdogDeleteBudget)
+	if ctx.Err() != nil {
+		// Stopped: whatever the sweep reports is the stop, not a failure.
+		if deleted > 0 && cr.stderr != nil {
+			fmt.Fprintf(cr.stderr, "%s: order-tracking retention watchdog: pruned %d closed bead(s)\n", cr.logPrefix, deleted) //nolint:errcheck // best-effort stderr
+		}
+		return
+	}
 	if err := errors.Join(storeErr, sweepErr); err != nil && cr.stderr != nil {
 		fmt.Fprintf(cr.stderr, "%s: order-tracking retention watchdog: %v\n", cr.logPrefix, err) //nolint:errcheck // best-effort stderr
 	}

@@ -9,6 +9,11 @@ resource = "test_target"
 calls = 8
 
 [[count]]
+path = ".github/workflows/fork-unit.yml"
+resource = "test_target"
+calls = 1
+
+[[count]]
 path = ".github/workflows/fork-verify.yml"
 resource = "test_target"
 calls = 5
