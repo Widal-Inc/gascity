@@ -27,6 +27,9 @@ const (
 	// of the owner, group, SACL and DACL.
 	securityDescriptorHeaderSize = 20
 	seDACLPresent                = 0x0004
+	seDACLAutoInheritReq         = 0x0100
+	seDACLAutoInherited          = 0x0400
+	seDACLProtected              = 0x1000
 	seSelfRelative               = 0x8000
 	aclHeaderSize                = 8 // AclRevision, Sbz1, AclSize, AceCount, Sbz2
 	aceHeaderSize                = 4 // AceType, AceFlags, AceSize
@@ -93,6 +96,14 @@ type allowEntry struct {
 }
 
 func readHandleSecurity(handle syscall.Handle) (handleSecurity, error) {
+	descriptor, err := readHandleDescriptor(handle)
+	if err != nil {
+		return handleSecurity{}, err
+	}
+	return parseSecurityDescriptor(descriptor)
+}
+
+func readHandleDescriptor(handle syscall.Handle) ([]byte, error) {
 	descriptor := make([]byte, 512)
 	for {
 		var needed uint32
@@ -107,10 +118,10 @@ func readHandleSecurity(handle syscall.Handle) (handleSecurity, error) {
 			if needed > 0 && int(needed) <= len(descriptor) {
 				descriptor = descriptor[:needed]
 			}
-			return parseSecurityDescriptor(descriptor)
+			return descriptor, nil
 		}
 		if !errors.Is(e1, syscall.ERROR_INSUFFICIENT_BUFFER) || int(needed) <= len(descriptor) {
-			return handleSecurity{}, e1
+			return nil, e1
 		}
 		descriptor = make([]byte, needed)
 	}
@@ -118,37 +129,97 @@ func readHandleSecurity(handle syscall.Handle) (handleSecurity, error) {
 
 // parseSecurityDescriptor reads the owner and the object's own allow entries
 // from a self-relative security descriptor.
-//
-// A descriptor without a DACL and one whose DACL is NULL both grant every
-// account full access, so neither is read as "nothing granted".
 func parseSecurityDescriptor(descriptor []byte) (handleSecurity, error) {
-	if len(descriptor) < securityDescriptorHeaderSize {
-		return handleSecurity{}, fmt.Errorf("the security descriptor is %d bytes, shorter than its own header", len(descriptor))
-	}
-	control := binary.LittleEndian.Uint16(descriptor[2:4])
-	if control&seSelfRelative == 0 {
-		return handleSecurity{}, errors.New("the security descriptor is not in self-relative form")
-	}
-	owner, err := parseSID(descriptor, int(binary.LittleEndian.Uint32(descriptor[4:8])))
-	if err != nil {
-		return handleSecurity{}, fmt.Errorf("reading the owner: %w", err)
-	}
-	daclOffset := int(binary.LittleEndian.Uint32(descriptor[16:20]))
-	if control&seDACLPresent == 0 || daclOffset == 0 {
-		return handleSecurity{}, errors.New("the security descriptor has no DACL or a NULL one, which grants every account full access")
-	}
-	if daclOffset < securityDescriptorHeaderSize || daclOffset > len(descriptor)-aclHeaderSize {
-		return handleSecurity{}, fmt.Errorf("the DACL offset %d lies outside the %d-byte security descriptor", daclOffset, len(descriptor))
-	}
-	daclSize := int(binary.LittleEndian.Uint16(descriptor[daclOffset+2 : daclOffset+4]))
-	if daclSize > len(descriptor)-daclOffset {
-		return handleSecurity{}, fmt.Errorf("the %d-byte DACL runs past the end of the security descriptor", daclSize)
-	}
-	allows, err := parseAllowEntries(descriptor[daclOffset : daclOffset+daclSize])
+	parts, err := splitSecurityDescriptor(descriptor)
 	if err != nil {
 		return handleSecurity{}, err
 	}
-	return handleSecurity{owner: owner, allows: allows}, nil
+	allows, err := parseAllowEntries(parts.dacl)
+	if err != nil {
+		return handleSecurity{}, err
+	}
+	return handleSecurity{owner: parts.owner, allows: allows}, nil
+}
+
+type descriptorParts struct {
+	control uint16
+	owner   string
+	dacl    []byte
+}
+
+// A descriptor without a DACL and one whose DACL is NULL both grant every
+// account full access, so neither is read as "nothing granted".
+func splitSecurityDescriptor(descriptor []byte) (descriptorParts, error) {
+	if len(descriptor) < securityDescriptorHeaderSize {
+		return descriptorParts{}, fmt.Errorf("the security descriptor is %d bytes, shorter than its own header", len(descriptor))
+	}
+	control := binary.LittleEndian.Uint16(descriptor[2:4])
+	if control&seSelfRelative == 0 {
+		return descriptorParts{}, errors.New("the security descriptor is not in self-relative form")
+	}
+	owner, err := parseSID(descriptor, int(binary.LittleEndian.Uint32(descriptor[4:8])))
+	if err != nil {
+		return descriptorParts{}, fmt.Errorf("reading the owner: %w", err)
+	}
+	daclOffset := int(binary.LittleEndian.Uint32(descriptor[16:20]))
+	if control&seDACLPresent == 0 || daclOffset == 0 {
+		return descriptorParts{}, errors.New("the security descriptor has no DACL or a NULL one, which grants every account full access")
+	}
+	if daclOffset < securityDescriptorHeaderSize || daclOffset > len(descriptor)-aclHeaderSize {
+		return descriptorParts{}, fmt.Errorf("the DACL offset %d lies outside the %d-byte security descriptor", daclOffset, len(descriptor))
+	}
+	daclSize := int(binary.LittleEndian.Uint16(descriptor[daclOffset+2 : daclOffset+4]))
+	if daclSize > len(descriptor)-daclOffset {
+		return descriptorParts{}, fmt.Errorf("the %d-byte DACL runs past the end of the security descriptor", daclSize)
+	}
+	return descriptorParts{control: control, owner: owner, dacl: descriptor[daclOffset : daclOffset+daclSize]}, nil
+}
+
+// checkOwnerOnlyDACL verifies the exact private ACL and reports whether it
+// carries the auto-inherited bit. SDDL can abbreviate a trustee as LA, so
+// compare the SID from the ACE itself. Check the raw ACE count because
+// parseAllowEntries intentionally skips denials and inherit-only entries.
+func checkOwnerOnlyDACL(descriptor []byte, sid string, directory bool) (bool, error) {
+	parts, err := splitSecurityDescriptor(descriptor)
+	if err != nil {
+		return false, err
+	}
+	if parts.owner != sid {
+		return false, fmt.Errorf("owner SID is %s, want %s", parts.owner, sid)
+	}
+	if parts.control&(seDACLProtected|seDACLAutoInheritReq) != seDACLProtected {
+		return false, fmt.Errorf("expected a protected DACL without an inheritance request, control %#x", parts.control)
+	}
+	acl := parts.dacl
+	const sidOffset = aceHeaderSize + aceMaskSize
+	if len(acl) < aclHeaderSize+sidOffset+sidHeaderSize || binary.LittleEndian.Uint16(acl[4:6]) != 1 {
+		return false, errors.New("expected exactly one complete DACL entry")
+	}
+	if descriptor[0] != 1 || (acl[0] != 2 && acl[0] != 4) { // ACL_REVISION or ACL_REVISION_DS
+		return false, fmt.Errorf("unsupported descriptor revision %d or ACL revision %d", descriptor[0], acl[0])
+	}
+	ace := acl[aclHeaderSize:]
+	size := int(binary.LittleEndian.Uint16(ace[2:4]))
+	if size > len(ace) || size != sidOffset+sidHeaderSize+4*int(ace[sidOffset+1]) {
+		return false, fmt.Errorf("invalid private DACL entry size %d", size)
+	}
+	var flags byte
+	if directory {
+		flags = 0x03 // OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+	}
+	const fileAllAccess = 0x001F01FF
+	mask := binary.LittleEndian.Uint32(ace[aceHeaderSize:sidOffset])
+	if ace[0] != aceTypeAccessAllowed || ace[1] != flags || mask != fileAllAccess {
+		return false, fmt.Errorf("expected a full-access allow entry with flags %#x, got type %#x, flags %#x, mask %#x", flags, ace[0], ace[1], mask)
+	}
+	trustee, err := parseSID(ace[:size], sidOffset)
+	if err != nil {
+		return false, fmt.Errorf("reading private DACL trustee: %w", err)
+	}
+	if trustee != sid {
+		return false, fmt.Errorf("private DACL grants access to SID %s, want %s", trustee, sid)
+	}
+	return parts.control&seDACLAutoInherited != 0, nil
 }
 
 // parseSID returns the string form of the SID at offset in buf, refusing one
