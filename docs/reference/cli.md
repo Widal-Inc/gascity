@@ -4182,6 +4182,9 @@ alone: no session of any rig is probed and the controller is not asked, so
 the answer takes the same short time on a busy host as on an idle one. Use it
 when only the rigs' names, paths and suspension are needed. "running" is then
 false for every rig, the HQ entry included, and summary.running is 0.
+"suspended" is then taken from the suspension state and suspended_on_start
+alone: the default list also reports a rig as suspended when every agent
+session of the rig is suspended, and --no-running does not.
 
 ```
 gc rig list [flags]
