@@ -65,7 +65,13 @@ route: that costs more than one full read.
 A provider-owned direct Dolt scope can enter the native store with an
 unavailable `bd context` only when read-only SQL independently confirms the
 scope's project identity and compatible schema. The probe and runtime env
-must resolve the same provider-owned endpoint and scope database. Preserve
+must resolve the same provider-owned endpoint and scope database. The probe
+opens the database, and the projection and reopen checks compare, with the one
+password the shared auth projection selects for that endpoint (`GC_DOLT_PASSWORD`,
+else bd's credentials file at its default path), carried beside the target and
+never in `contract.DoltConnectionTarget`; a session whose password is only in
+that file gets the native store, and a wrong or missing one fails the login and
+falls back through bd without the password in any message. Preserve
 bd's config and ownership journal, and let unsupported authentication or
 conflicting selectors fall back through bd without inheriting another scope's
 provider-owned endpoint or credentials. A native handle pins the provider-owned

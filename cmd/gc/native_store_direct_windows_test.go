@@ -147,7 +147,7 @@ func TestIdentityCheckProbesBdsServerForAProviderOwnedDirectScope(t *testing.T) 
 	city := t.TempDir()
 	writeBdDirectScope(t, city, city, bdDirectScope{doltMode: "server", projectID: "p1", serverPID: pid, serverPort: strconv.Itoa(port), ready: true})
 
-	target, ok, err := preflightProbeTarget(city, city)
+	target, _, ok, err := preflightProbeTarget(city, city)
 	if err != nil || !ok {
 		t.Fatalf("preflightProbeTarget = (%+v, %v, %v), want bd's server", target, ok, err)
 	}
@@ -185,7 +185,7 @@ func TestIdentityCheckRejectsProviderOwnedDirectScopeWhenRecordedPIDDoesNotOwnPo
 				serverPort: strconv.Itoa(port), ready: true,
 			})
 
-			target, accepted, err := preflightProbeTarget(city, scope)
+			target, _, accepted, err := preflightProbeTarget(city, scope)
 			databaseID, read, readErr := preflightDatabaseProjectIDReader(city)(scope)
 			t.Logf("accepted=%v target=%+v err=%v databaseID=%q read=%v readErr=%v", accepted, target, err, databaseID, read, readErr)
 			if accepted || read {
@@ -249,7 +249,7 @@ func TestIdentityCheckProbesNoOtherNonCanonicalScope(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if target, ok, err := preflightProbeTarget(city, city); ok || err != nil {
+			if target, _, ok, err := preflightProbeTarget(city, city); ok || err != nil {
 				t.Fatalf("preflightProbeTarget = (%+v, %v, %v), want no endpoint", target, ok, err)
 			}
 		})
