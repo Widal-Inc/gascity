@@ -599,10 +599,10 @@ func TestBazelMultiLaneLaneList(t *testing.T) {
 		unit               bool
 	}{
 		{"fork, no runner of its own", "31337", "", false},
-		{"fork, runner named", "31337", "widal-fork-linux", true},
+		{"fork, runner named", "31337", "self-hosted-linux", true},
 		{"fork, hosted runner named", "31337", "ubuntu-24.04", true},
 		{"upstream, no variable", gastownhallOwnerID, "", true},
-		{"upstream, variable set", gastownhallOwnerID, "widal-fork-linux", true},
+		{"upstream, variable set", gastownhallOwnerID, "self-hosted-linux", true},
 	} {
 		for _, event := range multiLaneEvents {
 			for _, mode := range multiLaneModes {
@@ -1266,14 +1266,14 @@ var forkRepoEventCases = []struct {
 		name: "PR within a fork from a branch of the fork itself, a runner named", upstream: false,
 		github: map[string]any{"event_name": "pull_request", "repository": "someone/gascity", "repository_owner": "someone", "repository_owner_id": "31337", "actor": "someone", "ref": "refs/pull/12/merge"},
 		event:  `{"action": "opened", "number": 12, "pull_request": {"number": 12, "user": {"login": "someone"}, "head": {"ref": "fix", "repo": {"full_name": "someone/gascity", "fork": true}}, "base": {"ref": "main", "repo": {"full_name": "someone/gascity", "fork": true}}}, "repository": {"full_name": "someone/gascity", "fork": true, "default_branch": "main", "owner": {"login": "someone", "id": 31337}}}`,
-		extra:  map[string]any{"vars.FORK_HEAVY_RUNNER": "widal-fork-linux"},
-		mode:   "local", rfMode: "local", forkUnitRunner: "widal-fork-linux",
+		extra:  map[string]any{"vars.FORK_HEAVY_RUNNER": "self-hosted-linux"},
+		mode:   "local", rfMode: "local", forkUnitRunner: "self-hosted-linux",
 	},
 	{
 		name: "PR within a fork from another fork of it, a runner named", upstream: false,
 		github: map[string]any{"event_name": "pull_request", "repository": "someone/gascity", "repository_owner": "someone", "repository_owner_id": "31337", "actor": "someone", "ref": "refs/pull/12/merge"},
 		event:  `{"action": "opened", "number": 6969, "pull_request": {"number": 6969, "user": {"login": "someone"}, "head": {"ref": "fix", "repo": {"full_name": "stranger/gascity", "fork": true}}, "base": {"ref": "main", "repo": {"full_name": "someone/gascity", "fork": true}}}, "repository": {"full_name": "someone/gascity", "fork": true, "default_branch": "main", "owner": {"login": "someone", "id": 31337}}}`,
-		extra:  map[string]any{"vars.FORK_HEAVY_RUNNER": "widal-fork-linux"},
+		extra:  map[string]any{"vars.FORK_HEAVY_RUNNER": "self-hosted-linux"},
 		mode:   "local", rfMode: "local", forkUnitRunner: "ubuntu-24.04",
 	},
 	{
