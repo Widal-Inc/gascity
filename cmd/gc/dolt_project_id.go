@@ -601,6 +601,15 @@ func formatLegacyL2L3MismatchError(l2, l3 string) error {
 // NOT Close it. The previous per-call sql.Open+Close pattern here was the
 // 2,618-TIME_WAIT hotspot (city-scale plan item 1.2).
 func managedDoltOpenDatabase(host, port, user, database string) (*sql.DB, error) {
+	return managedDoltOpenDatabaseWithPassword(host, port, user, managedDoltPassword(), database)
+}
+
+// managedDoltOpenDatabaseWithPassword is managedDoltOpenDatabase for a caller
+// that already holds the password the shared auth projection selected for the
+// endpoint, such as a provider-owned scope whose password is only in bd's
+// credentials file. The pool key holds the password, so a different password
+// opens a different handle.
+func managedDoltOpenDatabaseWithPassword(host, port, user, password, database string) (*sql.DB, error) {
 	host = managedDoltConnectHost(host)
 	port = strings.TrimSpace(port)
 	if port == "" {
@@ -614,10 +623,16 @@ func managedDoltOpenDatabase(host, port, user, database string) (*sql.DB, error)
 	if database == "" {
 		return nil, fmt.Errorf("missing database")
 	}
-	return doltpool.Open(host, port, user, managedDoltPassword(), database)
+	return doltpool.Open(host, port, user, password, database)
 }
 
 func managedDoltOpenDatabaseSocket(socket, user, database string) (*sql.DB, error) {
+	return managedDoltOpenDatabaseSocketWithPassword(socket, user, managedDoltPassword(), database)
+}
+
+// managedDoltOpenDatabaseSocketWithPassword is managedDoltOpenDatabaseSocket
+// with the caller's own password, as managedDoltOpenDatabaseWithPassword.
+func managedDoltOpenDatabaseSocketWithPassword(socket, user, password, database string) (*sql.DB, error) {
 	socket = strings.TrimSpace(socket)
 	if socket == "" {
 		return nil, fmt.Errorf("missing socket")
@@ -630,7 +645,7 @@ func managedDoltOpenDatabaseSocket(socket, user, database string) (*sql.DB, erro
 	if database == "" {
 		return nil, fmt.Errorf("missing database")
 	}
-	return doltpool.OpenSocket(socket, user, managedDoltPassword(), database)
+	return doltpool.OpenSocket(socket, user, password, database)
 }
 
 func readManagedMetadataProjectID(metadataPath string) (string, error) {

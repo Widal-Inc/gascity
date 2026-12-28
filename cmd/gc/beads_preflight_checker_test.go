@@ -14,6 +14,7 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/beads/proxyendpoint"
 	"github.com/gastownhall/gascity/internal/config"
+	"github.com/gastownhall/gascity/internal/doltauth"
 )
 
 // TestNewBeadsPreflightCheckerWiresDatabaseSchemaCursors pins the
@@ -775,5 +776,156 @@ func TestProviderOwnedDirectNativeReopenRevalidatesBinding(t *testing.T) {
 	}
 	if _, err := verifyProviderOwnedDirectNativeOpen(ctx, city, city, env, proof); err == nil {
 		t.Fatal("reconnect accepted ahead-of-library schema")
+	}
+}
+
+// writeProviderOwnedDirectCredentialsFile writes bd's credentials file at its
+// default path with one [host:port] section.
+func writeProviderOwnedDirectCredentialsFile(t *testing.T, host, port, password string) string {
+	t.Helper()
+	path := doltauth.DefaultCredentialsPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	contents := "[" + host + ":" + port + "]\npassword=" + password + "\n"
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func writeProviderOwnedDirectTestCity(t *testing.T, port string) string {
+	t.Helper()
+	city := t.TempDir()
+	if err := os.WriteFile(filepath.Join(city, "city.toml"), []byte("[workspace]\nname = \"fixture\"\n[beads]\nprovider = \"bd\"\nallow_schema_behind_migrate = true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeProviderOwnedDirectTestScope(t, city, "hq", "fixture-project", port, "")
+	journalCityScopeOwnership(t, city, city, providerScopeIntent{Transport: "direct", Target: "external"})
+	return city
+}
+
+// A session whose password is only in bd's credentials file gets the native
+// store: the probe hands on the password the shared auth projection selects,
+// and the native projection carries the same one.
+func TestProviderOwnedDirectProbeUsesThePasswordFromTheCredentialsFile(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		env          map[string]string
+		serverJSON   bool
+		sectionPort  string
+		wantOK       bool
+		wantPassword string
+	}{
+		{name: "password only in the credentials file", wantOK: true, wantPassword: "file-secret"},
+		{name: "password in the environment wins over the file", env: map[string]string{"GC_DOLT_PASSWORD": "env-secret"}, wantOK: true, wantPassword: "env-secret"},
+		{name: "no section for this server", sectionPort: "4407", wantOK: true},
+		{name: "credentials file path override", env: map[string]string{"BEADS_CREDENTIALS_FILE": "/nonexistent/credentials"}},
+		{name: "credential command", env: map[string]string{"BEADS_DOLT_CREDENTIAL_COMMAND": "unused"}},
+		{name: "server.json beside the credentials file", serverJSON: true},
+		{name: "ambient beads password that the file does not hold", env: map[string]string{"BEADS_DOLT_PASSWORD": "other-secret"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearProviderOwnedDirectTestEnv(t)
+			for key, value := range tc.env {
+				t.Setenv(key, value)
+			}
+			section := tc.sectionPort
+			if section == "" {
+				section = "4406"
+			}
+			credentials := writeProviderOwnedDirectCredentialsFile(t, "127.0.0.1", section, "file-secret")
+			if tc.serverJSON {
+				if err := os.WriteFile(filepath.Join(filepath.Dir(credentials), "server.json"), []byte("{}"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			city := writeProviderOwnedDirectTestCity(t, "4406")
+			target, password, ok, err := providerOwnedTCPProbeTargetAuth(city, city)
+			if err != nil || ok != tc.wantOK {
+				t.Fatalf("probe = (%+v, ok=%v, err=%v), want ok=%v", target, ok, err, tc.wantOK)
+			}
+			if password != tc.wantPassword {
+				t.Fatal("probe handed on a different password than the shared projection selects")
+			}
+			if _, wrapped, err := providerOwnedTCPProbeTarget(city, city); err != nil || wrapped != ok {
+				t.Fatalf("providerOwnedTCPProbeTarget ok = %v, err = %v; want %v", wrapped, err, ok)
+			}
+			if !ok {
+				return
+			}
+			env, err := nativeDoltOpenEnvForScope(city, &config.City{}, city)
+			if err != nil {
+				t.Fatalf("native projection: %v", err)
+			}
+			if env["BEADS_DOLT_PASSWORD"] != password {
+				t.Fatal("native projection carries a different password than the probe opens with")
+			}
+			// Nothing leaks into the environment of a process that had none.
+			for _, key := range []string{"GC_DOLT_PASSWORD", "BEADS_DOLT_PASSWORD"} {
+				if got, want := os.Getenv(key), tc.env[key]; got != want {
+					t.Fatalf("process environment %s changed", key)
+				}
+			}
+		})
+	}
+}
+
+// With a real server, a password that is only in bd's credentials file lets
+// gc confirm the database's project itself. A wrong password, or none, is
+// refused without the password in the error.
+func TestProviderOwnedDirectNativeOpenWithPasswordOnlyInCredentialsFile(t *testing.T) {
+	clearProviderOwnedDirectTestEnv(t)
+	const projectID = "fixture-project"
+	port, cleanup := startProjectIDTestServer(t, append(seedDatabaseProjectIDQueries(projectID),
+		"CREATE TABLE schema_migrations (version INT PRIMARY KEY)",
+		fmt.Sprintf("INSERT INTO schema_migrations VALUES (%d)", beads.SchemaCursorMain),
+	)...)
+	defer cleanup()
+	// The server helper exports its password for the process; this session has
+	// it only in the credentials file.
+	t.Setenv("GC_DOLT_PASSWORD", "")
+	writeProviderOwnedDirectCredentialsFile(t, "127.0.0.1", port, "secret")
+	city := writeProviderOwnedDirectTestCity(t, port)
+	ctx := context.Background()
+
+	env, err := nativeDoltOpenEnvForScopeContext(ctx, city, nil, city)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := verifyProviderOwnedDirectNativeOpen(ctx, city, city, env, nil)
+	if err != nil || proof == nil || proof.projectID != projectID {
+		t.Fatalf("proof = %+v, err = %v; want the database's project %q", proof, err, projectID)
+	}
+	if id, ok, err := preflightDatabaseProjectIDReader(city)(city); err != nil || !ok || id != projectID {
+		t.Fatalf("project id reader = (%q, %v, %v)", id, ok, err)
+	}
+	if cursors, ok, err := preflightDatabaseSchemaCursorsReader(city)(city); err != nil || !ok || cursors.Main != beads.SchemaCursorMain {
+		t.Fatalf("schema cursor reader = (%+v, %v, %v)", cursors, ok, err)
+	}
+
+	for _, tc := range []struct{ name, contents string }{
+		{name: "wrong password", contents: "[127.0.0.1:" + port + "]\npassword=wrong-secret\n"},
+		{name: "no password in the section", contents: "[127.0.0.1:" + port + "]\n"},
+		{name: "no section for the server", contents: "[127.0.0.1:1]\npassword=secret\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(doltauth.DefaultCredentialsPath(), []byte(tc.contents), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			env, err := nativeDoltOpenEnvForScopeContext(ctx, city, nil, city)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = verifyProviderOwnedDirectNativeOpen(ctx, city, city, env, nil)
+			if err == nil {
+				t.Fatal("native open accepted a database it could not log in to")
+			}
+			for _, secret := range []string{"secret", "wrong-secret"} {
+				if strings.Contains(err.Error(), secret) {
+					t.Fatalf("error names a password: %v", err)
+				}
+			}
+		})
 	}
 }
