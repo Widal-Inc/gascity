@@ -181,7 +181,7 @@ the tick never waits on order gates.
   and never while the city is starting, so neither an order nor the city's
   start waits for it. It screens its candidates together (one read of the open
   items, then closed parents read by id), re-checks the ones it deletes just
-  before the delete, and stops with the lane. The preflight
+  before the delete. The lane cancels it when it stops and waits for it. The preflight
   waits at most 30 seconds for a Dolt recover, counted from when the
   recover started; past that the pass carries on and the recover keeps
   running, so a slow recover never holds up dispatch. A panic

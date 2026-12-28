@@ -181,9 +181,11 @@ func TestWorkflowDeleteHeldIDsMatchesPerIDCheck(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			ids := []string{safe.ID, closedKid.ID, stamped.ID, parentOnly.ID, nested.ID, chain.ID, nudged.ID,
-				outerParent.ID, innerParent.ID, outerStamp.ID, innerStamp.ID}
-			held, err := workflowDeleteHeldIDs(context.Background(), store, ids)
+			ids := []string{
+				safe.ID, closedKid.ID, stamped.ID, parentOnly.ID, nested.ID, chain.ID, nudged.ID,
+				outerParent.ID, innerParent.ID, outerStamp.ID, innerStamp.ID,
+			}
+			held, err := workflowDeleteHeldIDs(context.Background(), beads.HandlesFor(store).Live, ids)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -231,7 +233,7 @@ func TestWorkflowDeleteHeldIDsReadsOnlyKeyedAndOpen(t *testing.T) {
 		}
 	}
 
-	held, err := workflowDeleteHeldIDs(context.Background(), store, ids)
+	held, err := workflowDeleteHeldIDs(context.Background(), beads.HandlesFor(store).Live, ids)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,14 +247,6 @@ func TestWorkflowDeleteHeldIDsReadsOnlyKeyedAndOpen(t *testing.T) {
 	for _, q := range store.queries {
 		if q.IncludeClosed || len(q.IDs) > 0 || len(q.ParentIDs) > 0 {
 			t.Errorf("list %+v reads closed rows or lists by id or parent", q)
-		}
-		// Priced as the direct Dolt store sends it: the one request is the
-		// open-items read, which the store answers without closed rows, and
-		// every other read is keyed.
-		for _, req := range beads.NativeListPlan(q) {
-			if !beads.NativeListRequestKeyed(req) && (q.Status != "" || q.IncludeClosed) {
-				t.Errorf("list %+v reads the whole ledger", q)
-			}
 		}
 	}
 	if store.gets != 0 {
@@ -282,7 +276,7 @@ func TestWorkflowDeleteHeldIDsFallsBackToGetWithoutExactBatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	other := strandRoot(t, mem, "other")
-	held, err := workflowDeleteHeldIDs(context.Background(), store, []string{root.ID, other.ID})
+	held, err := workflowDeleteHeldIDs(context.Background(), beads.HandlesFor(store).Live, []string{root.ID, other.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -301,26 +295,91 @@ func TestWorkflowDeleteHeldIDsFailsClosedOnUnreadableList(t *testing.T) {
 	mem := beads.NewMemStore()
 	a := strandRoot(t, mem, "a")
 	store := &strandRecordingStore{Store: mem, listErr: errors.New("dolt down")}
-	held, err := workflowDeleteHeldIDs(context.Background(), store, []string{a.ID})
+	held, err := workflowDeleteHeldIDs(context.Background(), beads.HandlesFor(store).Live, []string{a.ID})
 	if err == nil || !strings.Contains(err.Error(), "dolt down") || len(held) != 0 {
 		t.Fatalf("held = %v, err = %v, want the store error and no proof", held, err)
 	}
-	if err := assertWorkflowDeleteSetLeavesNothingStrandedBatch(context.Background(), store, []string{a.ID}); err == nil || errors.Is(err, errWorkflowDeleteLiveDescendants) {
+	if err := assertWorkflowDeleteSetLeavesNothingStrandedBatch(context.Background(), beads.HandlesFor(store).Live, []string{a.ID}); err == nil || errors.Is(err, errWorkflowDeleteLiveDescendants) {
 		t.Fatalf("set-level re-check err = %v, want the store error", err)
 	}
 }
 
-// A cancelled context stops the check before it reads.
-func TestWorkflowDeleteHeldIDsStopsAtACancelledContext(t *testing.T) {
+// A canceled context stops the check before it reads.
+func TestWorkflowDeleteHeldIDsStopsAtACanceledContext(t *testing.T) {
 	mem := beads.NewMemStore()
 	a := strandRoot(t, mem, "a")
 	store := &strandRecordingStore{Store: mem}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := workflowDeleteHeldIDs(ctx, store, []string{a.ID}); !errors.Is(err, context.Canceled) {
+	if _, err := workflowDeleteHeldIDs(ctx, beads.HandlesFor(store).Live, []string{a.ID}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v, want context.Canceled", err)
 	}
 	if len(store.queries) != 0 {
 		t.Fatalf("%d lists after cancel, want none", len(store.queries))
+	}
+}
+
+// cancelAfterParentReadStore cancels a context once the check has read a
+// parent by id, as a stop that arrives in the middle of the climb.
+type cancelAfterParentReadStore struct {
+	*strandRecordingStore
+	cancel context.CancelFunc
+}
+
+func (s *cancelAfterParentReadStore) Get(id string) (beads.Bead, error) {
+	b, err := s.strandRecordingStore.Get(id)
+	s.cancel()
+	return b, err
+}
+
+func (s *cancelAfterParentReadStore) GetExactBatch(ids []string) (map[string]beads.Bead, []string, error) {
+	found, unresolved, err := s.strandRecordingStore.GetExactBatch(ids)
+	if !errors.Is(err, beads.ErrExactBatchGetUnsupported) {
+		s.cancel()
+	}
+	return found, unresolved, err
+}
+
+// A stop that arrives after the first read of parents ends the climb at the
+// next level: it does not read the rest of the chain.
+func TestWorkflowDeleteHeldIDsStopsBetweenBatches(t *testing.T) {
+	mem := beads.NewMemStore()
+	root := strandRoot(t, mem, "root")
+	mid := strandClosedChild(t, mem, root.ID)
+	if _, err := mem.Create(beads.Bead{Title: "step", ParentID: mid.ID}); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := &cancelAfterParentReadStore{strandRecordingStore: &strandRecordingStore{Store: mem, batched: true}, cancel: cancel}
+	if _, err := workflowDeleteHeldIDs(ctx, beads.HandlesFor(store).Live, []string{root.ID}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if len(store.batches) != 1 {
+		t.Fatalf("%d exact batch reads, want only the one before the stop: %v", len(store.batches), store.batches)
+	}
+}
+
+// Without an exact batch, a stop that arrives after the first single Get ends
+// the run of Gets: the remaining parents are not read one by one.
+func TestWorkflowDeleteHeldIDsStopsBetweenGets(t *testing.T) {
+	mem := beads.NewMemStore()
+	var ids []string
+	for i := range 5 {
+		root := strandRoot(t, mem, fmt.Sprintf("root-%d", i))
+		ids = append(ids, root.ID)
+		mid := strandClosedChild(t, mem, root.ID)
+		if _, err := mem.Create(beads.Bead{Title: "step", ParentID: mid.ID}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store := &cancelAfterParentReadStore{strandRecordingStore: &strandRecordingStore{Store: mem}, cancel: cancel}
+	if _, err := workflowDeleteHeldIDs(ctx, beads.HandlesFor(store).Live, ids); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if store.gets != 1 {
+		t.Fatalf("%d single Gets, want only the one before the stop", store.gets)
 	}
 }

@@ -36,22 +36,22 @@ const workflowDeleteStrandBatchSize = 200
 //     gc.root_bead_id is that candidate. That is the descending walk's answer
 //     or stricter: the walk follows a graph dependent only when it carries the
 //     root's stamp, which is the second case.
-func workflowDeleteHeldIDs(ctx context.Context, store beads.Store, ids []string) (map[string][]string, error) {
+func workflowDeleteHeldIDs(ctx context.Context, live beads.LiveReader, ids []string) (map[string][]string, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
-	return screenOpenDescendants(ctx, beads.HandlesFor(store).Live, strandIDSet(ids))
+	return screenOpenDescendants(ctx, live, strandIDSet(ids))
 }
 
 // assertWorkflowDeleteSetLeavesNothingStrandedBatch is the set-level re-check
 // the retention sweep makes just before it deletes ids: the same climb as
 // workflowDeleteHeldIDs, refusing the whole set when any id is held,
 // and failing closed when the store cannot answer.
-func assertWorkflowDeleteSetLeavesNothingStrandedBatch(ctx context.Context, store beads.Store, ids []string) error {
+func assertWorkflowDeleteSetLeavesNothingStrandedBatch(ctx context.Context, live beads.LiveReader, ids []string) error {
 	if len(ids) == 0 {
 		return nil
 	}
-	held, err := workflowDeleteHeldIDs(ctx, store, ids)
+	held, err := workflowDeleteHeldIDs(ctx, live, ids)
 	if err != nil {
 		return fmt.Errorf("checking live descendants of %d beads: %w", len(ids), err)
 	}
@@ -65,7 +65,7 @@ func assertWorkflowDeleteSetLeavesNothingStrandedBatch(ctx context.Context, stor
 
 // screenOpenDescendants returns, for each id in candidates that still owns an
 // open descendant, the ids of the open items that hold it. It checks ctx
-// before each read.
+// before each read, so a stop waits for at most one store call.
 func screenOpenDescendants(ctx context.Context, reader beads.LiveReader, candidates map[string]struct{}) (map[string][]string, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -120,7 +120,7 @@ func screenOpenDescendants(ctx context.Context, reader beads.LiveReader, candida
 		frontier = nil
 		for start := 0; start < len(need); start += workflowDeleteStrandBatchSize {
 			batch := need[start:min(start+workflowDeleteStrandBatchSize, len(need))]
-			found, err := readBeadsByID(reader, batch)
+			found, err := readBeadsByID(ctx, reader, batch)
 			if err != nil {
 				return nil, err
 			}
@@ -205,9 +205,14 @@ func screenOpenDescendants(ctx context.Context, reader beads.LiveReader, candida
 // readBeadsByID reads ids by key: one GetExactBatch where the reader has one,
 // and Get for every id it did not answer exactly, or for all of them where the
 // reader has none. An id the store does not have is left out of the result.
-func readBeadsByID(reader beads.LiveReader, ids []string) (map[string]beads.Bead, error) {
+// It checks ctx before the batch and before each Get, so a stop does not wait
+// for a long run of single reads.
+func readBeadsByID(ctx context.Context, reader beads.LiveReader, ids []string) (map[string]beads.Bead, error) {
 	out := make(map[string]beads.Bead, len(ids))
 	rest := ids
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if getter, ok := reader.(beads.ExactBatchGetter); ok {
 		found, unresolved, err := getter.GetExactBatch(ids)
 		switch {
@@ -222,6 +227,9 @@ func readBeadsByID(reader beads.LiveReader, ids []string) (map[string]beads.Bead
 		}
 	}
 	for _, id := range rest {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		b, err := reader.Get(id)
 		if errors.Is(err, beads.ErrNotFound) {
 			continue

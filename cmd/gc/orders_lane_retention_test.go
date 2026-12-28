@@ -120,7 +120,7 @@ func TestOrdersPassDoesNotWaitForRetentionCleanUp(t *testing.T) {
 	if got := od.calls.Load(); got != 2 {
 		t.Fatalf("dispatches after the second pass = %d, want 2", got)
 	}
-	if cr.orderTrackingRetentionWatchdogLast.IsZero() == false {
+	if !cr.orderTrackingRetentionWatchdogLast.IsZero() {
 		t.Fatal("a second clean-up was started while the first was running")
 	}
 	if got := gate.reads.Load(); got != 1 {
@@ -194,9 +194,11 @@ func TestStopOrderTrackingRetentionWaitsForARunningCleanUp(t *testing.T) {
 	}
 }
 
-// retentionSweepFixture seeds one store with n expired closed tracking records
+// retentionSweepFixture seeds one store with expired closed tracking records
 // (track-000 the oldest) past the floor of recent ones, and an open step under
-// each of the first held, so those are the ones the sweep reaches first.
+// each of the newest held of them, which the sweep reaches first: it looks at
+// the newest candidates first, so the kept records stand in the path of the
+// loop, ahead of the clean ones it takes.
 func retentionSweepFixture(t *testing.T, now time.Time, expired, held int) (*beads.MemStore, orderTrackingRetentionPolicy) {
 	t.Helper()
 	policy := orderTrackingRetentionPolicy{deleteAfterClose: 24 * time.Hour, retainLast: minClosedOrderTrackingRetained}
@@ -214,7 +216,7 @@ func retentionSweepFixture(t *testing.T, now time.Time, expired, held int) (*bea
 	}
 	mem := beads.NewMemStoreFrom(1000, seed, nil)
 	for i := range held {
-		if _, err := mem.Create(beads.Bead{Title: "open step", ParentID: fmt.Sprintf("track-%03d", i)}); err != nil {
+		if _, err := mem.Create(beads.Bead{Title: "open step", ParentID: fmt.Sprintf("track-%03d", expired-1-i)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -229,18 +231,22 @@ func TestRetentionSweepChecksExpiredRecordsTogether(t *testing.T) {
 	mem, policy := retentionSweepFixture(t, now, 101, 1)
 	store := &strandRecordingStore{Store: mem, batched: true}
 
-	deleted, err := sweepClosedOrderTrackingRetentionBounded(store, now, policy, nil, 100)
+	deleted, err := sweepClosedOrderTrackingRetentionBounded(context.Background(), store, now, policy, nil, 100)
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
 	if deleted != 100 {
 		t.Fatalf("deleted = %d, want 100", deleted)
 	}
-	if _, err := mem.Get("track-000"); err != nil {
+	// The record with an open step is the newest candidate, so the sweep meets
+	// it first and keeps it; every other candidate is pruned.
+	if _, err := mem.Get("track-100"); err != nil {
 		t.Fatalf("the record with an open step was deleted: %v", err)
 	}
-	if _, err := mem.Get("track-001"); !errors.Is(err, beads.ErrNotFound) {
-		t.Fatalf("track-001 should be pruned, Get err = %v", err)
+	for _, id := range []string{"track-000", "track-099"} {
+		if _, err := mem.Get(id); !errors.Is(err, beads.ErrNotFound) {
+			t.Fatalf("%s should be pruned, Get err = %v", id, err)
+		}
 	}
 	// The closed records, the screen and the re-check: three lists, not a few
 	// per record.
@@ -256,16 +262,29 @@ func TestRetentionSweepWithManyKeptRecordsReadsOpenItemsOnce(t *testing.T) {
 	mem, policy := retentionSweepFixture(t, now, 120, 40)
 	store := &strandRecordingStore{Store: mem, batched: true}
 
-	deleted, err := sweepClosedOrderTrackingRetentionBounded(store, now, policy, nil, 50)
+	deleted, err := sweepClosedOrderTrackingRetentionBounded(context.Background(), store, now, policy, nil, 50)
 	if err != nil {
 		t.Fatalf("sweep: %v", err)
 	}
 	if deleted != 50 {
 		t.Fatalf("deleted = %d, want the budget of 50", deleted)
 	}
-	for i := range 40 {
+	// The 40 newest candidates (track-080 to track-119) have open steps and are
+	// met first; the 50 after them (track-079 to track-030) are the clean ones
+	// taken, and the 30 oldest are left for a later sweep.
+	for i := 80; i < 120; i++ {
 		if _, err := mem.Get(fmt.Sprintf("track-%03d", i)); err != nil {
 			t.Fatalf("track-%03d has an open step and must be kept: %v", i, err)
+		}
+	}
+	for i := 30; i < 80; i++ {
+		if _, err := mem.Get(fmt.Sprintf("track-%03d", i)); !errors.Is(err, beads.ErrNotFound) {
+			t.Fatalf("track-%03d should be pruned, Get err = %v", i, err)
+		}
+	}
+	for i := range 30 {
+		if _, err := mem.Get(fmt.Sprintf("track-%03d", i)); err != nil {
+			t.Fatalf("track-%03d is past the budget and must be left: %v", i, err)
 		}
 	}
 	if got := len(store.queries); got != 3 {
@@ -296,7 +315,7 @@ func TestRetentionSweepStopsAtItsContext(t *testing.T) {
 	mem, policy := retentionSweepFixture(t, now, 20, 0)
 	ctx, cancel := context.WithCancel(context.Background())
 	store := &cancelOnOpenListStore{Store: mem, cancel: cancel}
-	deleted, err := sweepClosedOrderTrackingRetentionLimit(ctx, store, now, policy, nil, 100)
+	deleted, err := sweepClosedOrderTrackingRetentionBounded(ctx, store, now, policy, nil, 100)
 	if deleted != 0 || !errors.Is(err, context.Canceled) {
 		t.Fatalf("sweep stopped during the screen = (%d, %v), want (0, context.Canceled)", deleted, err)
 	}
@@ -325,14 +344,29 @@ func TestStopOrderTrackingRetentionDeletesNothingAfterTheStop(t *testing.T) {
 	cr.dispatchOrdersLocked(context.Background(), cr.cityPath, 0, cr.cfg)
 	<-gate.entered
 
+	// Learn of the stop's cancel by wrapping it, so the store's read returns
+	// only after the clean-up's context is canceled, however long that takes.
+	lane := cr.ordersLaneOf()
+	canceled := make(chan struct{})
+	var once sync.Once
+	lane.retentionMu.Lock()
+	cancel := lane.retentionCancel
+	lane.retentionCancel = func() {
+		cancel()
+		once.Do(func() { close(canceled) })
+	}
+	lane.retentionMu.Unlock()
+
 	stopped := make(chan struct{})
 	go func() {
 		cr.stopOrderTrackingRetention()
 		close(stopped)
 	}()
-	// The stop cancels the clean-up's context before it waits; give it the
-	// moment it needs, then let the store's read return.
-	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-canceled:
+	case <-time.After(30 * time.Second):
+		t.Fatal("stop did not cancel the clean-up")
+	}
 	close(gate.release)
 	select {
 	case <-stopped:
