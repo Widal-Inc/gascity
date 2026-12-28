@@ -1,0 +1,649 @@
+package scripts_test
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"regexp"
+	"slices"
+	"strings"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+)
+
+// The split unit run of a fork (.github/workflows/fork-unit.yml and
+// .github/scripts/fork-unit.py). A fork has no runner that can hold the
+// unit lane of bazel.yml; this run covers the same tests on GitHub's hosted
+// runners in parts, and a last job fails when a test fell out of the parts.
+
+const (
+	forkUnitWorkflow = ".github/workflows/fork-unit.yml"
+	forkUnitScript   = ".github/scripts/fork-unit.py"
+	forkUnitSeconds  = ".github/scripts/fork-unit-seconds.txt"
+	// forkUnitCondition is every job's `if` (the last job's after always()):
+	// only in a fork, and only while nobody named a runner of their own, so
+	// that one variable decides between this file and bazel.yml's unit lane.
+	forkUnitCondition = "github.repository_owner_id != '255961667' && vars.FORK_HEAVY_RUNNER == ''"
+)
+
+type forkUnitStep struct {
+	Name            string            `yaml:"name"`
+	ID              string            `yaml:"id"`
+	If              string            `yaml:"if"`
+	Uses            string            `yaml:"uses"`
+	Run             string            `yaml:"run"`
+	ContinueOnError any               `yaml:"continue-on-error"`
+	With            map[string]string `yaml:"with"`
+	Env             map[string]string `yaml:"env"`
+}
+
+type forkUnitJob struct {
+	Name        string         `yaml:"name"`
+	If          string         `yaml:"if"`
+	Needs       any            `yaml:"needs"`
+	RunsOn      string         `yaml:"runs-on"`
+	Permissions map[string]any `yaml:"permissions"`
+	Steps       []forkUnitStep `yaml:"steps"`
+}
+
+type forkUnitFile struct {
+	Name        string                 `yaml:"name"`
+	On          map[string]any         `yaml:"on"`
+	Permissions map[string]string      `yaml:"permissions"`
+	Concurrency map[string]any         `yaml:"concurrency"`
+	Jobs        map[string]forkUnitJob `yaml:"jobs"`
+}
+
+func readForkUnitWorkflow(t *testing.T) forkUnitFile {
+	t.Helper()
+	var wf forkUnitFile
+	if err := yaml.Unmarshal([]byte(readFile(t, repoRoot(t), forkUnitWorkflow)), &wf); err != nil {
+		t.Fatalf("parse %s: %v", forkUnitWorkflow, err)
+	}
+	return wf
+}
+
+// TestForkUnitWorkflowShape pins what makes the run safe and complete: it
+// starts on pull requests only (GitHub starts a workflow by hand only when
+// the file is on the default branch, and a fork's release lines are not),
+// reads and nothing else, runs only where the repository variable leaves it
+// to, and ends in a job that always runs and waits for every other job.
+func TestForkUnitWorkflowShape(t *testing.T) {
+	wf := readForkUnitWorkflow(t)
+
+	if !reflect.DeepEqual(wf.Permissions, map[string]string{"contents": "read"}) {
+		t.Errorf("permissions = %v, want contents: read and nothing else", wf.Permissions)
+	}
+	pr, ok := wf.On["pull_request"].(map[string]any)
+	if len(wf.On) != 1 || !ok {
+		t.Fatalf("on = %v, want pull_request only (no workflow_dispatch: it needs the file on the default branch)", wf.On)
+	}
+	for _, key := range []string{"branches", "branches-ignore", "paths", "paths-ignore"} {
+		if _, filtered := pr[key]; filtered {
+			t.Errorf("pull_request has a %s filter; the run covers every pull request", key)
+		}
+	}
+	if wf.Concurrency["cancel-in-progress"] != true || !strings.Contains(fmt.Sprint(wf.Concurrency["group"]), "github.event.pull_request.number") {
+		t.Errorf("concurrency = %v, want one group per pull request that cancels the older run", wf.Concurrency)
+	}
+
+	pinned := regexp.MustCompile(`^[^@]+@[0-9a-f]{40}( |$)`)
+	for id, job := range wf.Jobs {
+		want := "${{ " + forkUnitCondition + " }}"
+		if id == "all" {
+			want = "${{ always() && " + forkUnitCondition + " }}"
+		}
+		if job.If != want {
+			t.Errorf("job %s: if = %q, want %q", id, job.If, want)
+		}
+		if job.RunsOn != "ubuntu-24.04" {
+			t.Errorf("job %s: runs-on = %q, want ubuntu-24.04 (a fork has no Blacksmith)", id, job.RunsOn)
+		}
+		if len(job.Permissions) != 0 {
+			t.Errorf("job %s: permissions %v; the workflow's read-only grant is all it gets", id, job.Permissions)
+		}
+		for i, step := range job.Steps {
+			if step.Uses != "" && !strings.HasPrefix(step.Uses, "./") && !pinned.MatchString(step.Uses) {
+				t.Errorf("job %s: step %q uses %q, which is not pinned by its commit", id, step.Name, step.Uses)
+			}
+			if strings.HasPrefix(step.Uses, "actions/setup-go@") {
+				if i+1 >= len(job.Steps) || job.Steps[i+1].Uses != goModDownloadActionRef {
+					t.Errorf("job %s: the step after actions/setup-go must be %s", id, goModDownloadActionRef)
+				}
+			}
+			if step.Uses == "actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6" {
+				if step.With["fetch-depth"] != "0" || step.With["persist-credentials"] != "false" {
+					t.Errorf("job %s: checkout must have full history and no credentials: %v", id, step.With)
+				}
+				if i+1 >= len(job.Steps) || job.Steps[i+1].Uses != freshMergeUses {
+					t.Errorf("job %s: the checkout must be followed by %s, so every part tests one tree", id, freshMergeUses)
+				}
+			}
+			for _, banned := range []string{"make ", "flaky_test_attempts", "${{"} {
+				if strings.Contains(step.Run, banned) {
+					t.Errorf("job %s: step %q runs text with %q (make targets, Bazel's own retry, and expressions in a script are not allowed)", id, step.Name, banned)
+				}
+			}
+		}
+	}
+
+	// Every part of the run is a job the last one waits for.
+	all := wf.Jobs["all"]
+	needs, _ := all.Needs.([]any)
+	var got []string
+	for _, n := range needs {
+		got = append(got, fmt.Sprint(n))
+	}
+	var want []string
+	for id := range wf.Jobs {
+		if id != "all" {
+			want = append(want, id)
+		}
+	}
+	slices.Sort(got)
+	slices.Sort(want)
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("the last job needs %v, want every other job %v", got, want)
+	}
+	if all.Name != "fork unit (all parts)" {
+		t.Errorf("the last job is named %q", all.Name)
+	}
+	last := all.Steps[len(all.Steps)-1]
+	if !strings.Contains(last.Run, "fork-unit.py verify") || last.Env["NEEDS"] != "${{ toJSON(needs) }}" {
+		t.Errorf("the last step must run `fork-unit.py verify` with the result of every job in NEEDS: %+v", last)
+	}
+
+	// Every part hands what it ran to the last job, even when it failed.
+	for _, id := range []string{"sims", "metrics", "web", "gc", "packages"} {
+		var uploads int
+		for _, step := range wf.Jobs[id].Steps {
+			if strings.HasPrefix(step.Uses, "actions/upload-artifact@") && strings.HasPrefix(step.With["name"], "fork-unit-ran-") {
+				uploads++
+				if step.If != "${{ always() }}" {
+					t.Errorf("job %s: the record is uploaded only if %q", id, step.If)
+				}
+			}
+		}
+		if uploads != 1 {
+			t.Errorf("job %s uploads %d records, want 1", id, uploads)
+		}
+	}
+
+	// The Dolt version is the repository's pin, installed by the shared script.
+	if !strings.Contains(readFile(t, repoRoot(t), forkUnitWorkflow), `.github/scripts/install-dolt-archive.sh "$DOLT_VERSION"`) {
+		t.Error("the Go jobs must install Dolt with .github/scripts/install-dolt-archive.sh from the pinned DOLT_VERSION")
+	}
+}
+
+// TestForkUnitScriptKeepsItsBazelOptions pins what the old lane learned: every
+// `bazel test` has the long --test_timeout (the check that all Go files are
+// formatted took 164 to 287 seconds on these machines, and Bazel stops a
+// medium test at 300 without a verdict), and the retry is the script's own.
+func TestForkUnitScriptKeepsItsBazelOptions(t *testing.T) {
+	script := readFile(t, repoRoot(t), forkUnitScript)
+	if !strings.Contains(script, `"--test_timeout=180,900,2700,10800"`) {
+		t.Error("the script's bazel test options lack --test_timeout=180,900,2700,10800")
+	}
+	if strings.Contains(script, "flaky_test_attempts") {
+		t.Error("the script uses Bazel's --flaky_test_attempts, which TestBazelNoFlakyTestRetries forbids")
+	}
+	if strings.Contains(script, "head -n") {
+		t.Error("the script pipes into head, which can end a pipefail step with exit 141")
+	}
+	if !strings.Contains(script, `"-test.run=^(`) {
+		t.Error("the test program of cmd/gc needs its options as -test.run=... (with the equals sign)")
+	}
+}
+
+func runForkUnit(t *testing.T, env []string, args ...string) (string, error) {
+	t.Helper()
+	cmd := testCommand("python3", append([]string{"-I", filepath.Join(repoRoot(t), forkUnitScript)}, args...)...)
+	cmd.Env = append(os.Environ(), append([]string{"PYTHONDONTWRITEBYTECODE=1"}, env...)...)
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
+
+func writeForkUnitJSON(t *testing.T, path string, v any) {
+	t.Helper()
+	data, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeTestFile(t, path, string(data))
+}
+
+func readForkUnitPlan(t *testing.T, path string) map[string]any {
+	t.Helper()
+	var plan map[string]any
+	if err := json.Unmarshal([]byte(readFile(t, filepath.Dir(path), filepath.Base(path))), &plan); err != nil {
+		t.Fatal(err)
+	}
+	return plan
+}
+
+// TestForkUnitPlan: the first job's classification of the Bazel test targets
+// and its spreading of the Go packages over the machines.
+func TestForkUnitPlan(t *testing.T) {
+	dir := t.TempDir()
+	const module = "example.test/gascity"
+	query := strings.Join([]string{
+		"go_test rule //cmd/gc:gc_test",
+		"go_test rule //cmd/gc:gc_sim_corpus_floored_0_test",
+		"go_test rule //cmd/gc:gc_sim_exec_test",
+		"go_test rule //cmd/gc:gc_productmetrics_testhook_test",
+		"go_test rule //internal/slow:slow_test",
+		"go_test rule //internal/quick:quick_test",
+		"go_test rule //internal/quick:quick_extra_test",
+		"go_test rule //cmd/openapi-breaking:openapi-breaking_test",
+		"sh_test rule //scripts:check_gomod_replace_test",
+		"go_test rule //scripts/testdata/env:env_test",
+		"go_test rule //:go_format_test",
+		"",
+	}, "\n")
+	packages := strings.Join([]string{
+		module + "/cmd/gc", module + "/internal/slow", module + "/internal/quick", module + "/cmd/openapi-breaking",
+		module + "/internal/a", module + "/internal/b", module + "/internal/c", module + "/internal/d",
+	}, "\n")
+	writeTestFile(t, filepath.Join(dir, "query.txt"), query)
+	writeTestFile(t, filepath.Join(dir, "packages.txt"), packages)
+	writeTestFile(t, filepath.Join(dir, "seconds.txt"), "# comment\ninternal/slow 40\ninternal/quick 10\ninternal/a 10\n")
+
+	out, err := runForkUnit(t, nil, "plan",
+		"--query", filepath.Join(dir, "query.txt"), "--packages", filepath.Join(dir, "packages.txt"),
+		"--seconds", filepath.Join(dir, "seconds.txt"), "--module", module,
+		"--base-sha", strings.Repeat("a", 40), "--out", filepath.Join(dir, "plan.json"))
+	if err != nil {
+		t.Fatalf("plan: %v\n%s", err, out)
+	}
+	plan := readForkUnitPlan(t, filepath.Join(dir, "plan.json"))
+	expected := plan["expected"].(map[string]any)
+	jobs := plan["jobs"].(map[string]any)
+
+	// cmd/gc has its own jobs; every other package with a test is in exactly one group.
+	wantPackages := []any{"cmd/openapi-breaking", "internal/a", "internal/b", "internal/c", "internal/d", "internal/quick", "internal/slow"}
+	if !reflect.DeepEqual(expected["packages"], wantPackages) {
+		t.Errorf("expected packages = %v, want %v", expected["packages"], wantPackages)
+	}
+	var grouped []string
+	for _, g := range jobs["package_groups"].([]any) {
+		for _, p := range g.([]any) {
+			grouped = append(grouped, p.(string))
+		}
+	}
+	slices.Sort(grouped)
+	if len(grouped) != len(wantPackages) || len(jobs["package_groups"].([]any)) != 4 {
+		t.Errorf("package groups %v do not hold each of %v once in 4 groups", jobs["package_groups"], wantPackages)
+	}
+	if slow := jobs["package_groups"].([]any)[0].([]any); len(slow) != 1 || slow[0] != "internal/slow" {
+		t.Errorf("the slowest package must start a group of its own: %v", jobs["package_groups"])
+	}
+
+	// A package's own test rule is covered by go test of the package (and
+	// the OpenAPI check also stays in Bazel, where it gets its base
+	// document); a package that is not in the go list, a rule of another
+	// name, and every non-Go rule go to the job of web pages and tools.
+	if want := []any{"//cmd/gc:gc_test", "//cmd/openapi-breaking:openapi-breaking_test", "//internal/quick:quick_test", "//internal/slow:slow_test"}; !reflect.DeepEqual(expected["covered_by_go"], want) {
+		t.Errorf("covered by go test = %v, want %v", expected["covered_by_go"], want)
+	}
+	for key, want := range map[string][]any{
+		"sims":    {"//cmd/gc:gc_sim_corpus_floored_0_test", "//cmd/gc:gc_sim_exec_test"},
+		"metrics": {"//cmd/gc:gc_productmetrics_testhook_test"},
+		"web": {
+			"//:go_format_test", "//cmd/openapi-breaking:openapi-breaking_test", "//internal/quick:quick_extra_test",
+			"//scripts/testdata/env:env_test", "//scripts:check_gomod_replace_test",
+		},
+	} {
+		if !reflect.DeepEqual(jobs[key], want) {
+			t.Errorf("jobs[%s] = %v, want %v", key, jobs[key], want)
+		}
+	}
+	wantBazel := []any{}
+	for _, key := range []string{"sims", "metrics", "web"} {
+		wantBazel = append(wantBazel, jobs[key].([]any)...)
+	}
+	gotBazel := slices.Clone(expected["bazel"].([]any))
+	slices.SortFunc(wantBazel, func(a, b any) int { return strings.Compare(a.(string), b.(string)) })
+	if !reflect.DeepEqual(gotBazel, wantBazel) {
+		t.Errorf("expected Bazel targets = %v, want %v", gotBazel, wantBazel)
+	}
+
+	// No test rule for cmd/gc, or no test target at all, is no plan.
+	writeTestFile(t, filepath.Join(dir, "query-nogc.txt"), "go_test rule //internal/quick:quick_test\n")
+	if out, err := runForkUnit(t, nil, "plan",
+		"--query", filepath.Join(dir, "query-nogc.txt"), "--packages", filepath.Join(dir, "packages.txt"),
+		"--seconds", filepath.Join(dir, "seconds.txt"), "--module", module,
+		"--base-sha", strings.Repeat("a", 40), "--out", filepath.Join(dir, "plan2.json")); err == nil || !strings.Contains(out, "//cmd/gc:gc_test is not among the test targets") {
+		t.Errorf("a query without cmd/gc's own test rule made a plan: %v\n%s", err, out)
+	}
+	writeTestFile(t, filepath.Join(dir, "query-empty.txt"), "Loading: 0 packages loaded\n")
+	if out, err := runForkUnit(t, nil, "plan",
+		"--query", filepath.Join(dir, "query-empty.txt"), "--packages", filepath.Join(dir, "packages.txt"),
+		"--seconds", filepath.Join(dir, "seconds.txt"), "--module", module,
+		"--base-sha", strings.Repeat("a", 40), "--out", filepath.Join(dir, "plan3.json")); err == nil || !strings.Contains(out, "listed no test targets") {
+		t.Errorf("an empty query made a plan: %v\n%s", err, out)
+	}
+}
+
+// forkUnitRecord is the record a part hands to the last job.
+func forkUnitRecord(part, kind string, names []string, extra map[string]any) map[string]any {
+	items := map[string]any{}
+	for _, n := range names {
+		items[n] = map[string]any{"first": "pass", "final": "pass", "retried": false}
+	}
+	rec := map[string]any{"part": part, "kind": kind, "items": items, "counts": map[string]any{"passed": len(names), "failed": 0, "skipped": 0, "other": 0}, "retried_tests": []any{}}
+	for k, v := range extra {
+		rec[k] = v
+	}
+	return rec
+}
+
+// TestForkUnitVerify: the last job fails unless every job before it
+// succeeded and what ran is exactly what was listed, and it names what is
+// missing.
+func TestForkUnitVerify(t *testing.T) {
+	listed := []any{"TestA", "TestB", "TestC", "TestD"}
+	plan := map[string]any{
+		"gc_groups": 4,
+		"expected": map[string]any{
+			"packages": []any{"internal/a", "internal/b"},
+			"bazel":    []any{"//x:one", "//x:sim", "//x:two"},
+		},
+		"jobs": map[string]any{"package_groups": []any{[]any{"internal/a"}, []any{"internal/b"}, []any{}, []any{}}},
+	}
+	good := func() map[string]map[string]any {
+		return map[string]map[string]any{
+			"packages-0": forkUnitRecord("packages-0", "packages", []string{"internal/a"}, nil),
+			"packages-1": forkUnitRecord("packages-1", "packages", []string{"internal/b"}, nil),
+			"packages-2": forkUnitRecord("packages-2", "packages", nil, nil),
+			"packages-3": forkUnitRecord("packages-3", "packages", nil, nil),
+			"gc-0":       forkUnitRecord("gc-0", "gc", []string{"TestD"}, map[string]any{"listed": listed}),
+			"gc-1":       forkUnitRecord("gc-1", "gc", []string{"TestA"}, map[string]any{"listed": listed}),
+			"gc-2":       forkUnitRecord("gc-2", "gc", []string{"TestB"}, map[string]any{"listed": listed}),
+			"gc-3":       forkUnitRecord("gc-3", "gc", []string{"TestC"}, map[string]any{"listed": listed}),
+			"sims":       forkUnitRecord("sims", "bazel", []string{"//x:sim"}, nil),
+			"metrics":    forkUnitRecord("metrics", "bazel", nil, nil),
+			"web":        forkUnitRecord("web", "bazel", []string{"//x:one", "//x:two"}, nil),
+		}
+	}
+	allSuccess := func(skip ...string) string {
+		needs := map[string]any{}
+		for _, job := range []string{"plan", "lintgc", "lintrest", "sims", "metrics", "web", "gc", "packages"} {
+			needs[job] = map[string]any{"result": "success"}
+		}
+		for _, job := range skip {
+			needs[job] = map[string]any{"result": "skipped"}
+		}
+		data, _ := json.Marshal(needs)
+		return "NEEDS=" + string(data)
+	}
+	write := func(t *testing.T, records map[string]map[string]any) (string, string) {
+		dir := t.TempDir()
+		writeForkUnitJSON(t, filepath.Join(dir, "plan", "plan.json"), plan)
+		for part, rec := range records {
+			writeForkUnitJSON(t, filepath.Join(dir, "ran", part+".json"), rec)
+		}
+		return filepath.Join(dir, "plan", "plan.json"), filepath.Join(dir, "ran")
+	}
+
+	t.Run("everything ran", func(t *testing.T) {
+		planPath, ran := write(t, good())
+		if out, err := runForkUnit(t, []string{allSuccess()}, "verify", "--plan", planPath, "--ran", ran); err != nil {
+			t.Fatalf("verify failed on a complete run: %v\n%s", err, out)
+		}
+	})
+
+	for _, c := range []struct {
+		name   string
+		mutate func(map[string]map[string]any)
+		needs  string
+		want   []string
+	}{
+		{"a Bazel target is out of the lists", func(r map[string]map[string]any) {
+			delete(r["web"]["items"].(map[string]any), "//x:two")
+		}, allSuccess(), []string{"Bazel target //x:two did not run"}},
+		{"a package ran nowhere", func(r map[string]map[string]any) {
+			r["packages-1"] = forkUnitRecord("packages-1", "packages", nil, nil)
+		}, allSuccess(), []string{"package internal/b did not run"}},
+		{"a test of cmd/gc ran twice", func(r map[string]map[string]any) {
+			r["gc-3"]["items"].(map[string]any)["TestA"] = map[string]any{"first": "pass", "final": "pass", "retried": false}
+		}, allSuccess(), []string{"cmd/gc test TestA ran 2 times: gc-1, gc-3"}},
+		{"a test of cmd/gc is not in the test program's list", func(r map[string]map[string]any) {
+			r["gc-3"]["items"].(map[string]any)["TestExtra"] = map[string]any{"first": "pass", "final": "pass", "retried": false}
+		}, allSuccess(), []string{"cmd/gc test TestExtra ran, but is not in the list"}},
+		{"a group of cmd/gc left no record", func(r map[string]map[string]any) {
+			delete(r, "gc-2")
+		}, allSuccess(), []string{"gc-2 left no record", "cmd/gc test TestB did not run"}},
+		{"a result that is not a pass", func(r map[string]map[string]any) {
+			r["sims"]["items"].(map[string]any)["//x:sim"] = map[string]any{"first": "failed", "final": "failed", "retried": false}
+		}, allSuccess(), []string{"sims: //x:sim ended failed"}},
+		{"a job was skipped", nil, allSuccess("lintgc"), []string{"job lintgc skipped"}},
+		{"the groups disagree on the test list", func(r map[string]map[string]any) {
+			r["gc-3"]["listed"] = []any{"TestA", "TestB", "TestC"}
+		}, allSuccess(), []string{"disagree on the tests"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			records := good()
+			if c.mutate != nil {
+				c.mutate(records)
+			}
+			planPath, ran := write(t, records)
+			out, err := runForkUnit(t, []string{c.needs}, "verify", "--plan", planPath, "--ran", ran)
+			if err == nil {
+				t.Fatalf("verify passed:\n%s", out)
+			}
+			for _, want := range c.want {
+				if !strings.Contains(out, want) {
+					t.Errorf("verify does not say %q:\n%s", want, out)
+				}
+			}
+		})
+	}
+
+	t.Run("no plan", func(t *testing.T) {
+		_, ran := write(t, good())
+		out, err := runForkUnit(t, []string{allSuccess()}, "verify", "--plan", filepath.Join(t.TempDir(), "plan.json"), "--ran", ran)
+		if err == nil || !strings.Contains(out, "there is no plan") {
+			t.Errorf("verify without a plan: %v\n%s", err, out)
+		}
+	})
+}
+
+// fakeBazel writes a bazel that records the build events a run would, so
+// the retry rules run without Bazel: //x:flaky fails unless run one test at a
+// time, //x:broken always fails, //x:nobuild does not build, //x:silent says
+// nothing.
+func fakeBazel(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	writeTestFile(t, filepath.Join(dir, "bazel"), `#!/bin/bash
+bep=""; retry=0; targets=(); after=0
+for a in "$@"; do
+  case "$a" in
+    --build_event_json_file=*) bep="${a#*=}" ;;
+    --local_test_jobs=1) retry=1 ;;
+    --) after=1 ;;
+    *) [ "$after" = 1 ] && targets+=("$a") ;;
+  esac
+done
+echo "$*" >> "$FAKE_BAZEL_LOG"
+rc=0
+: > "$bep"
+for t in "${targets[@]}"; do
+  status=PASSED
+  case "$t" in
+    //x:flaky) if [ "$retry" = 0 ]; then status=FAILED; rc=3; fi ;;
+    //x:broken) status=FAILED; rc=3 ;;
+    //x:nobuild) status=FAILED_TO_BUILD; rc=1 ;;
+    //x:silent) continue ;;
+  esac
+  echo "{\"id\":{\"testSummary\":{\"label\":\"$t\"}},\"testSummary\":{\"overallStatus\":\"$status\"}}" >> "$bep"
+done
+exit $rc
+`)
+	if err := os.Chmod(filepath.Join(dir, "bazel"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// TestForkUnitRunBazelRetriesFailedTestsOnly: a failed target gets one second
+// try, alone; a target that did not build, or any failure beside one, never
+// does; a target that says nothing is missing.
+func TestForkUnitRunBazelRetriesFailedTestsOnly(t *testing.T) {
+	bin := fakeBazel(t)
+	for _, c := range []struct {
+		name    string
+		targets []string
+		retried []string
+		ok      bool
+		want    map[string]string // target -> final
+	}{
+		{"a flaky target passes on its second try", []string{"//x:ok", "//x:flaky"}, []string{"//x:flaky"}, true, map[string]string{"//x:ok": "pass", "//x:flaky": "pass"}},
+		{"a target that fails twice stays red", []string{"//x:ok", "//x:broken"}, []string{"//x:broken"}, false, map[string]string{"//x:ok": "pass", "//x:broken": "failed"}},
+		{"nothing is retried beside a target that did not build", []string{"//x:flaky", "//x:nobuild"}, nil, false, map[string]string{"//x:flaky": "failed", "//x:nobuild": "failed_to_build"}},
+		{"a target without a result is missing", []string{"//x:ok", "//x:silent"}, nil, false, map[string]string{"//x:ok": "pass"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			log := filepath.Join(dir, "bazel.log")
+			writeForkUnitJSON(t, filepath.Join(dir, "plan.json"), map[string]any{"jobs": map[string]any{"web": c.targets}})
+			out, err := runForkUnit(t, []string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"), "FAKE_BAZEL_LOG=" + log},
+				"run-bazel", "--plan", filepath.Join(dir, "plan.json"), "--key", "web", "--part", "web", "--scratch", dir, "--out", filepath.Join(dir, "web.json"))
+			if (err == nil) != c.ok {
+				t.Fatalf("run-bazel: err %v, want ok=%v\n%s", err, c.ok, out)
+			}
+			var rec struct {
+				Items map[string]struct {
+					First, Final string
+					Retried      bool
+				} `json:"items"`
+			}
+			if err := json.Unmarshal([]byte(readFile(t, dir, "web.json")), &rec); err != nil {
+				t.Fatal(err)
+			}
+			var retried []string
+			for target, want := range c.want {
+				got, ok := rec.Items[target]
+				if !ok || got.Final != want {
+					t.Errorf("%s: record %+v, want final %s", target, got, want)
+				}
+			}
+			for target, item := range rec.Items {
+				if item.Retried {
+					retried = append(retried, target)
+				}
+			}
+			if !slices.Equal(retried, c.retried) {
+				t.Errorf("retried %v, want %v", retried, c.retried)
+			}
+			calls := readFile(t, dir, "bazel.log")
+			for _, line := range strings.Split(strings.TrimSpace(calls), "\n") {
+				if !strings.Contains(line, "--test_timeout=180,900,2700,10800") || !strings.Contains(line, "--keep_going") {
+					t.Errorf("a bazel call lacks the lane's options: %s", line)
+				}
+			}
+			if c.retried != nil && !strings.Contains(out, "first try failed, second try alone") {
+				t.Errorf("both results are not printed:\n%s", out)
+			}
+		})
+	}
+}
+
+// fakeTestProgram writes a stand-in for cmd/gc's compiled test program:
+// `-test.list .` lists its tests; `-test.run=^(a|b)$` runs them: TestFlaky
+// fails the first time, TestBroken always, TestSkipped skips.
+func fakeTestProgram(t *testing.T, dir string) string {
+	t.Helper()
+	path := filepath.Join(dir, "gc.test")
+	writeTestFile(t, path, `#!/bin/bash
+if [ "$1" = "-test.list" ]; then
+  printf '%s\n' TestBroken TestFlaky TestOk TestSkipped TestZed ExampleDoc
+  exit 0
+fi
+case "$1" in -test.run=*) ;; *) echo "the option must be -test.run=...: $*" >&2; exit 2 ;; esac
+expr="${1#-test.run=^(}"; expr="${expr%)\$}"
+rc=0
+IFS='|' read -r -a names <<<"$expr"
+for n in "${names[@]}"; do
+  n="${n//\\/}"
+  echo "=== RUN   $n"
+  case "$n" in
+    TestBroken) echo "--- FAIL: $n (0.00s)"; rc=1 ;;
+    TestFlaky) if [ -e "$FLAKY_MARKER" ]; then echo "--- PASS: $n (0.00s)"; else : > "$FLAKY_MARKER"; echo "--- FAIL: $n (0.00s)"; rc=1; fi ;;
+    TestSkipped) echo "    x_test.go:3: not on this machine"; echo "--- SKIP: $n (0.00s)" ;;
+    *) echo "--- PASS: $n (0.00s)" ;;
+  esac
+done
+exit $rc
+`)
+	if err := os.Chmod(path, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// TestForkUnitRunGC: a group runs every fourth name of the sorted list the
+// test program prints, a failed test gets one second try alone, and the
+// record keeps both results.
+func TestForkUnitRunGC(t *testing.T) {
+	dir := t.TempDir()
+	bin := fakeTestProgram(t, dir)
+	writeForkUnitJSON(t, filepath.Join(dir, "plan.json"), map[string]any{"gc_groups": 4})
+	run := func(group int) (map[string]any, string, error) {
+		part := fmt.Sprintf("gc-%d", group)
+		out, err := runForkUnit(t, []string{"FLAKY_MARKER=" + filepath.Join(dir, "marker")},
+			"run-gc", "--plan", filepath.Join(dir, "plan.json"), "--binary", bin, "--workdir", dir,
+			"--group", fmt.Sprint(group), "--part", part, "--scratch", dir, "--out", filepath.Join(dir, part+".json"))
+		var rec map[string]any
+		if data, readErr := os.ReadFile(filepath.Join(dir, part+".json")); readErr == nil {
+			if jsonErr := json.Unmarshal(data, &rec); jsonErr != nil {
+				t.Fatal(jsonErr)
+			}
+		}
+		return rec, out, err
+	}
+	// Sorted: ExampleDoc TestBroken TestFlaky TestOk TestSkipped TestZed, so
+	// group 1 has ExampleDoc and TestSkipped (numbers 1 and 5), group 2
+	// TestBroken and TestZed, group 3 TestFlaky, group 0 TestOk.
+	want := map[int][]string{0: {"TestOk"}, 1: {"ExampleDoc", "TestSkipped"}, 2: {"TestBroken", "TestZed"}, 3: {"TestFlaky"}}
+	for group := 0; group < 4; group++ {
+		rec, out, err := run(group)
+		items, _ := rec["items"].(map[string]any)
+		var got []string
+		for name := range items {
+			got = append(got, name)
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, want[group]) {
+			t.Errorf("group %d ran %v, want %v\n%s", group, got, want[group], out)
+		}
+		if listed, _ := rec["listed"].([]any); len(listed) != 6 {
+			t.Errorf("group %d lists %v, want the six names of the test program", group, listed)
+		}
+		switch group {
+		case 2: // TestBroken fails twice
+			if err == nil {
+				t.Errorf("group 2 passed with a test that always fails:\n%s", out)
+			}
+		default:
+			if err != nil {
+				t.Errorf("group %d failed: %v\n%s", group, err, out)
+			}
+		}
+		if group == 3 {
+			flaky := items["TestFlaky"].(map[string]any)
+			if flaky["first"] != "fail" || flaky["final"] != "pass" || flaky["retried"] != true {
+				t.Errorf("TestFlaky record %v, want first fail, final pass, retried", flaky)
+			}
+			if !strings.Contains(out, "TestFlaky: first try fail, second try alone pass") {
+				t.Errorf("both results are not printed:\n%s", out)
+			}
+		}
+		if group == 1 && !strings.Contains(out, "not on this machine") {
+			t.Errorf("the skip reason is not reported:\n%s", out)
+		}
+	}
+}

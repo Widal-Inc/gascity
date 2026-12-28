@@ -409,6 +409,34 @@ func multiLaneLanes(t *testing.T, script, event, mode, fresh string, splitPaths 
 // combined output (where a ::notice goes).
 func multiLaneLanesFull(t *testing.T, script, event, mode, fresh, splitPaths string) (lanes, summary, out string, err error) {
 	t.Helper()
+	return multiLaneLanesFor(t, script, event, mode, fresh, splitPaths, gastownhallOwnerID, "")
+}
+
+// multiLaneLanesFrom runs the Lanes step with the given env (the step's own,
+// interpolated) and returns its lanes output.
+func multiLaneLanesFrom(t *testing.T, script string, env map[string]string) (lanes, summary, out string, err error) {
+	t.Helper()
+	dir := t.TempDir()
+	output := filepath.Join(dir, "output")
+	summaryPath := filepath.Join(dir, "summary")
+	runEnv := map[string]string{"GITHUB_OUTPUT": output, "GITHUB_STEP_SUMMARY": summaryPath}
+	maps.Copy(runEnv, env)
+	out, err = runWorkflowStepScript(t, dir, script, runEnv)
+	if err != nil {
+		return "", "", out, err
+	}
+	lanes, ok := readStepOutput(t, output, "lanes")
+	if !ok {
+		t.Fatalf("Lanes step wrote no lanes output:\n%s", out)
+	}
+	return lanes, "", out, nil
+}
+
+// multiLaneLanesFor runs the Lanes step as the repository whose owner id and
+// FORK_HEAVY_RUNNER variable are given (upstream's owner and no variable for
+// multiLaneLanesFull).
+func multiLaneLanesFor(t *testing.T, script, event, mode, fresh, splitPaths, ownerID, heavyRunner string) (lanes, summary, out string, err error) {
+	t.Helper()
 	dir := t.TempDir()
 	output := filepath.Join(dir, "output")
 	summaryPath := filepath.Join(dir, "summary")
@@ -417,6 +445,8 @@ func multiLaneLanesFull(t *testing.T, script, event, mode, fresh, splitPaths str
 		"MODE":                mode,
 		"FRESH":               fresh,
 		"SPLIT_STRICT_PATHS":  splitPaths,
+		"OWNER_ID":            ownerID,
+		"FORK_HEAVY_RUNNER":   heavyRunner,
 		"GITHUB_OUTPUT":       output,
 		"GITHUB_STEP_SUMMARY": summaryPath,
 	})
@@ -489,6 +519,8 @@ func TestBazelMultiLaneLaneList(t *testing.T) {
 		"MODE":               "${{ steps.decide.outputs.mode }}",
 		"FRESH":              "${{ inputs.fresh-test-results }}",
 		"SPLIT_STRICT_PATHS": "${{ steps.splitpaths.outputs.touched }}",
+		"OWNER_ID":           "${{ github.repository_owner_id }}",
+		"FORK_HEAVY_RUNNER":  "${{ vars.FORK_HEAVY_RUNNER }}",
 	}
 	if step.If != "" || !reflect.DeepEqual(step.Env, wantEnv) {
 		t.Errorf("Lanes step: if %q, env %v; want it unconditional with env %v", step.If, step.Env, wantEnv)
@@ -558,6 +590,50 @@ func TestBazelMultiLaneLaneList(t *testing.T) {
 			}
 		}
 	}
+	// A fork has no unit lane here unless its owner names a runner for it
+	// (repository variable FORK_HEAVY_RUNNER): fork-unit.yml runs those
+	// tests then, and the gate must not wait for a lane nobody can run.
+	// Upstream's own runs never lose the lane, with or without the variable.
+	for _, c := range []struct {
+		name, owner, heavy string
+		unit               bool
+	}{
+		{"fork, no runner of its own", "31337", "", false},
+		{"fork, runner named", "31337", "widal-fork-linux", true},
+		{"fork, hosted runner named", "31337", "ubuntu-24.04", true},
+		{"upstream, no variable", gastownhallOwnerID, "", true},
+		{"upstream, variable set", gastownhallOwnerID, "widal-fork-linux", true},
+	} {
+		for _, event := range multiLaneEvents {
+			for _, mode := range multiLaneModes {
+				raw, _, out, err := multiLaneLanesFor(t, step.Run, event, mode, "false", "false", c.owner, c.heavy)
+				if err != nil {
+					t.Errorf("%s: Lanes step (event %s, mode %s) failed: %v\n%s", c.name, event, mode, err, out)
+					continue
+				}
+				var entries []map[string]any
+				if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+					t.Errorf("%s: event %s, mode %s: lanes %q: %v", c.name, event, mode, raw, err)
+					continue
+				}
+				got := []string{}
+				for _, entry := range entries {
+					name, _ := entry["lane"].(string)
+					got = append(got, name)
+				}
+				want := wantMultiLanes(event, mode)
+				if !c.unit {
+					want = slices.DeleteFunc(slices.Clone(want), func(lane string) bool { return lane == "unit" })
+				}
+				if !reflect.DeepEqual(got, want) {
+					t.Errorf("%s: event %s, mode %s: lanes %v, want %v", c.name, event, mode, got, want)
+				}
+				if len(got) == 0 {
+					t.Errorf("%s: event %s, mode %s: no lane starts, so the gate would fail the run", c.name, event, mode)
+				}
+			}
+		}
+	}
 	// skip (rbe-west off) is gone: that is mode cache now, which tests.
 	for _, mode := range []string{"bogus", "skip"} {
 		if out, err := multiLaneLanes(t, step.Run, "pull_request", mode, "false"); err == nil {
@@ -610,11 +686,12 @@ func TestBazelMultiLaneWorkflowShape(t *testing.T) {
 	// repository's own CI has no Blacksmith: ubuntu-24.04 (ubuntu-latest moves to
 	// an image that cannot load the pinned LLVM runtime)
 	// (TestBazelForkRepositoryFromEventContext).
-	// The fork's unit lane alone runs on its owner's self-hosted runner
-	// (label widal-fork-linux, overridable by vars.FORK_HEAVY_RUNNER) for a
-	// run whose head is in the repository, with a 360-minute timeout
-	// (TestBazelForkUnitLaneRunner).
-	if want := "${{ github.repository_owner_id != '" + gastownhallOwnerID + "' && (matrix.lane == 'unit' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (vars.FORK_HEAVY_RUNNER || 'widal-fork-linux') || 'ubuntu-24.04') || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}"; lane.RunsOn != want {
+	// The fork's unit lane runs only where its owner names a runner for it
+	// (vars.FORK_HEAVY_RUNNER; the Lanes step leaves the lane out while the
+	// variable is empty, so there is no default label that a fork of the
+	// fork would wait for), for a run whose head is in the repository, with
+	// a 360-minute timeout (TestBazelForkUnitLaneRunner).
+	if want := "${{ github.repository_owner_id != '" + gastownhallOwnerID + "' && (matrix.lane == 'unit' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.FORK_HEAVY_RUNNER || 'ubuntu-24.04') || (matrix.lane == 'unit' || matrix.lane == 'acceptance') && 'blacksmith-8vcpu-ubuntu-2404' || 'blacksmith-4vcpu-ubuntu-2404' }}"; lane.RunsOn != want {
 		t.Errorf("lane runs-on = %q, want %q", lane.RunsOn, want)
 	}
 
@@ -1148,7 +1225,9 @@ var forkRepoEventCases = []struct {
 	mode     string // bazel.yml decide (mint answering ro)
 	rfMode   string // review-formulas.yml's mode step
 	// forkUnitRunner: the label the bazel.yml lane job's unit lane runs on
-	// in a fork's own CI ("" where it is not on the self-hosted runner).
+	// in a fork's own CI where the repository variable FORK_HEAVY_RUNNER
+	// names a runner ("" where there is none or the lane is not on it: the
+	// job's other lanes, and a unit lane that is left out, get ubuntu-24.04).
 	forkUnitRunner string
 }{
 	{
@@ -1181,7 +1260,21 @@ var forkRepoEventCases = []struct {
 		name: "PR within a fork from a branch of the fork itself", upstream: false,
 		github: map[string]any{"event_name": "pull_request", "repository": "someone/gascity", "repository_owner": "someone", "repository_owner_id": "31337", "actor": "someone", "ref": "refs/pull/12/merge"},
 		event:  `{"action": "opened", "number": 12, "pull_request": {"number": 12, "user": {"login": "someone"}, "head": {"ref": "fix", "repo": {"full_name": "someone/gascity", "fork": true}}, "base": {"ref": "main", "repo": {"full_name": "someone/gascity", "fork": true}}}, "repository": {"full_name": "someone/gascity", "fork": true, "default_branch": "main", "owner": {"login": "someone", "id": 31337}}}`,
+		mode:   "local", rfMode: "local",
+	},
+	{
+		name: "PR within a fork from a branch of the fork itself, a runner named", upstream: false,
+		github: map[string]any{"event_name": "pull_request", "repository": "someone/gascity", "repository_owner": "someone", "repository_owner_id": "31337", "actor": "someone", "ref": "refs/pull/12/merge"},
+		event:  `{"action": "opened", "number": 12, "pull_request": {"number": 12, "user": {"login": "someone"}, "head": {"ref": "fix", "repo": {"full_name": "someone/gascity", "fork": true}}, "base": {"ref": "main", "repo": {"full_name": "someone/gascity", "fork": true}}}, "repository": {"full_name": "someone/gascity", "fork": true, "default_branch": "main", "owner": {"login": "someone", "id": 31337}}}`,
+		extra:  map[string]any{"vars.FORK_HEAVY_RUNNER": "widal-fork-linux"},
 		mode:   "local", rfMode: "local", forkUnitRunner: "widal-fork-linux",
+	},
+	{
+		name: "PR within a fork from another fork of it, a runner named", upstream: false,
+		github: map[string]any{"event_name": "pull_request", "repository": "someone/gascity", "repository_owner": "someone", "repository_owner_id": "31337", "actor": "someone", "ref": "refs/pull/12/merge"},
+		event:  `{"action": "opened", "number": 6969, "pull_request": {"number": 6969, "user": {"login": "someone"}, "head": {"ref": "fix", "repo": {"full_name": "stranger/gascity", "fork": true}}, "base": {"ref": "main", "repo": {"full_name": "someone/gascity", "fork": true}}}, "repository": {"full_name": "someone/gascity", "fork": true, "default_branch": "main", "owner": {"login": "someone", "id": 31337}}}`,
+		extra:  map[string]any{"vars.FORK_HEAVY_RUNNER": "widal-fork-linux"},
+		mode:   "local", rfMode: "local", forkUnitRunner: "ubuntu-24.04",
 	},
 	{
 		name: "PR within a fork, repository variable moves the unit lane back", upstream: false,
@@ -1195,7 +1288,7 @@ var forkRepoEventCases = []struct {
 		github: map[string]any{"event_name": "push", "repository": "gastownhall/gascity-fork", "repository_owner": "gastownhall", "repository_owner_id": "31337", "actor": "someone", "ref": "refs/heads/main"},
 		event:  `{"ref": "refs/heads/main", "repository": {"full_name": "gastownhall/gascity-fork", "fork": true, "default_branch": "main", "owner": {"login": "gastownhall", "id": 31337}}}`,
 		extra:  map[string]any{"vars.RBE_WEST_WORKERS": "true", "secrets.RBE_WEST_EXECUTOR": "grpcs://executor.invalid"},
-		mode:   "local", rfMode: "local", forkUnitRunner: "widal-fork-linux",
+		mode:   "local", rfMode: "local",
 	},
 }
 
@@ -1211,6 +1304,7 @@ var forkRepoEventCases = []struct {
 func TestBazelForkRepositoryFromEventContext(t *testing.T) {
 	wf := readMultiLaneWorkflow(t)
 	decide := multiLaneRBEStep(t, wf, "decide")
+	lanesStep := multiLaneRBEStep(t, wf, "lanes")
 	rf := readCriticalPathWorkflow(t, "review-formulas.yml")
 	var rfMode *ciCriticalPathStep
 	for i, s := range rf.Jobs["gate"].Steps {
@@ -1242,6 +1336,29 @@ func TestBazelForkRepositoryFromEventContext(t *testing.T) {
 		}
 		if !c.upstream && curlLog != "" {
 			t.Errorf("%s: a fork repository's own CI asked the mint: %q", c.name, curlLog)
+		}
+
+		// The unit lane starts in a fork only where its owner names a runner
+		// for it (fork-unit.yml covers the tests otherwise); upstream always.
+		lanesEnv := map[string]string{}
+		lanesCtx := maps.Clone(ctx)
+		maps.Copy(lanesCtx, map[string]any{
+			"steps.decide.outputs.mode": mode, "inputs.fresh-test-results": "false", "steps.splitpaths.outputs.touched": "false",
+		})
+		for k, v := range lanesStep.Env {
+			lanesEnv[k] = interpolateGHTyped(t, v, lanesCtx)
+		}
+		rawLanes, _, lanesOut, err := multiLaneLanesFrom(t, lanesStep.Run, lanesEnv)
+		if err != nil {
+			t.Errorf("%s: Lanes step: %v\n%s", c.name, err, lanesOut)
+			continue
+		}
+		wantUnit := c.upstream || c.extra["vars.FORK_HEAVY_RUNNER"] != nil
+		if hasUnit := strings.Contains(rawLanes, `"lane":"unit"`); hasUnit != wantUnit {
+			t.Errorf("%s: unit lane started %v, want %v (lanes %s)", c.name, hasUnit, wantUnit, rawLanes)
+		}
+		if !strings.Contains(rawLanes, `"lane":"acceptance"`) {
+			t.Errorf("%s: no acceptance lane in %s: the gate would have nothing to wait for", c.name, rawLanes)
 		}
 
 		// Runners, with the jobs' ifs evaluated in the decided mode.

@@ -1,0 +1,586 @@
+# The unit lane of bazel.yml, split into parts that fit GitHub's own machines.
+#
+# In a fork there is no Blacksmith, and a hosted runner (4 vCPU, 16 GB) shuts
+# `bazel test //...` down after 14-39 minutes: compiling cmd/gc's tests alone
+# needs about 11 GiB. The same tests run on hosted runners once they are split
+# into groups, so this workflow splits them, by itself, on every pull request.
+#
+# It runs only in a fork, and only while nobody names a runner of their own
+# (the repository variable FORK_HEAVY_RUNNER, see TESTING.md): one variable
+# decides between this file and bazel.yml's unit lane, and never both run.
+#
+# What runs, each part on its own machine:
+#   - cmd/gc's tests, in groups, from one compiled test program;
+#   - every other Go package with a test, in groups, with plain `go test`;
+#   - the simulations, the product metrics variant of cmd/gc, and the web
+#     pages, generated files and tools (the Bazel test targets that plain
+#     `go test` does not cover), with `bazel test`;
+#   - the lint pass of cmd/gc and of everything else (a Bazel build).
+# The first job works the parts out from the repository (the Bazel query that
+# `bazel test //...` amounts to, `go list`), so a new target or package joins
+# a part without anybody editing a list. The last job, "fork unit (all
+# parts)", fails unless every job before it succeeded and what ran is exactly
+# what the first job listed (and what the test program of cmd/gc lists): a
+# test that falls out of a list is red, with its name. The script that does
+# the work is .github/scripts/fork-unit.py.
+#
+# A test that failed gets one second try, alone, on the same machine, as the
+# unit lane has it in bazel.yml; never something that did not build. Both
+# results are printed and kept in the part's record. Bazel's own
+# --flaky_test_attempts stays off (scripts/bazel_no_flaky_retries_test.go).
+#
+# The file is a pull_request workflow without a branch filter: GitHub starts a
+# workflow by hand only when the file is on the default branch, and a fork's
+# release lines are not.
+name: fork-unit
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+# One run per pull request; a newer push ends the older run.
+concurrency:
+  group: fork-unit-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  DOLT_VERSION: "2.6.0"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  plan:
+    name: fork unit (plan)
+    if: ${{ github.repository_owner_id != '255961667' && vars.FORK_HEAVY_RUNNER == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      base-sha: ${{ steps.base.outputs.base-sha }}
+      package-groups: ${{ steps.plan.outputs.package-groups }}
+      gc-groups: ${{ steps.plan.outputs.gc-groups }}
+    steps:
+      # The commit every job of the run merges the pull request onto, fixed
+      # here once so that all parts test one tree.
+      - name: Resolve the base branch commit (fresh-merge)
+        id: base
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          ref="refs/heads/${BASE_REF}"
+          for delay in 5 10 0; do
+            if heads="$(git ls-remote --heads "https://github.com/${GITHUB_REPOSITORY}" "$ref")"; then
+              break
+            fi
+            [ "$delay" -gt 0 ] || { echo "::error::git ls-remote failed 3 times"; exit 1; }
+            sleep "$delay"
+          done
+          # ls-remote matches the pattern as a ref name's tail: exactly one
+          # head named $ref.
+          sha="$(awk -F '\t' -v ref="$ref" '
+            $2 == ref { n++; sha = $1 }
+            END {
+              if (n != 1) { printf "::error::%d heads named %s\n", n, ref; exit 1 }
+              print sha
+            }' <<<"$heads")" || { echo "$sha"; exit 1; }
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::cannot resolve ${BASE_REF}: '${sha}'"; exit 1; }
+          echo "base-sha=${sha}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: ./.github/actions/fresh-merge
+        with:
+          base-sha: ${{ steps.base.outputs.base-sha }}
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: ./.github/actions/go-mod-download
+
+      - uses: ./.github/actions/setup-bazel
+
+      - uses: ./.github/actions/llvm-archive-cache
+
+      - name: Work out the parts
+        id: plan
+        env:
+          BASE_SHA: ${{ steps.base.outputs.base-sha }}
+        run: |
+          set -euo pipefail
+          # What `bazel test //...` runs: every test rule except the manual ones.
+          bazel query --output=label_kind "tests(//...) except attr('tags', '[\\[ ]manual[,\\]]', tests(//...))" > "$RUNNER_TEMP/query.txt"
+          # Every Go package with a test file, cmd/gc included.
+          CGO_ENABLED=1 go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./... > "$RUNNER_TEMP/packages.txt"
+          mkdir -p "$RUNNER_TEMP/plan"
+          python3 -I .github/scripts/fork-unit.py plan \
+            --query "$RUNNER_TEMP/query.txt" \
+            --packages "$RUNNER_TEMP/packages.txt" \
+            --seconds .github/scripts/fork-unit-seconds.txt \
+            --module "$(go list -m)" \
+            --base-sha "$BASE_SHA" \
+            --out "$RUNNER_TEMP/plan/plan.json"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: fork-unit-plan
+          path: ${{ runner.temp }}/plan
+          if-no-files-found: error
+          retention-days: 3
+
+  lintgc:
+    name: lint, cmd/gc
+    needs: plan
+    if: ${{ github.repository_owner_id != '255961667' && vars.FORK_HEAVY_RUNNER == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: ./.github/actions/fresh-merge
+        with:
+          base-sha: ${{ needs.plan.outputs.base-sha }}
+
+      - uses: ./.github/actions/setup-bazel
+
+      - uses: ./.github/actions/llvm-archive-cache
+
+      # Linting cmd/gc needs about 29 GB: a swap file makes up the difference.
+      # Two builds of cmd/gc on one machine kill it ("The runner has received
+      # a shutdown signal"), so the product metrics variant has a job of its
+      # own.
+      - name: Swap
+        run: |
+          sudo fallocate -l 24G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 > /dev/null && sudo swapon /swap2
+          free -g; df -h /
+
+      - name: Build with the lint pass on
+        run: |
+          set +e
+          t0=$(date +%s)
+          bazel build --keep_going --jobs=3 --local_resources=memory=14000 -- //cmd/gc:gc_lib //cmd/gc:gc_test //cmd/gc:gc > "$RUNNER_TEMP/out.txt" 2>&1 &
+          pid=$!
+          while kill -0 "$pid" 2>/dev/null; do
+            sleep 60
+            echo "$(($(date +%s) - t0)) s: $(free -m | awk '/Mem/{m=$3} /Swap/{s=$3} END{print m " MB used, " s " MB swap"}'); $(tail -c 300 "$RUNNER_TEMP/out.txt" | tr '\r' '\n' | tail -n 1 | cut -c1-160)"
+          done
+          wait "$pid"
+          rc=$?
+          echo "exit $rc after $(($(date +%s) - t0)) s"
+          echo "== what the lint pass or the build says"
+          grep -avE '^\[[0-9,]+ / [0-9,]+\]|^Loading|^Analyzing' "$RUNNER_TEMP/out.txt" | tail -n 400
+          exit "$rc"
+
+  lintrest:
+    name: lint, everything else
+    needs: plan
+    if: ${{ github.repository_owner_id != '255961667' && vars.FORK_HEAVY_RUNNER == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: ./.github/actions/fresh-merge
+        with:
+          base-sha: ${{ needs.plan.outputs.base-sha }}
+
+      - uses: ./.github/actions/setup-bazel
+
+      - uses: ./.github/actions/llvm-archive-cache
+
+      - name: Swap
+        run: |
+          sudo fallocate -l 24G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 > /dev/null && sudo swapon /swap2
+          free -g; df -h /
+
+      - name: Build with the lint pass on
+        run: |
+          set +e
+          t0=$(date +%s)
+          bazel build --keep_going --jobs=4 --local_resources=memory=12000 -- //... -//cmd/gc/... > "$RUNNER_TEMP/out.txt" 2>&1 &
+          pid=$!
+          while kill -0 "$pid" 2>/dev/null; do
+            sleep 60
+            echo "$(($(date +%s) - t0)) s: $(free -m | awk '/Mem/{m=$3} /Swap/{s=$3} END{print m " MB used, " s " MB swap"}'); $(tail -c 300 "$RUNNER_TEMP/out.txt" | tr '\r' '\n' | tail -n 1 | cut -c1-160)"
+          done
+          wait "$pid"
+          rc=$?
+          echo "exit $rc after $(($(date +%s) - t0)) s"
+          echo "== what the lint pass or the build says"
+          grep -avE '^\[[0-9,]+ / [0-9,]+\]|^Loading|^Analyzing' "$RUNNER_TEMP/out.txt" | tail -n 400
+          exit "$rc"
+
+  sims:
+    name: simulations
+    needs: plan
+    if: ${{ github.repository_owner_id != '255961667' && vars.FORK_HEAVY_RUNNER == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: ./.github/actions/fresh-merge
+        with:
+          base-sha: ${{ needs.plan.outputs.base-sha }}
+
+      - uses: ./.github/actions/setup-bazel
+
+      - uses: ./.github/actions/llvm-archive-cache
+
+      - name: Swap
+        run: |
+          sudo fallocate -l 24G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 > /dev/null && sudo swapon /swap2
+          free -g; df -h /
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: ./.github/actions/go-mod-download
+
+      - name: Tools and folders the tests want
+        env:
+          BASE_SHA: ${{ needs.plan.outputs.base-sha }}
+        run: |
+          if [ ! -e /usr/local/go ]; then sudo ln -s "$(go env GOROOT)" /usr/local/go; fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tmux lsof openssh-client
+          mkdir -p /tmp/bt
+          git show "$BASE_SHA:internal/api/openapi.json" > "$RUNNER_TEMP/openapi-base.json"
+          echo "GC_OPENAPI_BREAKING_BASE_SPEC=$RUNNER_TEMP/openapi-base.json" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: fork-unit-plan
+          path: ${{ runner.temp }}/plan
+
+      - name: Run
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ran"
+          python3 -I .github/scripts/fork-unit.py run-bazel \
+            --plan "$RUNNER_TEMP/plan/plan.json" --key sims --part sims \
+            --scratch "$RUNNER_TEMP" --out "$RUNNER_TEMP/ran/sims.json"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ always() }}
+        with:
+          name: fork-unit-ran-sims
+          path: ${{ runner.temp }}/ran
+          retention-days: 3
+
+  metrics:
+    name: product metrics variant of cmd/gc
+    needs: plan
+    if: ${{ github.repository_owner_id != '255961667' && vars.FORK_HEAVY_RUNNER == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: ./.github/actions/fresh-merge
+        with:
+          base-sha: ${{ needs.plan.outputs.base-sha }}
+
+      - uses: ./.github/actions/setup-bazel
+
+      - uses: ./.github/actions/llvm-archive-cache
+
+      - name: Swap
+        run: |
+          sudo fallocate -l 24G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 > /dev/null && sudo swapon /swap2
+          free -g; df -h /
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: ./.github/actions/go-mod-download
+
+      - name: Tools and folders the tests want
+        env:
+          BASE_SHA: ${{ needs.plan.outputs.base-sha }}
+        run: |
+          if [ ! -e /usr/local/go ]; then sudo ln -s "$(go env GOROOT)" /usr/local/go; fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tmux lsof openssh-client
+          mkdir -p /tmp/bt
+          git show "$BASE_SHA:internal/api/openapi.json" > "$RUNNER_TEMP/openapi-base.json"
+          echo "GC_OPENAPI_BREAKING_BASE_SPEC=$RUNNER_TEMP/openapi-base.json" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: fork-unit-plan
+          path: ${{ runner.temp }}/plan
+
+      - name: Run
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ran"
+          python3 -I .github/scripts/fork-unit.py run-bazel \
+            --plan "$RUNNER_TEMP/plan/plan.json" --key metrics --part metrics \
+            --scratch "$RUNNER_TEMP" --out "$RUNNER_TEMP/ran/metrics.json"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ always() }}
+        with:
+          name: fork-unit-ran-metrics
+          path: ${{ runner.temp }}/ran
+          retention-days: 3
+
+  web:
+    name: web pages, generated files, tools
+    needs: plan
+    if: ${{ github.repository_owner_id != '255961667' && vars.FORK_HEAVY_RUNNER == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: ./.github/actions/fresh-merge
+        with:
+          base-sha: ${{ needs.plan.outputs.base-sha }}
+
+      - uses: ./.github/actions/setup-bazel
+
+      - uses: ./.github/actions/llvm-archive-cache
+
+      - name: Swap
+        run: |
+          sudo fallocate -l 24G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 > /dev/null && sudo swapon /swap2
+          free -g; df -h /
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: ./.github/actions/go-mod-download
+
+      - name: Tools and folders the tests want
+        env:
+          BASE_SHA: ${{ needs.plan.outputs.base-sha }}
+        run: |
+          if [ ! -e /usr/local/go ]; then sudo ln -s "$(go env GOROOT)" /usr/local/go; fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tmux lsof openssh-client
+          mkdir -p /tmp/bt
+          git show "$BASE_SHA:internal/api/openapi.json" > "$RUNNER_TEMP/openapi-base.json"
+          echo "GC_OPENAPI_BREAKING_BASE_SPEC=$RUNNER_TEMP/openapi-base.json" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: fork-unit-plan
+          path: ${{ runner.temp }}/plan
+
+      - name: Run
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ran"
+          python3 -I .github/scripts/fork-unit.py run-bazel \
+            --plan "$RUNNER_TEMP/plan/plan.json" --key web --part web \
+            --scratch "$RUNNER_TEMP" --out "$RUNNER_TEMP/ran/web.json"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ always() }}
+        with:
+          name: fork-unit-ran-web
+          path: ${{ runner.temp }}/ran
+          retention-days: 3
+
+  gc:
+    name: cmd/gc, group ${{ matrix.group }}
+    needs: plan
+    if: ${{ github.repository_owner_id != '255961667' && vars.FORK_HEAVY_RUNNER == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CGO_ENABLED: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.plan.outputs.gc-groups || '[0]') }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: ./.github/actions/fresh-merge
+        with:
+          base-sha: ${{ needs.plan.outputs.base-sha }}
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: ./.github/actions/go-mod-download
+
+      - name: Tools the tests start
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tmux lsof openssh-client jq g++ libicu-dev
+
+      - name: Install the pinned Dolt
+        run: .github/scripts/install-dolt-archive.sh "$DOLT_VERSION"
+
+      # Building the test program takes 5 to 8 minutes on every machine.
+      - name: Build the test program
+        run: go test -c -o "$RUNNER_TEMP/gc.test" ./cmd/gc
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: fork-unit-plan
+          path: ${{ runner.temp }}/plan
+
+      - name: Run
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          set -euo pipefail
+          GIT_CONFIG_GLOBAL="$(scripts/test-gitconfig-path)"
+          export GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM=1
+          GC_TEST_TOOL_PATHS="$(command -v dolt)"
+          export GC_TEST_TOOL_PATHS
+          mkdir -p "$RUNNER_TEMP/ran"
+          python3 -I .github/scripts/fork-unit.py run-gc \
+            --plan "$RUNNER_TEMP/plan/plan.json" --binary "$RUNNER_TEMP/gc.test" --workdir cmd/gc \
+            --group "$GROUP" --part "gc-$GROUP" \
+            --scratch "$RUNNER_TEMP" --out "$RUNNER_TEMP/ran/gc-$GROUP.json"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ always() }}
+        with:
+          name: fork-unit-ran-gc-${{ matrix.group }}
+          path: ${{ runner.temp }}/ran
+          retention-days: 3
+
+  packages:
+    name: packages, group ${{ matrix.group }}
+    needs: plan
+    if: ${{ github.repository_owner_id != '255961667' && vars.FORK_HEAVY_RUNNER == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      CGO_ENABLED: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.plan.outputs.package-groups || '[0]') }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: ./.github/actions/fresh-merge
+        with:
+          base-sha: ${{ needs.plan.outputs.base-sha }}
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - uses: ./.github/actions/go-mod-download
+
+      - name: Tools the tests start
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tmux lsof openssh-client jq g++ libicu-dev
+
+      - name: Install the pinned Dolt
+        run: .github/scripts/install-dolt-archive.sh "$DOLT_VERSION"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: fork-unit-plan
+          path: ${{ runner.temp }}/plan
+
+      - name: Run
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          set -euo pipefail
+          GIT_CONFIG_GLOBAL="$(scripts/test-gitconfig-path)"
+          export GIT_CONFIG_GLOBAL GIT_CONFIG_NOSYSTEM=1
+          GC_TEST_TOOL_PATHS="$(command -v dolt)"
+          export GC_TEST_TOOL_PATHS
+          mkdir -p "$RUNNER_TEMP/ran"
+          python3 -I .github/scripts/fork-unit.py run-packages \
+            --plan "$RUNNER_TEMP/plan/plan.json" --group "$GROUP" --part "packages-$GROUP" \
+            --scratch "$RUNNER_TEMP" --out "$RUNNER_TEMP/ran/packages-$GROUP.json"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: ${{ always() }}
+        with:
+          name: fork-unit-ran-packages-${{ matrix.group }}
+          path: ${{ runner.temp }}/ran
+          retention-days: 3
+
+  # The point of the whole file: without this job a test could fall out of a
+  # part and nobody would see it. It runs whatever happened before.
+  all:
+    name: fork unit (all parts)
+    needs: [plan, lintgc, lintrest, sims, metrics, web, gc, packages]
+    if: ${{ always() && github.repository_owner_id != '255961667' && vars.FORK_HEAVY_RUNNER == '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: ./.github/actions/fresh-merge
+        with:
+          base-sha: ${{ needs.plan.outputs.base-sha }}
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        with:
+          name: fork-unit-plan
+          path: ${{ runner.temp }}/plan
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        continue-on-error: true
+        with:
+          pattern: fork-unit-ran-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/ran
+
+      - name: Check that every part ran, and all of it
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ran"
+          python3 -I .github/scripts/fork-unit.py verify \
+            --plan "$RUNNER_TEMP/plan/plan.json" --ran "$RUNNER_TEMP/ran"
