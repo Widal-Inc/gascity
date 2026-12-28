@@ -3414,3 +3414,53 @@ func TestNativeDoltStoreCustomTypesComeFromTheDatabaseNotYAML(t *testing.T) {
 		}
 	}
 }
+
+// TestBdStoreReadsSenderColumnOfNativelyWrittenMail pins that a mail written
+// through the native store, which keeps its sender in the sender column only,
+// shows the same sender when it is read back through bd.
+func TestBdStoreReadsSenderColumnOfNativelyWrittenMail(t *testing.T) {
+	tests := []struct {
+		name     string
+		from     string
+		metadata string
+		wantFrom string
+	}{
+		{name: "plain sender in the column only", from: "human", wantFrom: "human"},
+		{name: "column wins over metadata", from: "mayor", metadata: `{"from":"witness"}`, wantFrom: "mayor"},
+		{name: "metadata when there is no column", metadata: `{"from":"witness"}`, wantFrom: "witness"},
+		{name: "no sender at all"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			issue, err := nativeIssueFromBead(Bead{ID: "gc-mail", Title: "mail", Type: "message", From: tt.from})
+			if err != nil {
+				t.Fatalf("nativeIssueFromBead: %v", err)
+			}
+			if tt.metadata != "" {
+				issue.Metadata = json.RawMessage(tt.metadata)
+			}
+			// bd prints the issue as its own JSON, the sender as "sender".
+			out, err := json.Marshal([]*beadslib.Issue{issue})
+			if err != nil {
+				t.Fatalf("marshal issue: %v", err)
+			}
+			issues, err := parseIssuesTolerant(out)
+			if err != nil {
+				t.Fatalf("parseIssuesTolerant: %v", err)
+			}
+			if len(issues) != 1 {
+				t.Fatalf("parsed %d issues, want 1", len(issues))
+			}
+			if got := issues[0].toBead().From; got != tt.wantFrom {
+				t.Fatalf("From read through bd = %q, want %q", got, tt.wantFrom)
+			}
+			native, err := beadFromNativeIssue(issue)
+			if err != nil {
+				t.Fatalf("beadFromNativeIssue: %v", err)
+			}
+			if got := issues[0].toBead().From; got != native.From {
+				t.Fatalf("bd store From = %q, native store From = %q; the two stores must agree", got, native.From)
+			}
+		})
+	}
+}
