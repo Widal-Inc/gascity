@@ -62,6 +62,17 @@ BAZEL_TEST_FLAGS = ["--config=ci", "--norun_validations", "--keep_going", "--tes
 BAZEL_PASS = frozenset({"PASSED", "FLAKY"})
 # Output lines that say a test process was cut short.
 CRASH_MARKER = re.compile(r"^(panic: |fatal error: )|test timed out after")
+# The reports of the two guards that fail a test binary from its TestMain
+# epilogue (internal/session/fields_guard.go and nocity_guard.go): each
+# starts a line, and no test prints these words. A report fails the part
+# whatever else happened in it, because the exit status is 1 for a guard and
+# for a failed test alike, and a failed test that passes alone would hide it.
+GUARD_REPORT = re.compile(r"^(session field guard|no-city guard): ", re.M)
+# How much of a red part's output is printed: from the first crash line on,
+# or the end of the output of a run that failed without a failed test.
+CRASH_SHOWN = 8000
+TAIL_SHOWN = 6000
+GUARD_SHOWN = 3000
 # One argument of an exec is at most 128 KiB on Linux; a -test.run
 # expression stays far below it.
 RUN_EXPRESSION_LIMIT = 60000
@@ -97,6 +108,18 @@ def write_json(path, value):
 def read_json(path):
     with open(path, encoding="utf-8") as src:
         return json.load(src)
+
+
+def guard_reports(text):
+    """The guard reports in text, each with what follows it (the call and
+    where it came from), up to GUARD_SHOWN characters."""
+    return [text[m.start() : m.start() + GUARD_SHOWN] for m in GUARD_REPORT.finditer(text)]
+
+
+def from_crash(text):
+    """The text from its first crash line on, or ''."""
+    m = re.search(CRASH_MARKER.pattern, text, re.M)
+    return text[m.start() : m.start() + CRASH_SHOWN] if m else ""
 
 
 def run_to_file(argv, path, cwd=None):
@@ -294,6 +317,11 @@ class PackageRun:
         self.output = {}
         self.package_output = collections.deque(maxlen=200)
         self.crash = False
+        # Output from the first crash line on (a timeout's goroutine dump
+        # is longer than package_output keeps), and the guard reports.
+        self.crash_text = []
+        self.crash_size = 0
+        self.guards = []
 
     def top_level(self):
         return {t: r for t, r in self.tests.items() if "/" not in t}
@@ -323,6 +351,10 @@ def parse_go_json(path, module):
                 text = e.get("Output", "")
                 if CRASH_MARKER.search(text):
                     run.crash = True
+                if run.crash and run.crash_size < CRASH_SHOWN:
+                    run.crash_text.append(text)
+                    run.crash_size += len(text)
+                run.guards.extend(guard_reports(text))
                 bucket = run.output.setdefault(test, collections.deque(maxlen=200)) if test else run.package_output
                 bucket.append(text)
             elif action == "run" and test:
@@ -359,7 +391,10 @@ def cmd_run_packages(args):
             missing.append(pkg)
             print(f"::error title=fork unit::{pkg} has no result: go test said nothing about it")
         else:
-            items[pkg] = {"first": run.result, "final": run.result, "retried": False}
+            # A guard's report fails the package whatever its tests came to.
+            items[pkg] = {"first": run.result, "final": "fail" if run.guards else run.result, "retried": False}
+            if run.guards:
+                print(f"::error title=fork unit::{pkg}: a guard reported a violation (its report is printed below)")
 
     # One second try for the failed tests of a package that ran to its end,
     # each alone. A package that did not build, crashed or timed out has no
@@ -383,12 +418,14 @@ def cmd_run_packages(args):
             # Only a pass clears a failure: the test passes alone, the
             # package's own result (a TestMain epilogue, a leak check) is a
             # pass too, and the run was not cut short.
-            clean = outcome == "pass" and package_outcome == "pass" and not again.cut_short()
+            clean = outcome == "pass" and package_outcome == "pass" and not again.cut_short() and not again.guards
             tests[f"{pkg} {test}"].update(final="pass" if clean else "fail", second=outcome, retried=True)
             print(f"   {test}: first try fail, second try alone {outcome} (package {package_outcome}, exit {retry_rc})")
             again_pass = again_pass and clean
         items[pkg]["retried"] = True
-        if again_pass:
+        # A guard report of the first run stays: the retry of one test does
+        # not run what the guard saw.
+        if again_pass and not run.guards:
             items[pkg]["final"] = "pass"
 
     retried = retry_lines(tests)
@@ -407,8 +444,15 @@ def cmd_run_packages(args):
         print(f"   {pkg} ({run.elapsed:.0f} s): {names or 'no failed test named'}")
         for t in names:
             print(f"== {pkg} {t}\n" + "".join(run.output.get(t, []))[-2500:])
-        if not names:
-            print(f"== {pkg}, whole output\n" + "".join(run.package_output)[-2500:])
+        # Why it is red: the guard's report, the text from the crash line on
+        # (a panic, a timeout), or the end of the package's own output. The
+        # output is gone with the machine, so the reason must be in the log.
+        if run.guards:
+            print(f"== {pkg}, guard report\n" + "\n".join(run.guards))
+        if run.crash_text:
+            print(f"== {pkg}, from the crash line on\n" + "".join(run.crash_text)[:CRASH_SHOWN])
+        if run.guards or not (names or run.crash_text):
+            print(f"== {pkg}, end of its output\n" + "".join(run.package_output)[-TAIL_SHOWN:])
     summary(f"- {args.part}: {len(items)} packages, passed {counts['passed']}, failed {counts['failed']}, skipped {counts['skipped']}")
     if bad or missing:
         sys.exit(1)
@@ -488,11 +532,12 @@ def cmd_run_gc(args):
     print(f"{len(listed)} tests in all, {len(mine)} in this group")
 
     results, reasons, crash, rc = {}, collections.Counter(), False, 0
-    # Chunks whose test program exited nonzero with no `--- FAIL` to explain
-    # it: cmd/gc's TestMain turns an all-green run into exit status 1 when a
-    # guard violation was recorded (a recover() may have swallowed the
-    # panic), so every result line can say PASS and the run still failed.
-    unexplained = []
+    # Chunks the judging of results alone would pass or misjudge: a guard
+    # reported a violation (cmd/gc's TestMain turns it into exit status 1,
+    # so every result line can say PASS, and a failed test that passes alone
+    # would hide it), or the test program exited nonzero with no `--- FAIL`
+    # to explain it.
+    guarded, unexplained = [], []
     t0 = time.time()
     for i, names in enumerate(chunks(mine)):
         out = os.path.join(args.scratch, f"{args.part}-{i}.txt")
@@ -503,14 +548,25 @@ def cmd_run_gc(args):
         crash = crash or cut
         rc = rc or rc_i
         n = collections.Counter(got.values())
-        if rc_i != 0 and not n["fail"] and not cut:
-            unexplained.append(i)
-        print(f"chunk {i}: {len(names)} tests given, exit {rc_i}, passed {n['pass']}, failed {n['fail']}, skipped {n['skip']}")
         with open(out, encoding="utf-8", errors="replace") as src:
             text = src.read()
+        reports = guard_reports(text)
+        if reports:
+            guarded.append(i)
+        if rc_i != 0 and not n["fail"] and not cut and not reports:
+            unexplained.append(i)
+        print(f"chunk {i}: {len(names)} tests given, exit {rc_i}, passed {n['pass']}, failed {n['fail']}, skipped {n['skip']}")
         for name in sorted(k for k, v in got.items() if v == "fail"):
             at = text.find(f"--- FAIL: {name}")
             print(f"== around the failure of {name}\n" + text[max(0, at - 4000) : at + 600])
+        # The reason of a red chunk goes into the log: the output stays on
+        # this machine, which is gone when the job ends.
+        if cut:
+            print(f"== why chunk {i} was cut short (from the crash line on)\n" + from_crash(text))
+        for report in reports:
+            print(f"== guard report in chunk {i}\n" + report)
+        if i in unexplained:
+            print(f"== end of the output of chunk {i}\n" + text[-TAIL_SHOWN:])
     print(f"{args.part}: exit {rc} after {int(time.time() - t0)} s")
 
     items = {n: {"first": results[n], "final": results[n], "retried": False} for n in mine if n in results}
@@ -520,8 +576,10 @@ def cmd_run_gc(args):
         print(f"::error title=fork unit::{n} has no result")
     for n in extra:
         print(f"::error title=fork unit::{n} ran, but is not in this group")
+    for i in guarded:
+        print(f"::error title=fork unit::chunk {i}: a guard reported a violation (its report is printed above)")
     for i in unexplained:
-        print(f"::error title=fork unit::chunk {i}: the test program exited nonzero, and no test failed: a guard of its TestMain (the output above) failed the run")
+        print(f"::error title=fork unit::chunk {i}: the test program exited nonzero, and no test failed: the end of its output is printed above")
     # One second try for the failed tests of a run that came to its end.
     failed = sorted(n for n, v in items.items() if v["first"] == "fail")
     if failed and not lost and not crash:
@@ -531,9 +589,14 @@ def cmd_run_gc(args):
             retry_rc = gc_run(args, [re.escape(name)], out, "20m")
             got, cut, _ = parse_gc_output(out)
             second = got.get(name, "none")
+            with open(out, encoding="utf-8", errors="replace") as src:
+                again_reports = guard_reports(src.read())
+            for report in again_reports:
+                print(f"== guard report in the second try of {name}\n" + report)
             # Only a pass with exit status 0 clears a failure: a skip, a
             # run that was cut short, or a guard failing the run does not.
-            items[name].update(final="pass" if second == "pass" and retry_rc == 0 and not cut else "fail", second=second, retried=True)
+            clean = second == "pass" and retry_rc == 0 and not cut and not again_reports
+            items[name].update(final="pass" if clean else "fail", second=second, retried=True)
             print(f"   {name}: first try fail, second try alone {second} (exit {retry_rc})")
     retried = retry_lines(items)
     counts = write_record(args.out, args.part, "gc", items, retried, listed=listed, assigned=mine)
@@ -543,7 +606,7 @@ def cmd_run_gc(args):
     for reason, n in reasons.most_common(12):
         print(f"{n:6d} {reason}")
     summary(f"- {args.part}: {len(mine)} tests, passed {counts['passed']}, failed {counts['failed']}, skipped {counts['skipped']}")
-    if lost or extra or crash or unexplained or counts["failed"] or counts["other"]:
+    if lost or extra or crash or guarded or unexplained or counts["failed"] or counts["other"]:
         sys.exit(1)
 
 

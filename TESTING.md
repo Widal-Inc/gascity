@@ -692,7 +692,15 @@ endpoints, credentials, timeouts, download and parallelism policy.
     second try does not, and neither does a test program that exits nonzero
     (`cmd/gc`'s `TestMain` turns an all-green run into exit status 1 when a
     guard violation was recorded, so a group also fails when its test program
-    exits nonzero with no failed test to explain it). This is the same rule as the serial retry
+    exits nonzero with no failed test to explain it). A guard's own report
+    (`session field guard: ...` and `no-city guard: ...`, which start a line
+    and which no test prints) fails its group or package whatever else
+    happened there, even when the failed test beside it passes alone, since
+    the exit status is 1 for a guard and for a failed test alike. A red part
+    says why in the job's log, which is gone with the machine: the guard's
+    report, or the text from the crash line on when the run was cut short
+    (a panic or a timeout), or the end of the output when the program exited
+    nonzero without a failed test. This is the same rule as the serial retry
     below, not Bazel's `--flaky_test_attempts`, which stays off. The script
     is `.github/scripts/fork-unit.py`. The file is a new one, so that a sync
     with upstream does not collide with it, and runs only in a fork.

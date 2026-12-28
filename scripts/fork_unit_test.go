@@ -678,6 +678,13 @@ for p in "${pkgs[@]}"; do
       if [ "$retry" = 0 ]; then t $p TestS fail; ev $p fail ""; else t $p TestS skip; ev $p pass ""; fi ;;
     nobuild) ev $p output ',"Output":"build failed\n"'; ev $p fail "" ;;
     crash) t $p TestC run; ev $p output ',"Output":"panic: boom\n"'; ev $p fail "" ;;
+    timeout) t $p TestC run; ev $p output ',"Output":"panic: test timed out after 1s\n"'; ev $p output ',"Output":"goroutine 1 [running]:\n"'; ev $p fail "" ;;
+    guardpkg) t $p TestG run; t $p TestG pass
+      ev $p output ',"Output":"session field guard: wrote an unregistered key\n"'; ev $p fail "" ;;
+    flakyguard) t $p TestF run
+      if [ "$retry" = 0 ]; then
+        t $p TestF fail; ev $p output ',"Output":"no-city guard: a runtime started without a city path\n"'; ev $p fail ""
+      else t $p TestF pass; ev $p pass ""; fi ;;
     missing) ;;
   esac
 done
@@ -700,15 +707,21 @@ func TestForkUnitRunPackagesRetryRules(t *testing.T) {
 		ok      bool
 		final   string // "" when the package has no item
 		retried bool
+		says    string // the reason the log must carry
 	}{
-		{"ok", true, "pass", false},
-		{"flaky", true, "pass", true},
-		{"broken", false, "fail", true},
-		{"guard", false, "fail", true},     // the retried test passes, the package's result does not
-		{"skipretry", false, "fail", true}, // a skip on the second try clears nothing
-		{"nobuild", false, "fail", false},
-		{"crash", false, "fail", false},
-		{"missing", false, "", false},
+		{"ok", true, "pass", false, ""},
+		{"flaky", true, "pass", true, ""},
+		{"broken", false, "fail", true, ""},
+		{"guard", false, "fail", true, ""},     // the retried test passes, the package's result does not
+		{"skipretry", false, "fail", true, ""}, // a skip on the second try clears nothing
+		{"nobuild", false, "fail", false, "== nobuild, end of its output\nbuild failed"},
+		{"crash", false, "fail", false, "== crash, from the crash line on\npanic: boom"},
+		{"timeout", false, "fail", false, "== timeout, from the crash line on\npanic: test timed out after 1s\ngoroutine 1 [running]:"},
+		// A guard's report fails the package whatever else happened in it:
+		// the exit status cannot tell it from a failed test.
+		{"guardpkg", false, "fail", false, "== guardpkg, guard report\nsession field guard: wrote an unregistered key"},
+		{"flakyguard", false, "fail", true, "== flakyguard, guard report\nno-city guard: a runtime started without a city path"},
+		{"missing", false, "", false, ""},
 	} {
 		t.Run(c.pkg, func(t *testing.T) {
 			dir := t.TempDir()
@@ -742,16 +755,22 @@ func TestForkUnitRunPackagesRetryRules(t *testing.T) {
 			if c.retried && !strings.Contains(out, "first try fail, second try alone") {
 				t.Errorf("both results are not printed:\n%s", out)
 			}
+			if !strings.Contains(out, c.says) {
+				t.Errorf("the reason %q is not in the log:\n%s", c.says, out)
+			}
 		})
 	}
 }
 
 // fakeTestProgramModes writes a test program with four tests (TestA is in
 // group 1 of four) whose behavior the case picks in FAKE_MODE: guard (every
-// test says PASS and the program exits 1, as cmd/gc's TestMain does for a
-// guard violation), retryskip (TestA fails, then skips alone), retryexit
-// (TestA fails, then says PASS alone and exits 1), crash (TestA panics),
-// lost (TestA prints no result), ok.
+// test says PASS, a guard report follows and the program exits 1, as
+// cmd/gc's TestMain does for a guard violation), flakyguard (TestA fails and
+// passes alone, and the guard report is in the first run), exit (every test
+// says PASS and the program exits 1 with a line of its own), retryskip (TestA
+// fails, then skips alone), retryexit (TestA fails, then says PASS alone and
+// exits 1), crash (TestA panics), timeout (TestA prints a timeout and no
+// result), lost (TestA prints no result), ok.
 func fakeTestProgramModes(t *testing.T, dir string) string {
 	t.Helper()
 	path := filepath.Join(dir, "gc-modes.test")
@@ -759,22 +778,32 @@ func fakeTestProgramModes(t *testing.T, dir string) string {
 if [ "$1" = "-test.list" ]; then printf '%s\n' TestA TestB TestC TestD; exit 0; fi
 case "$1" in -test.run=*) ;; *) echo "the option must be -test.run=...: $*" >&2; exit 2 ;; esac
 expr="${1#-test.run=^(}"; expr="${expr%)\$}"
-rc=0
+rc=0; first=1
+if [ -e "$FAKE_MARKER" ]; then first=0; fi
 IFS='|' read -r -a names <<<"$expr"
 for n in "${names[@]}"; do
   n="${n//\\/}"
   echo "=== RUN   $n"
   case "$FAKE_MODE:$n" in
-    guard:*) echo "--- PASS: $n (0.00s)"; rc=1 ;;
+    guard:*|exit:*) echo "--- PASS: $n (0.00s)" ;;
+    flakyguard:TestA)
+      if [ -e "$FAKE_MARKER" ]; then echo "--- PASS: $n (0.00s)"; else : > "$FAKE_MARKER"; echo "--- FAIL: $n (0.00s)"; rc=1; fi ;;
     retryskip:TestA)
       if [ -e "$FAKE_MARKER" ]; then echo "--- SKIP: $n (0.00s)"; else : > "$FAKE_MARKER"; echo "--- FAIL: $n (0.00s)"; rc=1; fi ;;
     retryexit:TestA)
       if [ -e "$FAKE_MARKER" ]; then echo "--- PASS: $n (0.00s)"; rc=1; else : > "$FAKE_MARKER"; echo "--- FAIL: $n (0.00s)"; rc=1; fi ;;
     crash:TestA) echo "panic: boom"; echo "--- FAIL: $n (0.00s)"; rc=2 ;;
+    timeout:TestA) echo "panic: test timed out after 1s"; echo "goroutine 1 [running]:"; rc=2 ;;
     lost:TestA) ;;
     *) echo "--- PASS: $n (0.00s)" ;;
   esac
 done
+# The epilogue of TestMain: the guards print their report after the tests.
+case "$FAKE_MODE" in
+  guard) echo "no-city guard: a test started a runtime without a city path"; printf '\tat fake.go:12\n'; rc=1 ;;
+  flakyguard) if [ "$first" = 1 ]; then echo "session field guard: wrote an unregistered key"; rc=1; fi ;;
+  exit) echo "TestMain: a goroutine leaked"; rc=1 ;;
+esac
 exit $rc
 `)
 	if err := os.Chmod(path, 0o755); err != nil {
@@ -793,13 +822,19 @@ func TestForkUnitRunGCFailures(t *testing.T) {
 		ok      bool
 		final   string // "" when the test has no item
 		retried bool
+		says    string // the reason the log must carry
 	}{
-		{"ok", true, "pass", false},
-		{"guard", false, "pass", false}, // every result says PASS, the exit status says otherwise
-		{"retryskip", false, "fail", true},
-		{"retryexit", false, "fail", true},
-		{"crash", false, "fail", false},
-		{"lost", false, "", false},
+		{"ok", true, "pass", false, ""},
+		// Every result says PASS, the exit status and the guard's report say otherwise.
+		{"guard", false, "pass", false, "== guard report in chunk 0\nno-city guard: a test started a runtime without a city path\n\tat fake.go:12"},
+		// A failed test that passes alone does not clear a guard's report in the same chunk.
+		{"flakyguard", false, "pass", true, "== guard report in chunk 0\nsession field guard: wrote an unregistered key"},
+		{"exit", false, "pass", false, "== end of the output of chunk 0\n"},
+		{"retryskip", false, "fail", true, ""},
+		{"retryexit", false, "fail", true, ""},
+		{"crash", false, "fail", false, "== why chunk 0 was cut short (from the crash line on)\npanic: boom"},
+		{"timeout", false, "", false, "== why chunk 0 was cut short (from the crash line on)\npanic: test timed out after 1s\ngoroutine 1 [running]:"},
+		{"lost", false, "", false, ""},
 	} {
 		t.Run(c.mode, func(t *testing.T) {
 			dir := t.TempDir()
@@ -824,13 +859,48 @@ func TestForkUnitRunGCFailures(t *testing.T) {
 			if has != (c.final != "") || item.Final != c.final || item.Retried != c.retried {
 				t.Errorf("TestA record %+v (present %v), want final %q retried %v\n%s", item, has, c.final, c.retried, out)
 			}
-			if c.mode == "guard" && !strings.Contains(out, "exited nonzero, and no test failed") {
+			if !strings.Contains(out, c.says) {
+				t.Errorf("the reason %q is not in the log:\n%s", c.says, out)
+			}
+			if c.mode == "exit" && !strings.Contains(out, "exited nonzero, and no test failed") {
 				t.Errorf("the run does not say why it failed:\n%s", out)
+			}
+			if c.mode == "exit" && !strings.Contains(out, "TestMain: a goroutine leaked") {
+				t.Errorf("the end of the output is not printed:\n%s", out)
 			}
 			if c.retried && !strings.Contains(out, "first try fail, second try alone") {
 				t.Errorf("both results are not printed:\n%s", out)
 			}
 		})
+	}
+}
+
+// TestForkUnitGuardWordsMatchTheGuards: fork-unit.py fails a part on the two
+// words the guards of internal/session print at the start of a line. This
+// reads them from the guards' own files, so that a renamed report cannot
+// make the script blind to it.
+func TestForkUnitGuardWordsMatchTheGuards(t *testing.T) {
+	root := repoRoot(t)
+	var want []string
+	for _, c := range []struct{ file, pattern string }{
+		{"internal/session/fields_guard.go", `fmt\.Fprintf\(w, "([a-z -]+ guard): `},
+		{"internal/session/nocity_guard.go", `noCityReport = "([a-z -]+ guard): `},
+	} {
+		m := regexp.MustCompile(c.pattern).FindStringSubmatch(readFile(t, root, c.file))
+		if m == nil {
+			t.Fatalf("%s: no guard report matching %s", c.file, c.pattern)
+		}
+		want = append(want, m[1])
+	}
+	m := regexp.MustCompile(`GUARD_REPORT = re\.compile\(r"\^\(([^)]*)\): "`).FindStringSubmatch(readFile(t, root, forkUnitScript))
+	if m == nil {
+		t.Fatal("fork-unit.py has no GUARD_REPORT of the expected shape")
+	}
+	got := strings.Split(m[1], "|")
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Errorf("GUARD_REPORT names %v, the guards print %v", got, want)
 	}
 }
 
