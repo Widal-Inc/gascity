@@ -212,11 +212,16 @@ jobs:
           sudo fallocate -l 24G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 > /dev/null && sudo swapon /swap2
           free -g; df -h /
 
+      # //tools/darwincheck/... is left out on purpose: its test target
+      # compiles and lints every Go package a second time, for macOS, which
+      # doubled this job's time. This fork publishes nothing for macOS, and
+      # upstream runs the check on its own pull requests (TESTING.md, "Darwin
+      # compile and lint check"). fork-unit.py leaves it out of the plan too.
       - name: Build with the lint pass on
         run: |
           set +e
           t0=$(date +%s)
-          bazel build --keep_going --jobs=4 --local_resources=memory=12000 -- //... -//cmd/gc/... > "$RUNNER_TEMP/out.txt" 2>&1 &
+          bazel build --keep_going --jobs=4 --local_resources=memory=12000 -- //... -//cmd/gc/... -//tools/darwincheck/... > "$RUNNER_TEMP/out.txt" 2>&1 &
           pid=$!
           while kill -0 "$pid" 2>/dev/null; do
             sleep 60

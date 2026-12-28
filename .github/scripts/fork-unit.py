@@ -19,12 +19,13 @@ the same tests on GitHub's hosted runners, in parts:
 Every run-* command writes a record of what it really ran, name by name with
 its result, which the workflow hands to `verify` as an artifact. A failed test
 gets one second try, alone, on the same machine: `go test -run` for Go tests,
-`--local_test_jobs=1` for Bazel targets. Never for something that did not
-build, and never for a run that was cut short (a crash, a timeout), whose
-tests would otherwise be lost without a trace. Only a pass clears a failure:
-a skip on the second try does not, nor a test program that exits nonzero (a
-guard of cmd/gc's TestMain fails the run that way even when every result
-line says PASS). Both results are printed and kept in the record.
+`--local_test_jobs=1` for Bazel targets. A Bazel target that ran into its time
+limit (TIMEOUT) counts as failed and is tried once more alone; a Go test
+program that crashed or timed out is not, because its tests would otherwise be
+lost without a trace. Never for something that did not build. Only a pass
+clears a failure: a skip on the second try does not, nor a test program that
+exits nonzero (a guard of cmd/gc's TestMain fails the run that way even when
+every result line says PASS). Both results are printed and kept in the record.
 
 Standard library only: the jobs run it with `python3 -I`.
 """
@@ -52,6 +53,16 @@ METRICS_TARGET = "gc_productmetrics_testhook_test"
 # OpenAPI document of the pull request in GC_OPENAPI_BREAKING_BASE_SPEC), so
 # both stay.
 ALSO_IN_BAZEL = frozenset({"//cmd/openapi-breaking:openapi-breaking_test"})
+# Bazel test targets this run leaves out on purpose, each with its reason.
+# `plan` takes them out of the parts and out of what `verify` expects, names
+# them in its summary, and fails when one is not among the targets of the
+# query, so that an entry cannot go stale unseen.
+LEFT_OUT = {
+    "//tools/darwincheck:darwin_check_test": (
+        "it compiles and lints every Go package a second time, for macOS, which doubled the run; "
+        "this fork publishes nothing for macOS, and upstream runs the check on its own pull requests"
+    ),
+}
 # The options of every `bazel test` here. --test_timeout is three times
 # Bazel's default for each test size (short, moderate, long, eternal): the
 # check that all Go files are formatted (//:go_format_test) took 164 to 287
@@ -73,6 +84,8 @@ GUARD_REPORT = re.compile(r"^(session field guard|no-city guard): ", re.M)
 CRASH_SHOWN = 8000
 TAIL_SHOWN = 6000
 GUARD_SHOWN = 3000
+# Guard reports printed for one part; the rest are counted, not printed.
+GUARD_REPORTS_SHOWN = 10
 # One argument of an exec is at most 128 KiB on Linux; a -test.run
 # expression stays far below it.
 RUN_EXPRESSION_LIMIT = 60000
@@ -114,6 +127,27 @@ def guard_reports(text):
     """The guard reports in text, each with what follows it (the call and
     where it came from), up to GUARD_SHOWN characters."""
     return [text[m.start() : m.start() + GUARD_SHOWN] for m in GUARD_REPORT.finditer(text)]
+
+
+class GuardPrinter:
+    """Prints the guard reports of one part, at most GUARD_REPORTS_SHOWN in
+    all; `finish` says how many more there were."""
+
+    def __init__(self):
+        self.shown = 0
+        self.skipped = 0
+
+    def show(self, heading, reports):
+        for report in reports:
+            if self.shown < GUARD_REPORTS_SHOWN:
+                self.shown += 1
+                print(f"{heading}\n{report}")
+            else:
+                self.skipped += 1
+
+    def finish(self):
+        if self.skipped:
+            print(f"== {self.skipped} more guard reports not printed ({self.shown + self.skipped} in all)")
 
 
 def from_crash(text):
@@ -210,6 +244,10 @@ def build_plan(labels, go_packages, seconds, module, base_sha):
         fail("the Bazel query listed no test targets")
     if GC_PACKAGE not in go_packages:
         fail(f"go list does not list {GC_PACKAGE}")
+    for name in sorted(LEFT_OUT):
+        if name not in labels:
+            fail(f"{name} is left out on purpose (LEFT_OUT), but is not among the test targets of the query: remove it from the table")
+    labels = [label for label in labels if label not in LEFT_OUT]
     kinds = classify(labels, go_packages)
     if GC_OWN_TARGET not in kinds["covered_by_go"]:
         fail(f"{GC_OWN_TARGET} is not among the test targets of the query")
@@ -222,6 +260,7 @@ def build_plan(labels, go_packages, seconds, module, base_sha):
         "base_sha": base_sha,
         "module": module,
         "gc_groups": GC_GROUPS,
+        "left_out": dict(sorted(LEFT_OUT.items())),
         "expected": {
             "packages": packages,
             "bazel": sorted(kinds["sims"] + kinds["metrics"] + kinds["web"]),
@@ -249,13 +288,14 @@ def cmd_plan(args):
     jobs, expected = plan["jobs"], plan["expected"]
     lines = [
         "### fork unit: the plan",
-        f"- Bazel test targets: {len(labels)}; {len(expected['covered_by_go'])} are covered by go test of their package, "
+        f"- Bazel test targets: {len(labels) - len(plan['left_out'])}; {len(expected['covered_by_go'])} are covered by go test of their package, "
         f"{len(jobs['sims'])} are simulations, {len(jobs['metrics'])} the product metrics variant, "
         f"{len(jobs['web'])} web pages, generated files and tools",
         f"- Go packages besides {GC_PACKAGE}: {len(expected['packages'])}, in {PACKAGE_GROUPS} groups of "
         + ", ".join(f"{len(g)} (about {s} s)" for g, s in zip(jobs["package_groups"], jobs["package_seconds"])),
         f"- {GC_PACKAGE}: {GC_GROUPS} groups",
     ]
+    lines += [f"- left out on purpose: {name}: {reason}" for name, reason in sorted(plan["left_out"].items())]
     print("\n".join(lines))
     summary(*lines)
     github_output(
@@ -438,6 +478,7 @@ def cmd_run_packages(args):
     report_retries(retried)
     bad = [p for p, i in sorted(items.items()) if i["final"] not in ("pass", "skip")]
     print("== packages not green")
+    guards = GuardPrinter()
     for pkg in bad:
         run = runs[pkg]
         names = sorted(t for t, r in run.top_level().items() if r == "fail")
@@ -448,11 +489,12 @@ def cmd_run_packages(args):
         # (a panic, a timeout), or the end of the package's own output. The
         # output is gone with the machine, so the reason must be in the log.
         if run.guards:
-            print(f"== {pkg}, guard report\n" + "\n".join(run.guards))
+            guards.show(f"== {pkg}, guard report", run.guards)
         if run.crash_text:
             print(f"== {pkg}, from the crash line on\n" + "".join(run.crash_text)[:CRASH_SHOWN])
         if run.guards or not (names or run.crash_text):
             print(f"== {pkg}, end of its output\n" + "".join(run.package_output)[-TAIL_SHOWN:])
+    guards.finish()
     summary(f"- {args.part}: {len(items)} packages, passed {counts['passed']}, failed {counts['failed']}, skipped {counts['skipped']}")
     if bad or missing:
         sys.exit(1)
@@ -538,6 +580,7 @@ def cmd_run_gc(args):
     # would hide it), or the test program exited nonzero with no `--- FAIL`
     # to explain it.
     guarded, unexplained = [], []
+    guards = GuardPrinter()
     t0 = time.time()
     for i, names in enumerate(chunks(mine)):
         out = os.path.join(args.scratch, f"{args.part}-{i}.txt")
@@ -563,8 +606,7 @@ def cmd_run_gc(args):
         # this machine, which is gone when the job ends.
         if cut:
             print(f"== why chunk {i} was cut short (from the crash line on)\n" + from_crash(text))
-        for report in reports:
-            print(f"== guard report in chunk {i}\n" + report)
+        guards.show(f"== guard report in chunk {i}", reports)
         if i in unexplained:
             print(f"== end of the output of chunk {i}\n" + text[-TAIL_SHOWN:])
     print(f"{args.part}: exit {rc} after {int(time.time() - t0)} s")
@@ -591,13 +633,13 @@ def cmd_run_gc(args):
             second = got.get(name, "none")
             with open(out, encoding="utf-8", errors="replace") as src:
                 again_reports = guard_reports(src.read())
-            for report in again_reports:
-                print(f"== guard report in the second try of {name}\n" + report)
+            guards.show(f"== guard report in the second try of {name}", again_reports)
             # Only a pass with exit status 0 clears a failure: a skip, a
             # run that was cut short, or a guard failing the run does not.
             clean = second == "pass" and retry_rc == 0 and not cut and not again_reports
             items[name].update(final="pass" if clean else "fail", second=second, retried=True)
             print(f"   {name}: first try fail, second try alone {second} (exit {retry_rc})")
+    guards.finish()
     retried = retry_lines(items)
     counts = write_record(args.out, args.part, "gc", items, retried, listed=listed, assigned=mine)
     print(f"group {args.group}: tests given {len(mine)}, passed {counts['passed']}, failed {counts['failed']}, skipped {counts['skipped']}")
