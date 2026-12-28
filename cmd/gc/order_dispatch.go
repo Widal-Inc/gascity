@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -3834,8 +3835,10 @@ func sweepClosedOrderTrackingRetentionAcrossStores(stores []beads.Store, now tim
 // of sweepClosedOrderTrackingRetentionAcrossStores. It stops once the total
 // deletion count across all stores reaches limit, returning the partial deleted
 // count with a nil error on budget exhaustion. Store errors are returned as
-// normal; deletion errors within budget are propagated.
-func sweepClosedOrderTrackingRetentionAcrossStoresBounded(stores []beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}, limit int) (int, error) { //nolint:unparam // onlyOrders is nil at all current call sites; preserved for API parity with the unbounded variant
+// normal; deletion errors within budget are propagated. It stops at ctx, which
+// it checks between stores and, inside a store, before each read and right
+// before the delete.
+func sweepClosedOrderTrackingRetentionAcrossStoresBounded(ctx context.Context, stores []beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}, limit int) (int, error) { //nolint:unparam // onlyOrders is nil at all current call sites; preserved for API parity with the unbounded variant
 	if limit <= 0 {
 		return 0, nil
 	}
@@ -3849,9 +3852,13 @@ func sweepClosedOrderTrackingRetentionAcrossStoresBounded(stores []beads.Store, 
 		if remaining <= 0 {
 			break
 		}
+		if err := ctx.Err(); err != nil {
+			errs = append(errs, err)
+			break
+		}
 		// Enforce the global budget by passing the remaining allowance to the
 		// per-store bounded sweep, which stops deleting once it is spent.
-		n, err := sweepClosedOrderTrackingRetentionBounded(store, now, policy, onlyOrders, remaining)
+		n, err := sweepClosedOrderTrackingRetentionBounded(ctx, store, now, policy, onlyOrders, remaining)
 		deleted += n
 		if err != nil {
 			errs = append(errs, fmt.Errorf("pruning closed order-tracking %s: %w", orderTrackingSweepStoreLabel(store, i), err))
@@ -3861,8 +3868,31 @@ func sweepClosedOrderTrackingRetentionAcrossStoresBounded(stores []beads.Store, 
 }
 
 func sweepClosedOrderTrackingRetention(store beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}) (int, error) {
+	return sweepClosedOrderTrackingRetentionBounded(context.Background(), store, now, policy, onlyOrders, math.MaxInt)
+}
+
+// sweepClosedOrderTrackingRetentionBounded deletes the closed order-tracking
+// beads of one store that are past the policy's TTL and beyond its
+// recent-history floor, at most limit of them: a limit of zero or less deletes
+// nothing and reads nothing. On budget exhaustion it returns the partial count
+// with a nil error; delete errors are still propagated. A candidate that still
+// owns open steps is kept and logged, not counted against the limit and not an
+// error.
+//
+// The candidates are screened together, once per sweep, with
+// workflowDeleteHeldIDs, and the first limit clean ones are taken: the
+// per-candidate check cost two or more store reads each, a minute and a half
+// for a full batch of 100 against a store that answers in a second. The
+// survivors are then re-checked as a set (one more read of the open items)
+// just before one batch delete, so a step that appears between the screen and
+// the delete still keeps its root. ctx stops the sweep before each read and
+// right before the delete.
+func sweepClosedOrderTrackingRetentionBounded(ctx context.Context, store beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}, limit int) (int, error) {
 	if store == nil {
 		return 0, fmt.Errorf("bead store unavailable")
+	}
+	if limit <= 0 {
+		return 0, nil
 	}
 	if policy.deleteAfterClose <= 0 {
 		return 0, nil
@@ -3887,9 +3917,7 @@ func sweepClosedOrderTrackingRetention(store beads.Store, now time.Time, policy 
 	byOrder := bucketClosedRetentionRuns(runs, onlyOrders)
 
 	cutoff := now.Add(-policy.deleteAfterClose)
-	var cleared []string
-	var retained []string
-	var deleteErr error
+	var candidates []string
 	for _, runs := range byOrder {
 		sort.Slice(runs, func(i, j int) bool {
 			left := orderTrackingClosedReferenceTime(runs[i])
@@ -3903,25 +3931,43 @@ func sweepClosedOrderTrackingRetention(store beads.Store, now time.Time, policy 
 			continue
 		}
 		for _, run := range runs[policy.retainLast:] {
-			if !orderTrackingClosedReferenceTime(run).Before(cutoff) {
-				continue
+			if orderTrackingClosedReferenceTime(run).Before(cutoff) {
+				candidates = append(candidates, run.ID)
 			}
-			if err := assertWorkflowDeleteLeavesNothingStranded(store, run.ID, nil); err != nil {
-				if errors.Is(err, errWorkflowDeleteLiveDescendants) {
-					retained = append(retained, run.ID)
-					continue
-				}
-				deleteErr = errors.Join(deleteErr, fmt.Errorf("deleting closed order-tracking bead %q: %w", run.ID, err))
-				continue
-			}
-			cleared = append(cleared, run.ID)
 		}
 	}
-	logRetainedForLiveDescendants(retained)
-	if err := deleteWorkflowBeadsBatch(store, cleared); err != nil {
-		return 0, errors.Join(deleteErr, fmt.Errorf("deleting %d closed order-tracking beads: %w", len(cleared), err))
+
+	// One screen for the whole sweep: a read of the open items, judged
+	// against every candidate, then the first limit clean ones are taken.
+	live := beads.HandlesFor(store).Live
+	held, err := workflowDeleteHeldIDs(ctx, live, candidates)
+	if err != nil {
+		return 0, fmt.Errorf("checking %d expired closed order-tracking beads: %w", len(candidates), err)
 	}
-	return len(cleared), deleteErr
+	var cleared, retained []string
+	for _, id := range candidates {
+		if len(cleared) >= limit {
+			break
+		}
+		if holders := held[id]; len(holders) > 0 {
+			retained = append(retained, id)
+			continue
+		}
+		cleared = append(cleared, id)
+	}
+	logRetainedForLiveDescendants(retained)
+	// The batch re-check stands in for deleteWorkflowBeadsBatch's, which lists
+	// the members of each id on its own.
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if err := assertWorkflowDeleteSetLeavesNothingStrandedBatch(ctx, live, cleared); err != nil {
+		return 0, fmt.Errorf("deleting %d closed order-tracking beads: %w", len(cleared), err)
+	}
+	if err := deleteWorkflowBeadsBatchGuarded(store, cleared); err != nil {
+		return 0, fmt.Errorf("deleting %d closed order-tracking beads: %w", len(cleared), err)
+	}
+	return len(cleared), nil
 }
 
 // logRetainedForLiveDescendants reports the candidates the retention prune
@@ -3934,78 +3980,6 @@ func logRetainedForLiveDescendants(ids []string) {
 		return
 	}
 	log.Printf("order-tracking retention: retained %d expired closed root(s) that still own open steps (deleting them would strand the steps): %s", len(ids), strings.Join(ids, ","))
-}
-
-// sweepClosedOrderTrackingRetentionBounded is the per-store bounded variant of
-// sweepClosedOrderTrackingRetention. It stops deleting once limit deletions have
-// occurred within this store call. On budget exhaustion it returns the partial
-// count with a nil error; delete errors are still propagated.
-func sweepClosedOrderTrackingRetentionBounded(store beads.Store, now time.Time, policy orderTrackingRetentionPolicy, onlyOrders map[string]struct{}, limit int) (int, error) {
-	if store == nil {
-		return 0, fmt.Errorf("bead store unavailable")
-	}
-	if policy.deleteAfterClose <= 0 || limit <= 0 {
-		return 0, nil
-	}
-	if policy.retainLast < minClosedOrderTrackingRetained {
-		policy.retainLast = minClosedOrderTrackingRetained
-	}
-	// A scope leg of the retention sweep reads pre-cutover tracking relics;
-	// see sweepStaleOrderTrackingWithOptionsLimitMode.
-	var runs []orders.OrderRun
-	err := beads.RelicRead(func() error {
-		var listErr error
-		runs, listErr = orders.NewStore(beads.OrdersStore{Store: store}).ClosedRunsForRetention()
-		return listErr
-	})
-	if err != nil {
-		return 0, fmt.Errorf("listing closed order-tracking beads: %w", err)
-	}
-
-	byOrder := bucketClosedRetentionRuns(runs, onlyOrders)
-
-	cutoff := now.Add(-policy.deleteAfterClose)
-	var cleared []string
-	var retained []string
-	var deleteErr error
-	for _, runs := range byOrder {
-		if len(cleared) >= limit {
-			break
-		}
-		sort.Slice(runs, func(i, j int) bool {
-			left := orderTrackingClosedReferenceTime(runs[i])
-			right := orderTrackingClosedReferenceTime(runs[j])
-			if left.Equal(right) {
-				return runs[i].ID > runs[j].ID
-			}
-			return left.After(right)
-		})
-		if len(runs) <= policy.retainLast {
-			continue
-		}
-		for _, run := range runs[policy.retainLast:] {
-			if len(cleared) >= limit {
-				break
-			}
-			if !orderTrackingClosedReferenceTime(run).Before(cutoff) {
-				continue
-			}
-			if err := assertWorkflowDeleteLeavesNothingStranded(store, run.ID, nil); err != nil {
-				if errors.Is(err, errWorkflowDeleteLiveDescendants) {
-					retained = append(retained, run.ID)
-					continue
-				}
-				deleteErr = errors.Join(deleteErr, fmt.Errorf("deleting closed order-tracking bead %q: %w", run.ID, err))
-				continue
-			}
-			cleared = append(cleared, run.ID)
-		}
-	}
-	logRetainedForLiveDescendants(retained)
-	if err := deleteWorkflowBeadsBatch(store, cleared); err != nil {
-		return 0, errors.Join(deleteErr, fmt.Errorf("deleting %d closed order-tracking beads: %w", len(cleared), err))
-	}
-	return len(cleared), deleteErr
 }
 
 // countClosedOrderTrackingRetentionEligible returns the number of closed
