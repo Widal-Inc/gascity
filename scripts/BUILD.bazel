@@ -127,6 +127,7 @@ go_test(
         "conversationlane_targets_test.go",
         "docker_session_protocol_test.go",
         "dolt_version_pin_test.go",
+        "fork_unit_test.go",
         "gh_expr_test.go",
         "git_cve_pin_test.go",
         "git_test_env_test.go",

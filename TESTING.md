@@ -665,28 +665,82 @@ endpoints, credentials, timeouts, download and parallelism policy.
 
   The exception is bazel.yml's `unit` lane. A 4 vCPU, 16 GB hosted runner
   shuts it down after 14-39 minutes (compiling `cmd/gc`'s tests alone needs
-  about 11 GiB), so in a fork it runs on the label `widal-fork-linux`: a
-  self-hosted runner its owner registers on the fork, when the run's head is
-  in the repository (a PR from another fork stays on `ubuntu-24.04`). Set the
-  repository variable `FORK_HEAVY_RUNNER` to a runner label such as
-  `ubuntu-24.04` to move the lane back without a code change. In a fork the
-  lane's job timeout is 360 minutes (upstream: 90). On a fork owner's
-  self-hosted runner (never on upstream's Blacksmith runners, which report
-  self-hosted too: the owner id tells them apart) it also passes
-  `--test_timeout=180,900,2700,10800`, three times Bazel's default for each
-  test size, since tests there share a loaded host (11 tests hit the 300 s
-  limit under load and passed alone), and `--local_resources=cpu=12` (a
-  simulator range took 474 s with twelve actions at once and 285 s with six;
-  twelve leaves room for a `resources:cpu:8` test such as `workladder_test`
-  and four other actions, where six ran everything else one action at a time),
-  and skips the push-to-main `actions/cache` saves, whose upload from such a
-  host is too slow. When Bazel exits 3 there (everything built, some tests
-  failed), the step lists every first-pass failure in the step summary, runs
-  those tests once more one at a time (`--local_test_jobs=1`), and the lane is
-  green only if all of them pass on the retry; a build failure is never
-  retried. The other lanes stay on `ubuntu-24.04`; an owner whose
-  acceptance or integration lanes also run short of room moves them by
-  extending the same expression in `bazel.yml`'s `lane` job.
+  about 11 GiB), so a fork has two ways to run those tests, and the
+  repository variable `FORK_HEAVY_RUNNER` picks one:
+
+  - *Variable empty (the default).* `bazel.yml` leaves the `unit` lane out of
+    a fork's runs, so the required `bazel test (side-by-side)` check no
+    longer waits for it, and `.github/workflows/fork-unit.yml` runs the same
+    tests split into parts on `ubuntu-24.04`, by itself, on every pull
+    request. One job works the parts out from the repository (`bazel query`
+    for the test targets `bazel test //...` runs, `go list` for the Go
+    packages), so a new target or package joins a part without anybody
+    editing a list: `cmd/gc`'s tests in four groups from one compiled test
+    program, the other Go packages in four groups with plain `go test`
+    (balanced by `.github/scripts/fork-unit-seconds.txt`, the seconds each
+    package took, which only affects the balance), the simulations, the
+    product metrics variant of `cmd/gc`, the Bazel targets that plain `go
+    test` does not cover (web pages, generated files, the lint tools' own
+    tests), and the lint pass of `cmd/gc` and of everything else. A last job,
+    **fork unit (all parts)**, fails unless every job before it succeeded
+    (skipped and canceled count as failed) and what ran is exactly what the
+    first job listed and what `cmd/gc`'s test program lists: it names any
+    test, package or target that is missing or ran twice. A test that failed
+    gets one second try, alone, on the same machine (never something that did
+    not build, or a run that was cut short); both results are printed and
+    listed in the run's summary. Only a pass clears a failure: a skip on the
+    second try does not, and neither does a test program that exits nonzero
+    (`cmd/gc`'s `TestMain` turns an all-green run into exit status 1 when a
+    guard violation was recorded, so a group also fails when its test program
+    exits nonzero with no failed test to explain it). A guard's own report
+    (`session field guard: ...` and `no-city guard: ...`, which start a line
+    and which no test prints) fails its group or package whatever else
+    happened there, even when the failed test beside it passes alone, since
+    the exit status is 1 for a guard and for a failed test alike. A red part
+    says why in the job's log, which is gone with the machine: the guard's
+    report, or the text from the crash line on when the run was cut short
+    (a panic or a timeout), or the end of the output when the program exited
+    nonzero without a failed test. This is the same rule as the serial retry
+    below, not Bazel's `--flaky_test_attempts`, which stays off. The script
+    is `.github/scripts/fork-unit.py`. The file is a new one, so that a sync
+    with upstream does not collide with it, and runs only in a fork.
+    It runs on pull requests only (GitHub starts a workflow by hand only when
+    the file is on the default branch). With the variable empty, the other
+    events of a fork (a push to `main`, a merge queue entry, `workflow_dispatch`
+    and the nightly fresh run) have no unit tests at all: `bazel.yml` leaves
+    the lane out of them too, so they never wait for a runner that is not
+    there. A fork that wants unit tests on those events sets `FORK_HEAVY_RUNNER`.
+    The lint pass of `cmd/gc` builds three targets by name (`gc_lib`,
+    `gc_test`, `gc`), because building the whole package would also build its
+    simulation ranges and its tagged variant; a test in `scripts/` fails when
+    `cmd/gc` gets a subpackage, which that lint job would not see.
+  - *Variable names a runner.* Set `FORK_HEAVY_RUNNER` to a runner label (a
+    self-hosted runner your fork's owner registers, or `ubuntu-24.04` for a
+    hosted one): `fork-unit.yml` then does not run, and the `unit` lane runs
+    on that runner when the run's head is in the repository (a PR from
+    another fork stays on `ubuntu-24.04`). To go back to a runner of your own
+    after using the split run, set the variable; to return to the split run,
+    delete it. Neither needs a code change. There is no default label: a fork
+    of a fork has no such runner, and a lane that asks for one waits for ever.
+    In a fork the lane's job timeout is 360 minutes (upstream: 90). On a fork
+    owner's self-hosted runner (never on upstream's Blacksmith runners, which
+    report self-hosted too: the owner id tells them apart) it also passes
+    `--test_timeout=180,900,2700,10800`, three times Bazel's default for each
+    test size, since tests there share a loaded host (11 tests hit the 300 s
+    limit under load and passed alone), and `--local_resources=cpu=12` (a
+    simulator range took 474 s with twelve actions at once and 285 s with six;
+    twelve leaves room for a `resources:cpu:8` test such as `workladder_test`
+    and four other actions, where six ran everything else one action at a
+    time), and skips the push-to-main `actions/cache` saves, whose upload from
+    such a host is too slow. When Bazel exits 3 there (everything built, some
+    tests failed), the step lists every first-pass failure in the step
+    summary, runs those tests once more one at a time
+    (`--local_test_jobs=1`), and the lane is green only if all of them pass on
+    the retry; a build failure is never retried.
+
+  The other lanes stay on `ubuntu-24.04`; an owner whose acceptance or
+  integration lanes also run short of room moves them by extending the same
+  expression in `bazel.yml`'s `lane` job.
 
 **Pre-push.** `.githooks/pre-push` runs the suite through
 `.githooks/lib/push-suite.sh` when a push changes Go sources. Mode by
