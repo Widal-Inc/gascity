@@ -1021,14 +1021,15 @@ func backupRigs(cityPath string) string {
 		`]}`
 }
 
-func requireBackupExit(t *testing.T, out string, err error, want int) {
+// requireBackupFailed fails the test unless the order exited with status 1.
+func requireBackupFailed(t *testing.T, out string, err error) {
 	t.Helper()
 	exitErr, ok := err.(*exec.ExitError)
 	if !ok {
-		t.Fatalf("mol-dog-backup.sh error = %v, want exit status %d\n%s", err, want, out)
+		t.Fatalf("mol-dog-backup.sh error = %v, want exit status 1\n%s", err, out)
 	}
-	if got := exitErr.ExitCode(); got != want {
-		t.Fatalf("mol-dog-backup.sh exit status = %d, want %d\n%s", got, want, out)
+	if got := exitErr.ExitCode(); got != 1 {
+		t.Fatalf("mol-dog-backup.sh exit status = %d, want 1\n%s", got, out)
 	}
 }
 
@@ -1094,7 +1095,7 @@ func TestBackupOrderFailsWhenTheRigListFails(t *testing.T) {
 		"GC_DOLT_BACKUP_RIG_LIST_ATTEMPTS=2",
 		"GC_ORDER_OUTCOME_FILE="+outcomeFile,
 	)
-	requireBackupExit(t, out, err, 1)
+	requireBackupFailed(t, out, err)
 	if got := rigListCalls(t, binDir); got != 2 {
 		t.Fatalf("rig list asked %d times, want GC_DOLT_BACKUP_RIG_LIST_ATTEMPTS=2", got)
 	}
@@ -1126,7 +1127,7 @@ func TestBackupOrderFailsWhenTheRigListTimesOut(t *testing.T) {
 		"GC_DOLT_BACKUP_BD_TIMEOUT_SECS=1",
 		"GC_DOLT_BACKUP_RIG_LIST_ATTEMPTS=2",
 	)
-	requireBackupExit(t, out, err, 1)
+	requireBackupFailed(t, out, err)
 	if !strings.Contains(out, "timed out after 1s") {
 		t.Fatalf("the failure must name the timeout:\n%s", out)
 	}
@@ -1172,7 +1173,7 @@ func TestBackupOrderLeavesAnOpenAlarmOpenWhenTheRigListFails(t *testing.T) {
 		"FAKE_CONFIGURED_DBS=prod", "FAKE_SYNC_FAIL_UNTIL=0",
 		"FAKE_RIG_LIST_FAIL_UNTIL=99", "GC_DOLT_BACKUP_RIG_LIST_ATTEMPTS=1",
 	)
-	requireBackupExit(t, out, err, 1)
+	requireBackupFailed(t, out, err)
 	if !strings.Contains(out, "synced: 1/1") {
 		t.Fatalf("the city scope must still be backed up:\n%s", out)
 	}
@@ -1200,7 +1201,7 @@ func TestBackupOrderAlarmNamesTheFailedDatabaseWhenTheRigListFailsToo(t *testing
 		"FAKE_CONFIGURED_DBS=prod", "FAKE_SYNC_FAIL_UNTIL=99", "GC_DOLT_BACKUP_SYNC_ATTEMPTS=1",
 		"FAKE_RIG_LIST_FAIL_UNTIL=99", "GC_DOLT_BACKUP_RIG_LIST_ATTEMPTS=1",
 	)
-	requireBackupExit(t, out, err, 1)
+	requireBackupFailed(t, out, err)
 	log := gc.log(t)
 	for _, want := range []string{
 		"mail send human -s Dolt backup: rig list unavailable, no rig store was backed up [MEDIUM]",
