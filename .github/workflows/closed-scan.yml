@@ -1,0 +1,188 @@
+name: closed-scan
+
+on:
+  push:
+    branches: [probe/closed-scan]
+
+permissions:
+  contents: read
+
+env:
+  MAIN: 855bfe3943f192a978ced80163142fbc3f5c0012
+
+jobs:
+  measure:
+    name: "One scan on four versions, Dolt ${{ matrix.dolt }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        dolt: [2.6.0, 2.7.3, 2.9.1]
+    env:
+      CGO_ENABLED: "0"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Dolt
+        run: |
+          curl -fsSL "https://github.com/dolthub/dolt/releases/download/v${{ matrix.dolt }}/dolt-linux-amd64.tar.gz" | tar xz -C /tmp
+          echo "/tmp/dolt-linux-amd64/bin" >> "$GITHUB_PATH"
+
+      - name: Four versions with the same benchmark
+        run: |
+          set -euo pipefail
+          dolt version
+          git remote add up https://github.com/gastownhall/gascity.git
+          git fetch --quiet --depth 1 up "$MAIN"
+          git worktree add --quiet --detach /tmp/v/main "$MAIN"
+          git worktree add --quiet --detach /tmp/v/changed "$MAIN"
+          git -C /tmp/v/changed apply "$GITHUB_WORKSPACE/probe/closed-rows.patch"
+          for t in v1.5.3 v1.6.0-rc1; do
+            git fetch --quiet --depth 1 up "refs/tags/$t:refs/tags/up-$t"
+            git worktree add --quiet --detach "/tmp/v/$t" "up-$t"
+          done
+          for v in v1.5.3 v1.6.0-rc1 main changed; do
+            cp probe/scan_history_test.go.txt "/tmp/v/$v/internal/beads/scan_history_test.go"
+            sed -i 's/^func startTestDoltServer(t \*testing.T) int {/func startTestDoltServer(t testing.TB) int {/' "/tmp/v/$v/internal/beads/native_dolt_store_integration_test.go"
+            echo "== $v: $(git -C "/tmp/v/$v" log -1 --format='%H %cI')"
+            (cd "/tmp/v/$v" && GOTOOLCHAIN=auto go test -c -tags integration -o "/tmp/v/$v.test" ./internal/beads/)
+          done
+
+      - name: Measure
+        run: |
+          set -uo pipefail
+          bad=0
+          for round in 1 2; do
+            order="v1.5.3 v1.6.0-rc1 main changed"
+            [ "$round" = 2 ] && order="changed main v1.6.0-rc1 v1.5.3"
+            for v in $order; do
+              echo "== $v, round $round"
+              (cd "/tmp/v/$v/internal/beads" && "/tmp/v/$v.test" -test.run '^$' -test.bench 'ScanBesideHistory' -test.benchtime 15x) || bad=1
+            done
+          done
+          exit $bad
+
+  package:
+    name: "The package's own tests, ${{ matrix.side }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [before, after]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Dolt and bd
+        run: |
+          curl -fsSL "https://github.com/dolthub/dolt/releases/download/v2.6.0/dolt-linux-amd64.tar.gz" | tar xz -C /tmp
+          mkdir -p /tmp/bd
+          curl -fsSL "https://github.com/gastownhall/beads/releases/download/v1.5.0-rc.2/beads_1.5.0-rc.2_linux_amd64.tar.gz" | tar xz -C /tmp/bd
+          echo "/tmp/dolt-linux-amd64/bin" >> "$GITHUB_PATH"
+          echo "/tmp/bd" >> "$GITHUB_PATH"
+
+      - name: Upstream's main, with the change on the after side
+        run: |
+          set -euo pipefail
+          bd version
+          dolt version
+          git fetch --quiet --depth 1 https://github.com/gastownhall/gascity.git "$MAIN"
+          git worktree add --quiet --detach /tmp/tree "$MAIN"
+          if [ "${{ matrix.side }}" = after ]; then
+            git -C /tmp/tree apply "$GITHUB_WORKSPACE/probe/closed-rows.patch"
+          fi
+          git -C /tmp/tree diff --stat
+
+      - name: The linter the repository pins, and vet
+        if: matrix.side == 'after'
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/golangci/golangci-lint/releases/download/v2.14.0/golangci-lint-2.14.0-linux-amd64.tar.gz | tar xz -C /tmp
+          cd /tmp/tree
+          CGO_ENABLED=0 /tmp/golangci-lint-2.14.0-linux-amd64/golangci-lint run ./internal/beads/
+          CGO_ENABLED=0 /tmp/golangci-lint-2.14.0-linux-amd64/golangci-lint run --build-tags integration ./internal/beads/
+          CGO_ENABLED=0 go vet ./internal/beads/
+          CGO_ENABLED=0 go vet -tags integration ./internal/beads/
+
+      - name: The package's tests with the integration ones, embedded engine, bd and Dolt there
+        run: |
+          set -uo pipefail
+          cd /tmp/tree
+          bad=0
+          GC_TEST_BD_BIN=/tmp/bd/bd CGO_ENABLED=1 go test -count=1 -timeout 45m -tags integration,gms_pure_go -v ./internal/beads/ > /tmp/integration.txt 2>&1 || bad=1
+          echo "exit flag $bad"
+          grep -oE '^--- [A-Z]+' /tmp/integration.txt | sort | uniq -c
+          grep -oE '^ *--- [A-Z]+' /tmp/integration.txt | sed 's/^ *//' | sort | uniq -c
+          echo "== failed"
+          grep -oE '^ *--- FAIL: [^ ]+' /tmp/integration.txt | sed 's/^ *//' | sort || true
+          echo "== skipped"
+          grep -oE '^--- SKIP: [^ ]+' /tmp/integration.txt | sort || true
+          echo "== end"
+          grep -E '^(ok|FAIL|panic)' /tmp/integration.txt || true
+          grep -E 'FullScanLeavesOnlyClosedRowsOut|TestActiveScanPlan' /tmp/integration.txt | grep -E -- '--- ' || true
+
+      - name: The new benchmark by itself
+        if: matrix.side == 'after'
+        run: |
+          cd /tmp/tree
+          CGO_ENABLED=0 go test -tags integration -run '^$' -bench NativeDoltStoreFullScan -benchtime 15x ./internal/beads/
+
+      - name: The plan's test without the change must fail
+        if: matrix.side == 'after'
+        run: |
+          set -uo pipefail
+          cd /tmp/tree
+          git stash push --quiet -- internal/beads/native_list_remote_one_read.go
+          CGO_ENABLED=0 go test -count=1 -run 'TestActiveScanPlan' ./internal/beads/ > /tmp/plan.txt 2>&1 && { echo "it passes without the change"; exit 1; }
+          grep -E '^( *--- FAIL|ok|FAIL)' /tmp/plan.txt || true
+
+  internal:
+    name: "All packages under internal, with the change"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Dolt and bd
+        run: |
+          curl -fsSL "https://github.com/dolthub/dolt/releases/download/v2.6.0/dolt-linux-amd64.tar.gz" | tar xz -C /tmp
+          mkdir -p /tmp/bd
+          curl -fsSL "https://github.com/gastownhall/beads/releases/download/v1.5.0-rc.2/beads_1.5.0-rc.2_linux_amd64.tar.gz" | tar xz -C /tmp/bd
+          echo "/tmp/dolt-linux-amd64/bin" >> "$GITHUB_PATH"
+          echo "/tmp/bd" >> "$GITHUB_PATH"
+
+      - name: Unit tests
+        run: |
+          set -uo pipefail
+          git fetch --quiet --depth 1 https://github.com/gastownhall/gascity.git "$MAIN"
+          git worktree add --quiet --detach /tmp/tree "$MAIN"
+          git -C /tmp/tree apply "$GITHUB_WORKSPACE/probe/closed-rows.patch"
+          cd /tmp/tree
+          bad=0
+          CGO_ENABLED=0 go test -count=1 -timeout 40m ./internal/... > /tmp/unit.txt 2>&1 || bad=1
+          echo "exit flag $bad"
+          grep -cE '^ok ' /tmp/unit.txt || true
+          grep -E '^(FAIL|panic)|--- FAIL' /tmp/unit.txt || true
+          exit $bad
