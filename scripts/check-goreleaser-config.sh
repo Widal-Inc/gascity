@@ -20,8 +20,8 @@ trap 'rm -rf "$work"' EXIT
 cp "$config" "$work/.goreleaser.yml"
 
 # `goreleaser check` validates the schema, not which commands ship where, so pin
-# the Windows selection here: gc and gc-write-mint ship as zips, and gc-osc7501
-# stays off Windows (its main.go is `//go:build linux || darwin`).
+# the platform selection here: this fork releases for linux and darwin only, so
+# no build targets windows and no archive zips it.
 windows_builds="$(awk '
 	/^[^ #]/ { in_builds = ($0 ~ /^builds:/); next }
 	!in_builds { next }
@@ -31,13 +31,12 @@ windows_builds="$(awk '
 	in_goos && /^      - / { os = $0; sub(/^ *- */, "", os); if (os == "windows") print id; next }
 	/^    [a-z]/ { in_goos = 0 }
 ' "$config" | sort | paste -sd' ' -)"
-if [[ "$windows_builds" != "gc gc-write-mint" ]]; then
-	echo "$config: windows builds are '$windows_builds', want 'gc gc-write-mint'" >&2
+if [[ -n "$windows_builds" ]]; then
+	echo "$config: windows builds are '$windows_builds', want none" >&2
 	exit 1
 fi
-if ! grep -A3 '^    format_overrides:' "$config" | tr -d '\n' |
-	grep -Eq 'goos: windows[[:space:]]+formats: \[zip\]'; then
-	echo "$config: archives must zip windows (format_overrides goos: windows, formats: [zip])" >&2
+if grep -Eq 'goos: windows' "$config"; then
+	echo "$config: no archive override may name windows" >&2
 	exit 1
 fi
 
