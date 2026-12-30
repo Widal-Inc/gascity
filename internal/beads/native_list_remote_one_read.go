@@ -383,6 +383,11 @@ func (s *NativeDoltStore) fullScanOneRead() nativeListOneRead {
 // one-request read it bounded the plan with, if any.
 func (s *NativeDoltStore) listPlan(query ListQuery, pushableTypes map[string]bool, fullScan bool) (plan []issueops.ListRequest, one nativeListOneRead) {
 	plan = nativeListPlan(query, pushableTypes)
+	if !s.libraryExtension && nativeListRemoteActiveScanShape(query) {
+		// A store this process reads itself leaves closed rows out of its full
+		// scans too: the same rows, without reading closed history.
+		plan[0].ExcludeStatus = []string{nativeListActiveScanExcludedStatus}
+	}
 	if !s.libraryExtension || len(plan) != 1 || !nativeListRemoteOneReadEnabled() {
 		return plan, nativeListOneRead{}
 	}
