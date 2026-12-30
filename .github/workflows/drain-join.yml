@@ -1,0 +1,150 @@
+name: drain-join
+
+# Throwaway. A workflow with a step after its drain, on a real gc: the release v1.6.0, main as it is,
+# and main with gastownhall/gascity#9956 merged. drain-join.sh makes a small city, slings the workflow,
+# lets gc's own dispatcher run it and plays the worker.
+on:
+  push:
+    branches:
+      - probe/drain-join
+
+permissions:
+  contents: read
+
+env:
+  MAIN: 6f96544d36da549cedb3c9db2f14644988f7fe57
+  # main merged into the branch of #9956, its one conflict solved
+  WITH_9956: 261bef2d49bc04aadee4b940d75a182b030e2f1b
+  GC_URL: https://github.com/gastownhall/gascity/releases/download/v1.6.0/gascity_1.6.0_linux_amd64.tar.gz
+  GC_SHA256: 4e4436e59c881c69ae0a116645d34e122b188e47e2649c584cf0a78c8d0f399a
+  BD_URL: https://github.com/gastownhall/beads/releases/download/v1.5.0/beads_1.5.0_linux_amd64.tar.gz
+  BD_SHA256: a228b6b53687bc4cf20b4af9b6519d8dec2e0032ca22715f6f9a1a0bdcccaffb
+  DOLT_URL: https://github.com/dolthub/dolt/releases/download/v2.7.3/dolt-linux-amd64.tar.gz
+  DOLT_SHA256: 9781349614fb0583badc28ccd5a6c009dd7345f0f34dfabf2516cc25c42865b3
+
+jobs:
+  build:
+    name: Build gc from main, and from main with 9956
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: The released programs, each checked against its sum
+        run: |
+          set -euo pipefail
+          take() { # take URL SHA256 PROGRAM TARGET
+            local d; d=$(mktemp -d)
+            curl -fsSL --retry 5 -o "$d/a.tgz" "$1"
+            echo "$2  $d/a.tgz" | sha256sum -c -
+            mkdir "$d/x"; tar xzf "$d/a.tgz" -C "$d/x"
+            install -m 755 "$(find "$d/x" -type f -name "$3" -print -quit)" "$4"
+          }
+          mkdir -p out/tools out/v1.6.0 out/main out/with-9956
+          take "$GC_URL" "$GC_SHA256" gc out/v1.6.0/gc
+          take "$BD_URL" "$BD_SHA256" bd out/tools/bd
+          take "$DOLT_URL" "$DOLT_SHA256" dolt out/tools/dolt
+
+      - name: Build both
+        run: |
+          set -euo pipefail
+          out=$PWD/out
+          git fetch --quiet --depth 1 https://github.com/gastownhall/gascity.git "$MAIN"
+          git fetch --quiet --depth 1 https://github.com/Widal-Inc/gascity.git "$WITH_9956"
+          for pair in "main $MAIN" "with-9956 $WITH_9956"; do
+            set -- $pair
+            git worktree add --quiet --detach "$RUNNER_TEMP/src-$1" "$2"
+            (cd "$RUNNER_TEMP/src-$1" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=v1.6.0-$1 -X main.commit=$2" -o "$out/$1/gc" ./cmd/gc)
+            echo "== $1 is $2"
+          done
+          echo "== what lies between the two"
+          git diff --stat "$MAIN" "$WITH_9956"
+          tar czf tools-drain.tgz -C out .
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: tools-drain
+          path: tools-drain.tgz
+          retention-days: 1
+          compression-level: 0
+
+  run:
+    needs: build
+    name: "${{ matrix.shape }}, ${{ matrix.storage }} storage, ${{ matrix.context }} drain, ${{ matrix.items }} items${{ matrix.rooted && ', claims with --root' || '' }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {shape: repointed, storage: split, context: separate, items: 3, later: 0, rounds: 3, sides: "v1.6.0 main with-9956"}
+          - {shape: repointed, storage: split, context: shared, items: 3, later: 0, rounds: 3, sides: "v1.6.0 main with-9956"}
+          - {shape: repointed, storage: single, context: separate, items: 3, later: 0, rounds: 3, sides: "v1.6.0 main with-9956"}
+          - {shape: repointed, storage: single, context: shared, items: 3, later: 0, rounds: 3, sides: "v1.6.0 main with-9956"}
+          - {shape: launch, storage: split, context: separate, items: 3, later: 0, rounds: 3, sides: "v1.6.0 main with-9956"}
+          - {shape: launch, storage: split, context: shared, items: 3, later: 0, rounds: 3, sides: "v1.6.0 main with-9956"}
+          - {shape: launch, storage: single, context: separate, items: 3, later: 0, rounds: 3, sides: "v1.6.0 main with-9956"}
+          - {shape: launch, storage: single, context: shared, items: 3, later: 0, rounds: 3, sides: "v1.6.0 main with-9956"}
+          # what a claim costs after a drain over few and many items, all on one machine: twenty more steps follow the join
+          - {shape: launch, storage: split, context: separate, items: 4 25 100, later: 20, rounds: 1, sides: "with-9956"}
+          - {shape: launch, storage: single, context: separate, items: 4 25 100, later: 20, rounds: 1, sides: "with-9956"}
+          # the worker stays with the workflow (#8833): once the last item is done, every claim is `gc hook --claim --root`
+          - {shape: repointed, storage: split, context: separate, items: 3, later: 0, rounds: 3, sides: "v1.6.0 main with-9956", rooted: 1}
+          - {shape: repointed, storage: single, context: separate, items: 3, later: 0, rounds: 3, sides: "v1.6.0 main with-9956", rooted: 1}
+          - {shape: launch, storage: split, context: separate, items: 3, later: 0, rounds: 3, sides: "v1.6.0 main with-9956", rooted: 1}
+          - {shape: launch, storage: single, context: separate, items: 3, later: 0, rounds: 3, sides: "v1.6.0 main with-9956", rooted: 1}
+          - {shape: launch, storage: single, context: separate, items: 100, later: 20, rounds: 1, sides: "with-9956", rooted: 1}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tools-drain
+          path: ${{ runner.temp }}/dl
+
+      - name: Run it
+        env:
+          SHAPE: ${{ matrix.shape }}
+          STORAGE: ${{ matrix.storage }}
+          CONTEXT: ${{ matrix.context }}
+          SIZES: ${{ matrix.items }}
+          LATER: ${{ matrix.later }}
+          SIDES: ${{ matrix.sides }}
+          ROUNDS: ${{ matrix.rounds }}
+          ROOTED: ${{ matrix.rooted || 0 }}
+        run: |
+          set +e -uo pipefail   # GitHub starts a step with -e, and a side without the fix exits 1
+          { sudo apt-get update -qq && sudo apt-get install -y -qq tmux jq; } >/dev/null 2>&1
+          tmux -V && jq --version || exit 1
+          t=$RUNNER_TEMP/t; mkdir "$t" && tar xzf "$RUNNER_TEMP/dl/tools-drain.tgz" -C "$t"
+          for ITEMS in $SIZES; do
+            export ITEMS
+            for round in $(seq "$ROUNDS"); do
+              for side in $SIDES; do
+                echo "::group::$ITEMS items, round $round, $side"
+                PATH="$t/$side:$t/tools:$PATH" bash drain-join/drain-join.sh "$RUNNER_TEMP/$side-$ITEMS-$round" | tee "$RUNNER_TEMP/$side-$ITEMS-$round.txt"
+                echo "::endgroup::"
+              done
+            done
+          done
+          echo "== all rounds: $SHAPE, $STORAGE storage, $CONTEXT drain"
+          for side in $SIDES; do
+            for ITEMS in $SIZES; do
+              for round in $(seq "$ROUNDS"); do
+                f=$RUNNER_TEMP/$side-$ITEMS-$round.txt
+                echo "$side, $ITEMS items, round $round: $(grep '^RESULT' "$f" || echo 'no result') | $(grep -c 'input convoy work is already terminal' "$f") closed as already done | $(grep '^CLAIMS' "$f" | cut -d' ' -f6-)"
+              done
+            done
+          done
+          # The run is about what happens, not about pass or fail: only a round without any result is an error.
+          missing=$(grep -L '^RESULT' "$RUNNER_TEMP"/*-[0-9]*-[0-9].txt)
+          [ -z "$missing" ] || { echo "without a result: $missing"; exit 1; }
