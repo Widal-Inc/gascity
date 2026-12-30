@@ -1,0 +1,116 @@
+name: job-rhythm
+
+# Throwaway. What a working city costs with upstream's release code and five sizes of small changes on it, when the city runs some twenty
+# scheduled jobs a minute in three stores. The branch is deleted afterwards.
+on:
+  push:
+    branches:
+      - probe/job-rhythm
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  # upstream's release branch, and the bd published for it
+  COMMIT_R: 529db7e2e577d57e91405da90b3cee7746c9d6e4
+  BD_R_URL: https://github.com/gastownhall/beads/releases/download/v1.5.0/beads_1.5.0_linux_amd64.tar.gz
+  BD_R_SHA256: a228b6b53687bc4cf20b4af9b6519d8dec2e0032ca22715f6f9a1a0bdcccaffb
+  # the fork's released pair
+  GC_C_URL: https://github.com/Widal-Inc/gascity/releases/download/v1.6.0-widal.7/gascity_1.6.0-widal.7_linux_amd64.tar.gz
+  GC_C_SHA256: febaf416e066ecb31817a295f6fae638d0676211f028e09d95d33cdafe53aceb
+  BD_C_URL: https://github.com/Widal-Inc/beads/releases/download/v1.3.4-widal.3/beads_1.3.4-widal.3_linux_amd64.tar.gz
+  BD_C_SHA256: 181751868e8d36d344157fab1a7dcffa5664bb30a860c6c92c8ecda1508622a3
+  DOLT_URL: https://github.com/dolthub/dolt/releases/download/v2.7.3/dolt-linux-amd64.tar.gz
+  DOLT_SHA256: 9781349614fb0583badc28ccd5a6c009dd7345f0f34dfabf2516cc25c42865b3
+
+jobs:
+  measure:
+    name: "${{ matrix.state }}: ${{ matrix.order }}"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {state: "busy, one open in a rig's store", order: "c z h y g r", roots: 0, rig_roots: 1, parked: 0, rhythm: busy, settle: 240, steady: 600}
+          - {state: "busy, workflows open in the city's store", order: "c z h y g r", roots: 3, rig_roots: 0, parked: 0, rhythm: busy, settle: 240, steady: 600}
+          - {state: "calm, one open in a rig's store", order: "c z h y g r", roots: 0, rig_roots: 1, parked: 0, rhythm: calm, settle: 240, steady: 600}
+          - {state: "busy, one open in a rig's store", order: "z y c r h g", roots: 0, rig_roots: 1, parked: 0, rhythm: busy, settle: 240, steady: 600}
+          - {state: "busy, workflows open in the city's store", order: "z y c r h g", roots: 3, rig_roots: 0, parked: 0, rhythm: busy, settle: 240, steady: 600}
+          - {state: "calm, one open in a rig's store", order: "z y c r h g", roots: 0, rig_roots: 1, parked: 0, rhythm: calm, settle: 240, steady: 600}
+          - {state: "busy, one open in a rig's store", order: "y r z g c h", roots: 0, rig_roots: 1, parked: 0, rhythm: busy, settle: 240, steady: 600}
+          - {state: "busy, workflows open in the city's store", order: "y r z g c h", roots: 3, rig_roots: 0, parked: 0, rhythm: busy, settle: 240, steady: 600}
+          - {state: "calm, one open in a rig's store", order: "y r z g c h", roots: 0, rig_roots: 1, parked: 0, rhythm: calm, settle: 240, steady: 600}
+          - {state: "busy, one open in a rig's store", order: "r g y h z c", roots: 0, rig_roots: 1, parked: 0, rhythm: busy, settle: 240, steady: 600}
+          - {state: "busy, workflows open in the city's store", order: "r g y h z c", roots: 3, rig_roots: 0, parked: 0, rhythm: busy, settle: 240, steady: 600}
+          - {state: "calm, one open in a rig's store", order: "r g y h z c", roots: 0, rig_roots: 1, parked: 0, rhythm: calm, settle: 240, steady: 600}
+          - {state: "busy, one open in a rig's store", order: "g h r c y z", roots: 0, rig_roots: 1, parked: 0, rhythm: busy, settle: 240, steady: 600}
+          - {state: "busy, workflows open in the city's store", order: "g h r c y z", roots: 3, rig_roots: 0, parked: 0, rhythm: busy, settle: 240, steady: 600}
+          - {state: "calm, one open in a rig's store", order: "g h r c y z", roots: 0, rig_roots: 1, parked: 0, rhythm: calm, settle: 240, steady: 600}
+          - {state: "busy, one open in a rig's store", order: "h c g z r y", roots: 0, rig_roots: 1, parked: 0, rhythm: busy, settle: 240, steady: 600}
+          - {state: "busy, workflows open in the city's store", order: "h c g z r y", roots: 3, rig_roots: 0, parked: 0, rhythm: busy, settle: 240, steady: 600}
+          - {state: "calm, one open in a rig's store", order: "h c g z r y", roots: 0, rig_roots: 1, parked: 0, rhythm: calm, settle: 240, steady: 600}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: tools-rhythm
+          path: ${{ runner.temp }}/dl
+          run-id: 52668762245
+          github-token: ${{ github.token }}
+
+      - name: Tools and machine
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq tmux lsof
+          mkdir -p "$RUNNER_TEMP/tools" "$RUNNER_TEMP/out"
+          tar xzf "$RUNNER_TEMP/dl/tools-rhythm.tgz" -C "$RUNNER_TEMP/tools"
+          for which in c y r g h z; do echo "== $which: $("$RUNNER_TEMP/tools/$which/gc" version), $("$RUNNER_TEMP/tools/$which/bd" version | head -n 1)"; done
+          lscpu | grep -E '^(Model name|CPU\(s\)|L3)'
+          free -g | sed -n 2p
+          df -h / | tail -n 1
+          python3 probe/cpuref.py | tee "$RUNNER_TEMP/out/cpuref.txt"
+
+      - name: Measure the set-ups, one after the other
+        env:
+          STATE: ${{ matrix.state }}
+          ORDER: ${{ matrix.order }}
+          ROOTS: ${{ matrix.roots }}
+          RIG_ROOTS: ${{ matrix.rig_roots }}
+          PARKED: ${{ matrix.parked }}
+          RHYTHM: ${{ matrix.rhythm }}
+          SETTLE: ${{ matrix.settle }}
+          STEADY: ${{ matrix.steady }}
+        run: |
+          set -uo pipefail
+          printf 'state %s\norder %s\nroots %s\nrig_roots %s\nparked %s\nrhythm %s\nsettle %s\nsteady %s\n' "$STATE" "$ORDER" "$ROOTS" "$RIG_ROOTS" "$PARKED" "$RHYTHM" "$SETTLE" "$STEADY" > "$RUNNER_TEMP/out/setting.txt"
+          bad=0
+          for which in $ORDER; do
+            sudo systemd-run --scope --quiet --collect --unit="probe-$which" --uid="$(id -u)" --gid="$(id -g)" \
+              env GC_PROOF_ROOTS="$ROOTS" GC_PROOF_RIG_ROOTS="$RIG_ROOTS" GC_PROOF_PARKED="$PARKED" GC_PROOF_RHYTHM="$RHYTHM" GC_PROOF_SETTLE="$SETTLE" GC_PROOF_STEADY="$STEADY" sh "$GITHUB_WORKSPACE/probe/measure.sh" "$RUNNER_TEMP/tools" "$which" "$RUNNER_TEMP/out/$which.jsonl" "$GITHUB_WORKSPACE" || bad=1
+            sudo systemctl kill --signal=KILL "probe-$which.scope" 2>/dev/null || true
+            sleep 10
+            python3 probe/cpuref.py | tee -a "$RUNNER_TEMP/out/cpuref.txt"
+          done
+          exit $bad
+
+      - name: Results
+        if: always()
+        run: |
+          cd "$RUNNER_TEMP/out"
+          cat setting.txt
+          for f in ?.jsonl; do echo "== $f"; cat "$f" || true; done
+          for f in ?.jsonl; do echo "== $f programs"; head -n 40 "$f.programs.txt" || true; echo "== $f queries"; head -n 12 "$f.queries.txt" || true; done
+          for f in *.writer.log *.writer.log.out *dispatcher-*.log; do case "$f" in *.trace.log) echo "== $f: $(grep -c "serve wait " "$f") rounds, $(grep -c "serve wake-event" "$f") woken by an event";; *) echo "== $f"; head -c 3000 "$f";; esac; done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: results-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/out
+          retention-days: 5

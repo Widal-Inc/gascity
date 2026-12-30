@@ -1,0 +1,155 @@
+diff --git a/cmd/gc/cmd_hook_claim.go b/cmd/gc/cmd_hook_claim.go
+index ced30b69da..2441a87017 100644
+--- a/cmd/gc/cmd_hook_claim.go
++++ b/cmd/gc/cmd_hook_claim.go
+@@ -2862,6 +2862,13 @@ func hookSkipIfInputDone(candidate beads.Bead, opts hookClaimOptions, ops hookCl
+ // input convoy, or a convoy with no resolvable members, is never complete. For
+ // a live graph.v2 root, input that prove proves absent — the convoy itself, or
+ // every member it tracks — is purged.
++//
++// A convoy one of the root's own drain steps fanned out into at least one item
++// is never complete: its members going terminal is the workflow's progress
++// through its own graph (a drain, then the steps after it), not input that was
++// already done when the workflow was poured. gc.input_convoy_id names the
++// convoy the workflow drains, which a step may repoint to a convoy it created,
++// so it is not the launch input.
+ func workflowInputDone(ctx context.Context, store beads.WorkStore, candidate beads.Bead, identityCandidates []string, prove workflowInputAbsenceProver) (workflowInputVerdict, error) {
+ 	return workflowInputDoneAcross(ctx, store, store, candidate, identityCandidates, prove)
+ }
+@@ -2942,6 +2949,11 @@ func workflowInputDoneAcross(ctx context.Context, graph beads.Store, work beads.
+ 	if err != nil || !settled {
+ 		return pending, err
+ 	}
++	// The root's own drain steps live with its root, on the graph leg. A failed
++	// lookup keeps the candidate, so a store hiccup never suppresses real work.
++	if drained, err := workflowRootDrainedConvoy(graph, rootID, convoyID); err != nil || drained {
++		return pending, err
++	}
+ 	return workflowInputVerdict{RootID: rootID, State: workflowInputComplete}, nil
+ }
+ 
+diff --git a/cmd/gc/dispatch_runtime.go b/cmd/gc/dispatch_runtime.go
+index c241775f55..b0157b41cc 100644
+--- a/cmd/gc/dispatch_runtime.go
++++ b/cmd/gc/dispatch_runtime.go
+@@ -673,7 +673,7 @@ func runWorkflowServeFollow(agentCfg config.Agent, cityPath, storePath, workQuer
+ 	defer close(done)
+ 
+ 	eventCh := make(chan workflowWatchResult, 1)
+-	go pumpWorkflowEvents(done, watcher, eventCh)
++	go pumpWorkflowEvents(done, watcher, eventCh, workflowServeForeignEvent(agentCfg, cityPath, storePath))
+ 
+ 	idleSweeps := 0
+ 	deepIdleRecheckAt := 0
+@@ -744,9 +744,43 @@ type workflowWatchResult struct {
+ 	err error
+ }
+ 
+-func pumpWorkflowEvents(done <-chan struct{}, watcher events.Watcher, eventCh chan<- workflowWatchResult) {
++// workflowServeForeignEvent identifies foreign bead events using the startup configuration.
++// A nil predicate preserves all wakes. Timer sweeps still retry cross-store work.
++func workflowServeForeignEvent(agentCfg config.Agent, cityPath, storePath string) func(events.Event) bool {
++	if agentCfg.WorkQuery != "" || !isWorkflowServeControlDispatcherAgent(agentCfg) {
++		return nil
++	}
++	scopeRoot := resolveStoreScopeRoot(cityPath, storePath)
++	if controlGraphRelocated(cityPath, scopeRoot) || !scopeUsesManagedBdStoreContract(cityPath, scopeRoot) {
++		return nil
++	}
++	cfg, err := loadCityConfig(cityPath, io.Discard)
++	if err != nil {
++		return nil
++	}
++	own := strings.ToLower(strings.TrimSpace(issuePrefixForScope(scopeRoot, cityPath, cfg)))
++	if own == "" {
++		return nil
++	}
++	cityTarget := bdCityScopeTarget(cityPath, cfg)
++	workflowTracef("serve wake-scope agent=%s prefix=%s", agentCfg.QualifiedName(), own)
++	return func(evt events.Event) bool {
++		if !workflowEventRelevant(evt) || strings.HasPrefix(strings.ToLower(evt.Subject), own+"-") {
++			return false
++		}
++		owner, ok := bdPrefixOwner(cfg, cityTarget, cityPath, evt.Subject)
++		return ok && !samePath(owner.ScopeRoot, scopeRoot)
++	}
++}
++
++// pumpWorkflowEvents forwards watcher's events to eventCh until done closes or
++// the watcher fails, leaving out the events foreign reports (nil: none).
++func pumpWorkflowEvents(done <-chan struct{}, watcher events.Watcher, eventCh chan<- workflowWatchResult, foreign func(events.Event) bool) {
+ 	for {
+ 		evt, err := watcher.Next()
++		if err == nil && foreign != nil && foreign(evt) {
++			continue
++		}
+ 		select {
+ 		case eventCh <- workflowWatchResult{evt: evt, err: err}:
+ 		case <-done:
+diff --git a/cmd/gc/hook_claim_drained_input.go b/cmd/gc/hook_claim_drained_input.go
+new file mode 100644
+index 0000000000..fc08e66cbe
+--- /dev/null
++++ b/cmd/gc/hook_claim_drained_input.go
+@@ -0,0 +1,45 @@
++package main
++
++import (
++	"fmt"
++
++	"github.com/gastownhall/gascity/internal/beadmeta"
++	"github.com/gastownhall/gascity/internal/beads"
++)
++
++// workflowDrainRecordLister is the read the drain-record lookup makes of the
++// workflow's graph half: one List over both tiers, closed steps included.
++type workflowDrainRecordLister interface {
++	List(query beads.ListQuery) ([]beads.Bead, error)
++}
++
++// workflowRootDrainedConvoy reports whether a drain step of the workflow
++// rooted at rootID fanned convoyID out into at least one item: a step of that
++// root carrying gc.drain_parent_convoy_id=convoyID whose gc.drain_count is
++// other than 0. Such a convoy is the workflow's own work in progress — the
++// drain took on its live members, so the members going terminal is the
++// drain's progress, not proof the workflow has nothing left to do
++// (gastownhall/gascity#9325). Only drain controls carry
++// gc.drain_parent_convoy_id (unit convoys use gc.parent_convoy_id), so the
++// two-key match selects exactly this root's drains of this convoy. Closed
++// steps are included: by the time a later step is claimable, the drain step
++// is normally closed, and its record survives the close.
++func workflowRootDrainedConvoy(graph workflowDrainRecordLister, rootID, convoyID string) (bool, error) {
++	steps, err := graph.List(beads.ListQuery{
++		Metadata: map[string]string{
++			beadmeta.RootBeadIDMetadataKey:          rootID,
++			beadmeta.DrainParentConvoyIDMetadataKey: convoyID,
++		},
++		IncludeClosed: true,
++		TierMode:      beads.TierBoth,
++	})
++	if err != nil {
++		return false, fmt.Errorf("listing drain records of workflow %s over convoy %s: %w", rootID, convoyID, err)
++	}
++	for _, step := range steps {
++		if step.Metadata[beadmeta.DrainCountMetadataKey] != "0" {
++			return true, nil
++		}
++	}
++	return false, nil
++}
+diff --git a/internal/beads/native_list_remote_one_read.go b/internal/beads/native_list_remote_one_read.go
+index 1d09260a92..c0dda843b5 100644
+--- a/internal/beads/native_list_remote_one_read.go
++++ b/internal/beads/native_list_remote_one_read.go
+@@ -383,6 +383,11 @@ func (s *NativeDoltStore) fullScanOneRead() nativeListOneRead {
+ // one-request read it bounded the plan with, if any.
+ func (s *NativeDoltStore) listPlan(query ListQuery, pushableTypes map[string]bool, fullScan bool) (plan []issueops.ListRequest, one nativeListOneRead) {
+ 	plan = nativeListPlan(query, pushableTypes)
++	if !s.libraryExtension && nativeListRemoteActiveScanShape(query) {
++		// A store this process reads itself leaves closed rows out of its full
++		// scans too: the same rows, without reading closed history.
++		plan[0].ExcludeStatus = []string{nativeListActiveScanExcludedStatus}
++	}
+ 	if !s.libraryExtension || len(plan) != 1 || !nativeListRemoteOneReadEnabled() {
+ 		return plan, nativeListOneRead{}
+ 	}
