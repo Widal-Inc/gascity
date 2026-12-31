@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/gastownhall/gascity/internal/beadmeta"
 	"github.com/gastownhall/gascity/internal/beads"
 	"github.com/gastownhall/gascity/internal/reconcilekey"
 	"github.com/gastownhall/gascity/internal/runtime"
@@ -31,12 +32,12 @@ func podDrainAckEnv(t *testing.T, cityPath string) {
 // TestDrainAckInPodResolvesTheDurableSessionIdentity: a pod's worker, whose
 // GC_TMUX_SESSION is "main" and whose GC_SESSION_NAME names its session row,
 // acknowledges a drain through the hook, the runtime command and the shared
-// ack. In a legacy and a v2 city the row check, the held-claim release and the
+// ack. In a legacy and a v2 city the row check, the held-claim mark and the
 // controller poke resolve the row by its durable name, while the runtime ack
 // is written to "main" and the report names "main" as the runtime session. A
 // seat holding started work is refused before any ack write: no row ack, no
 // runtime ack, no poke, and the claim stays held. Kills: drain-ack passing the
-// pod-local "main" to the row, the release or the poke.
+// pod-local "main" to the row, the mark or the poke.
 func TestDrainAckInPodResolvesTheDurableSessionIdentity(t *testing.T) {
 	type outcome struct {
 		code    int
@@ -80,7 +81,7 @@ func TestDrainAckInPodResolvesTheDurableSessionIdentity(t *testing.T) {
 	}{{name: "legacy"}, {name: "v2", reconciler: "v2"}} {
 		for _, entry := range entries {
 			for _, started := range []bool{false, true} {
-				name := mode.name + "/" + entry.name + "/held claim released"
+				name := mode.name + "/" + entry.name + "/held claim marked for the stop"
 				if started {
 					name = mode.name + "/" + entry.name + "/started claim refuses"
 				}
@@ -123,8 +124,15 @@ func TestDrainAckInPodResolvesTheDurableSessionIdentity(t *testing.T) {
 					if got.code != 0 {
 						t.Fatalf("drain-ack = %d, want 0; stderr=%s", got.code, got.stderr)
 					}
-					if status != "open" || assignee != "" {
-						t.Fatalf("held claim is %s/%q after the ack; want released by the durable session name; stderr=%s", status, assignee, got.stderr)
+					// The ack gives no claim back while the seat runs: it marks the
+					// claim for release at the stop, by the durable row's id.
+					held, err := mustOpenFreshCityStore(t, cityPath).Get(claim.ID)
+					if err != nil {
+						t.Fatalf("reading %s back: %v", claim.ID, err)
+					}
+					if status != "in_progress" || assignee != id || held.Metadata[beadmeta.ReleaseOnStopMetadataKey] != id {
+						t.Fatalf("held claim is %s/%q marked %q after the ack; want it kept on %q and marked for the stop by the durable session name; stderr=%s",
+							status, assignee, held.Metadata[beadmeta.ReleaseOnStopMetadataKey], id, got.stderr)
 					}
 					if mode.reconciler == "v2" && ack == noRowAck {
 						t.Fatalf("v2 row ack missing on row %q; stderr=%s", id, got.stderr)
