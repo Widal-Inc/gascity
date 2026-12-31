@@ -54,7 +54,7 @@ func newBeadsPreflightChecker(cityPath, provider string, cfg *config.City) contr
 func preflightBDContextReader(cityPath string) func(scope string) (contract.PreflightBDContext, error) {
 	return func(scope string) (contract.PreflightBDContext, error) {
 		runner := bdCommandRunnerForCity(cityPath)
-		_, direct, _ := providerOwnedDirectProbeTarget(cityPath, scope)
+		_, direct, _ := providerOwnedTCPProbeTarget(cityPath, scope)
 		owned, ownershipErr := scopeUsesProviderOwnedDirectEnv(cityPath, scope)
 		if ownershipErr != nil {
 			return contract.PreflightBDContext{}, ownershipErr
@@ -314,7 +314,7 @@ func preflightProbeTarget(cityPath, scopeRoot string) (contract.DoltConnectionTa
 	return target, managedDoltPassword(), ok, nil
 }
 
-// providerOwnedDirectProbeTarget resolves the narrow provider-owned direct TCP
+// providerOwnedTCPProbeTarget resolves the narrow provider-owned direct TCP
 // lane that the plaintext identity and schema probes can independently verify.
 // The same target is projected for bd and the linked library, without taking
 // ownership of bd's config. A conflicting endpoint selector or auth mechanism

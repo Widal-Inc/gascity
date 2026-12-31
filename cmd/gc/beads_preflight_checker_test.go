@@ -358,7 +358,7 @@ func TestProviderOwnedDirectPreflightTarget(t *testing.T) {
 				if _, ok, err := canonicalScopeDoltTarget(city, scope); err != nil || ok {
 					t.Fatalf("canonical target: ok=%v err=%v", ok, err)
 				}
-				target, ok, err := providerOwnedDirectProbeTarget(city, scope)
+				target, ok, err := providerOwnedTCPProbeTarget(city, scope)
 				if err != nil || ok != tc.want {
 					t.Fatalf("provider-owned target: ok=%v err=%v, want %v", ok, err, tc.want)
 				}
@@ -422,7 +422,7 @@ func TestProviderOwnedDirectPortSelectors(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tc.contents), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			_, ok, err := providerOwnedDirectProbeTarget(city, city)
+			_, ok, err := providerOwnedTCPProbeTarget(city, city)
 			if err != nil || ok != tc.want {
 				t.Fatalf("native probe admission = %v, %v; want %v", ok, err, tc.want)
 			}
@@ -545,10 +545,10 @@ func TestProviderOwnedDirectRigFallbackKeepsLocalBinding(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(rig, ".beads", ".env"), []byte("BEADS_DOLT_PASSWORD=rig-password\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, err := providerOwnedDirectProbeTarget(city, city); err != nil || !ok {
+	if _, ok, err := providerOwnedTCPProbeTarget(city, city); err != nil || !ok {
 		t.Fatalf("HQ must be projectable: ok=%v err=%v", ok, err)
 	}
-	if _, ok, err := providerOwnedDirectProbeTarget(city, rig); err != nil || ok {
+	if _, ok, err := providerOwnedTCPProbeTarget(city, rig); err != nil || ok {
 		t.Fatalf("rig with scope-local credentials must decline the native probe: ok=%v err=%v", ok, err)
 	}
 	env, err := bdRuntimeEnvForRigWithErrorNoRecovery(city, &config.City{}, rig)
@@ -676,7 +676,7 @@ func TestProviderOwnedDirectFallbackWithoutPersistedEndpoint(t *testing.T) {
 			if err != nil || hqEnv["BEADS_DOLT_SERVER_PORT"] != "4406" {
 				t.Fatalf("HQ projection: port=%q err=%v", hqEnv["BEADS_DOLT_SERVER_PORT"], err)
 			}
-			if _, ok, err := providerOwnedDirectProbeTarget(city, rig); err != nil || ok {
+			if _, ok, err := providerOwnedTCPProbeTarget(city, rig); err != nil || ok {
 				t.Fatalf("incomplete rig binding must decline native admission: ok=%v err=%v", ok, err)
 			}
 			env, err := bdRuntimeEnvForRigWithErrorNoRecovery(city, &config.City{}, rig)
@@ -708,7 +708,10 @@ func TestProviderOwnedDirectNativeReopenRevalidatesBinding(t *testing.T) {
 		t.Fatal(err)
 	}
 	const projectID = "fixture-project"
-	port, cleanup := startProjectIDTestServer(t, seedDatabaseProjectIDQueries(projectID)...)
+	port, cleanup := startProjectIDTestServer(t, append(seedDatabaseProjectIDQueries(projectID),
+		"CREATE TABLE schema_migrations (version INT PRIMARY KEY)",
+		fmt.Sprintf("INSERT INTO schema_migrations VALUES (%d)", beads.SchemaCursorMain),
+	)...)
 	defer cleanup()
 	writeProviderOwnedDirectTestScope(t, city, "hq", projectID, port, "")
 	journalCityScopeOwnership(t, city, city, providerScopeIntent{Transport: "direct", Target: "external"})
@@ -771,9 +774,6 @@ func TestProviderOwnedDirectNativeReopenRevalidatesBinding(t *testing.T) {
 	}
 	if _, err := verifyProviderOwnedDirectNativeOpen(ctx, city, city, env, proof); err != nil {
 		t.Fatalf("reconnect should accept the restored identity: %v", err)
-	}
-	if _, err := db.ExecContext(ctx, "CREATE TABLE schema_migrations (version INT PRIMARY KEY)"); err != nil {
-		t.Fatal(err)
 	}
 	if _, err := db.ExecContext(ctx, "INSERT INTO schema_migrations VALUES (?)", beads.SchemaCursorMain+1); err != nil {
 		t.Fatal(err)

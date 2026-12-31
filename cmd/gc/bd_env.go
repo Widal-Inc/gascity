@@ -1635,7 +1635,7 @@ func resolvedRuntimeCityDoltTargetContext(ctx context.Context, cityPath string, 
 	} else if ok {
 		return target, true, nil
 	}
-	if target, ok, err := providerOwnedDirectProbeTarget(cityPath, cityPath); err == nil && ok {
+	if target, ok, err := providerOwnedTCPProbeTarget(cityPath, cityPath); err == nil && ok {
 		return target, true, nil
 	}
 	if host, port, ok, invalid := resolveConfiguredCityDoltTarget(cityPath); invalid {
@@ -2056,7 +2056,7 @@ func applyResolvedRigDoltEnvContext(ctx context.Context, env map[string]string, 
 		mirrorBeadsDoltScopeEnv(env, target)
 		return nil
 	}
-	if target, ok, err := providerOwnedDirectProbeTarget(cityPath, rigPath); err == nil && ok {
+	if target, ok, err := providerOwnedTCPProbeTarget(cityPath, rigPath); err == nil && ok {
 		applyCanonicalDoltTargetEnv(env, target)
 		clearProjectedDoltPasswordEnv(env)
 		applyResolvedDoltAuthEnv(env, rigPath, target.User)
