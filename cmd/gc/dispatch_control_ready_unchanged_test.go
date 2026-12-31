@@ -139,11 +139,15 @@ func TestRunWorkflowServeFollowReadsAnUnchangedLedgerOnceInAnIdleMinute(t *testi
 	})
 
 	ep := newTestProvider(t, t.TempDir())
-	prevProvider, prevWait := workflowServeOpenEventsProvider, workflowServeWaitForWake
+	prevProvider, prevWait, prevInProgress := workflowServeOpenEventsProvider, workflowServeWaitForWake, workflowServeWorkflowInProgress
 	t.Cleanup(func() {
-		workflowServeOpenEventsProvider, workflowServeWaitForWake = prevProvider, prevWait
+		workflowServeOpenEventsProvider, workflowServeWaitForWake, workflowServeWorkflowInProgress = prevProvider, prevWait, prevInProgress
 	})
 	workflowServeOpenEventsProvider = func(io.Writer) (events.Provider, error) { return ep, nil }
+	// The question before a deep sleep reads the ledger's token too; this test
+	// counts the scans' reads, so no workflow question is asked
+	// (dispatch_control_inprogress_test.go pins that one).
+	workflowServeWorkflowInProgress = func(string) (bool, error) { return false, nil }
 
 	// Each wait is one sweep's sleep: no event arrives, the timer fires, and the
 	// simulated clock moves on by the sleep the loop asked for.

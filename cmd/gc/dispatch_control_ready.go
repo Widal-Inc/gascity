@@ -399,9 +399,21 @@ func controlReadyLegsReady(dir, cityPath string, cfg *config.City) (ready []bead
 
 // controlWorkflowInProgress reports whether any ledger the control scan for
 // dir reads holds a workflow root that is not closed. An error means unknown:
-// the caller must not treat it as "none".
+// the caller must not treat it as "none". A scope whose database gc can ask
+// over its own connection is asked there, with no process
+// (dispatch_control_inprogress.go); any other scope reads its legs.
 func controlWorkflowInProgress(dir string) (bool, error) {
 	cityPath := cityForStoreDir(dir)
+	if inProgress, answered := controlWorkflowInProgressBySQL(dir, cityPath); answered {
+		return inProgress, nil
+	}
+	return controlWorkflowInProgressInLegs(dir, cityPath)
+}
+
+// controlWorkflowInProgressInLegs is controlWorkflowInProgress read through
+// the legs' stores: on a bd leg, one `bd list` process that lists every
+// workflow root, closed ones included.
+func controlWorkflowInProgressInLegs(dir, cityPath string) (bool, error) {
 	cfg, _ := loadCityConfig(cityPath, io.Discard)
 	sources, owned, err := controlReadyLegSourcesFn(dir, cityPath, cfg)
 	if err != nil {
