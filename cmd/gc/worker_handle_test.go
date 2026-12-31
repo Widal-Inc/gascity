@@ -1309,10 +1309,10 @@ func TestResolvedWorkerRuntimeHoldsCommandToPermissionSettings(t *testing.T) {
 				}
 				return
 			}
-			if resolved.StartRefusal != nil || resolved.Command != tt.want {
+			if resolved.StartRefusal != nil || withoutForkArgs(resolved.Command) != tt.want {
 				t.Fatalf("Command = %q, StartRefusal = %v, want %q", resolved.Command, resolved.StartRefusal, tt.want)
 			}
-			if tt.storedResume != "" && resolved.Resume.ResumeCommand != tt.wantResume {
+			if tt.storedResume != "" && withoutForkArgs(resolved.Resume.ResumeCommand) != tt.wantResume {
 				t.Errorf("ResumeCommand = %q, want %q", resolved.Resume.ResumeCommand, tt.wantResume)
 			}
 		})

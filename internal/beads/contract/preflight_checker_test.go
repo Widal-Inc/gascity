@@ -1248,6 +1248,7 @@ func TestVerifyDirectDatabaseRequiresIndependentProof(t *testing.T) {
 		projectID   string
 		cursors     PreflightSchemaCursors
 		allowBehind bool
+		latest      int // the linked library's main-lane schema; 0 keeps the fixture's
 		want        bool
 	}{
 		{name: "matching", projectID: "scope", cursors: PreflightSchemaCursors{Main: 1, Ignored: 1, IgnoredChecked: true}, want: true},
@@ -1256,7 +1257,10 @@ func TestVerifyDirectDatabaseRequiresIndependentProof(t *testing.T) {
 		{name: "unchecked ignored lane", projectID: "scope", cursors: PreflightSchemaCursors{Main: 1, Ignored: 1}},
 		{name: "ahead ignored lane", projectID: "scope", cursors: PreflightSchemaCursors{Main: 1, Ignored: 2, IgnoredChecked: true}},
 		{name: "behind main lane", projectID: "scope", cursors: PreflightSchemaCursors{Main: 0, Ignored: 1, IgnoredChecked: true}},
-		{name: "behind with consent", projectID: "scope", cursors: PreflightSchemaCursors{Main: 0, Ignored: 1, IgnoredChecked: true}, allowBehind: true, want: true},
+		// The opt-in migrates only within the linked series: one step behind
+		// its ceiling (2) and at its floor (1) passes, below the floor never.
+		{name: "behind within the series with consent", projectID: "scope", cursors: PreflightSchemaCursors{Main: 1, Ignored: 1, IgnoredChecked: true}, allowBehind: true, latest: 2, want: true},
+		{name: "behind across the series with consent", projectID: "scope", cursors: PreflightSchemaCursors{Main: 0, Ignored: 1, IgnoredChecked: true}, allowBehind: true, latest: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checker := testPreflightChecker(metadata, PreflightBDContext{}, tc.projectID)
@@ -1267,6 +1271,10 @@ func TestVerifyDirectDatabaseRequiresIndependentProof(t *testing.T) {
 			checker.DeferIdentityToNativeOpen = func(string) bool { return true }
 			checker.DatabaseSchemaCursors = func(string) (PreflightSchemaCursors, bool, error) { return tc.cursors, true, nil }
 			checker.AllowSchemaBehindMigrate = func(string) bool { return tc.allowBehind }
+			if tc.latest != 0 {
+				checker.SchemaLatestVersion = tc.latest
+				checker.SchemaSeriesFloor = 1
+			}
 			id, err := checker.VerifyDirectDatabase("/city")
 			if (err == nil) != tc.want || (tc.want && id != "scope") {
 				t.Fatalf("VerifyDirectDatabase = %q, %v; want success=%v", id, err, tc.want)

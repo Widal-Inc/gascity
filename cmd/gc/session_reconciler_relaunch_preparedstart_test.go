@@ -407,7 +407,7 @@ func TestLaunchDriftRelaunchKeepsTheRecordedPermissions(t *testing.T) {
 			var got []string
 			for _, call := range env.sp.SnapshotCalls() {
 				if call.Method == "Relaunch" {
-					got = append(got, call.Config.Command)
+					got = append(got, withoutForkArgs(call.Config.Command))
 				}
 			}
 			if !relaunched || !slices.Equal(got, tt.want) || !env.sp.IsRunning("worker") {

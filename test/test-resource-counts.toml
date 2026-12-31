@@ -9,6 +9,11 @@ resource = "test_target"
 calls = 8
 
 [[count]]
+path = ".github/workflows/fork-unit.yml"
+resource = "test_target"
+calls = 1
+
+[[count]]
 path = ".github/workflows/fork-verify.yml"
 resource = "test_target"
 calls = 5
@@ -1113,12 +1118,6 @@ calls = 1
 [[count]]
 path = "cmd/gc/native_dolt_rebind_integration_test.go"
 resource = "fixed_sleep"
-calls = 1
-tagged = true
-
-[[count]]
-path = "cmd/gc/native_store_direct_windows_test.go"
-resource = "subprocess"
 calls = 1
 tagged = true
 

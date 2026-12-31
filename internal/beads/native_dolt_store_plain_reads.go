@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"slices"
 
 	beadslib "github.com/steveyegge/beads"
 	"github.com/steveyegge/beads/issueops"
@@ -113,14 +114,22 @@ func nativePlainReadRefused(err error) bool {
 
 // plainListIssues answers an eligible listing request through the plain
 // search. handled is false when the plain door is not available for this read
-// (latched off, a handle without the edge read, an ineligible request, or the
-// backend refusing it now); the caller then asks the role.
+// (latched off, a served store, whose rows the role's own readers shape, a
+// handle without the edge read, an ineligible request, or the backend refusing
+// it now); the caller then asks the role.
 //
 // Rows are read first and the edges after, so an edge added in between reaches
 // a row that was already read, and a row created in between has no entry here
 // at all: the other order would hand a new row back without its parent.
 func (s *NativeDoltStore) plainListIssues(ctx context.Context, storage beadslib.Storage, req issueops.ListRequest, exclude []beadslib.Status) (issues []*beadslib.Issue, handled bool, err error) {
-	if s.plainReadsOff.Load() || !nativePlainListEligible(req) {
+	// A full scan that leaves closed rows out asks the role to leave them out
+	// (native_list_remote_active_scan.go); the plain search is told the same
+	// through exclude, so that one exclusion does not make the request
+	// ineligible.
+	if len(req.ExcludeStatus) == 1 && req.ExcludeStatus[0] == nativeListActiveScanExcludedStatus && slices.Contains(exclude, beadslib.StatusClosed) {
+		req.ExcludeStatus = nil
+	}
+	if s.libraryExtension || s.servedRows || s.plainReadsOff.Load() || !nativePlainListEligible(req) {
 		return nil, false, nil
 	}
 	edges, ok := storage.(nativeAllEdgesReader)
@@ -173,7 +182,7 @@ func nativePlainReadyEligible(req issueops.ReadyRequest) bool {
 // search, with the edges of the rows it returns. handled is false under the
 // same conditions as plainListIssues.
 func (s *NativeDoltStore) plainReadyIssues(ctx context.Context, storage beadslib.Storage, req issueops.ReadyRequest) (issues []*beadslib.Issue, handled bool, err error) {
-	if s.plainReadsOff.Load() || !nativePlainReadyEligible(req) {
+	if s.libraryExtension || s.servedRows || s.plainReadsOff.Load() || !nativePlainReadyEligible(req) {
 		return nil, false, nil
 	}
 	edges, ok := storage.(nativeEdgesForIssuesReader)

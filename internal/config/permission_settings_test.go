@@ -25,7 +25,18 @@ func launchLines(t *testing.T, agent Agent, providers map[string]ProviderSpec, t
 	if err != nil {
 		t.Fatalf("ProviderTemplateCommand: %v", err)
 	}
-	return map[string]string{"BuildProviderLaunchCommand": launch.Command, "ProviderTemplateCommand": template}
+	return map[string]string{
+		"BuildProviderLaunchCommand": withoutForkArgs(launch.Command),
+		"ProviderTemplateCommand":    withoutForkArgs(template),
+	}
+}
+
+// withoutForkArgs takes out the one argument that this fork's codex profile adds to
+// every launch and resume (--no-daemon), so that the expectations here stay the ones
+// written for a profile without args. That the argument is there, and where it
+// stands, is pinned by options_test.go, provider_test.go and resolve_test.go.
+func withoutForkArgs(command string) string {
+	return strings.Replace(command, " --no-daemon", "", 1)
 }
 
 func TestEveryPermissionSpellingReplacesTheDefault(t *testing.T) {
@@ -93,7 +104,7 @@ func TestTemplateCommandKeepsWhatNoOptionPasses(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ResolveProvider: %v", err)
 		}
-		if got, err := ProviderTemplateCommand(rp, "", nil, nil); err != nil || got != tt.want {
+		if got, err := ProviderTemplateCommand(rp, "", nil, nil); err != nil || withoutForkArgs(got) != tt.want {
 			t.Errorf("start_command %q, spec %+v: ProviderTemplateCommand = %q, %v, want %q", tt.start, tt.spec, got, err, tt.want)
 		}
 	}
@@ -209,7 +220,7 @@ func TestOnlyPlainCommandsTakeASetting(t *testing.T) {
 		}
 		if err != nil {
 			t.Errorf("command %q with a sandbox: ResolveProvider: %v", command, err)
-		} else if got, _ := ProviderTemplateCommand(rp, "", nil, nil); got != command+" --ask-for-approval never --sandbox read-only" {
+		} else if got, _ := ProviderTemplateCommand(rp, "", nil, nil); withoutForkArgs(got) != command+" --ask-for-approval never --sandbox read-only" {
 			t.Errorf("command %q with a sandbox launches %q, want the sandbox behind it", command, got)
 		}
 	}
@@ -1578,7 +1589,7 @@ func TestSessionOverridesFollowTheSamePermissionRules(t *testing.T) {
 			if err := errors.Join(checkErr, launchErr, applyErr); err != nil {
 				t.Fatalf("overrides refused: %v", err)
 			}
-			if launch.Command != tt.want || applied != tt.want {
+			if withoutForkArgs(launch.Command) != tt.want || withoutForkArgs(applied) != tt.want {
 				t.Errorf("BuildProviderLaunchCommand = %q, ApplyOptions = %q, want %q", launch.Command, applied, tt.want)
 			}
 			values := rp.EffectiveOptions(tt.overrides)
