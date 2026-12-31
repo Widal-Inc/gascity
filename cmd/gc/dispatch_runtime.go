@@ -71,9 +71,9 @@ var (
 	// workflowServeDeepIdleSleep is the sleep cap once the loop has been
 	// continuously empty for workflowServeDeepIdleThreshold consecutive sweeps
 	// and no workflow is in progress in the ledgers this dispatcher reads
-	// (workflowServeWorkflowInProgress). A running workflow keeps the 5s cap,
-	// however long one of its steps takes: an empty queue alone cannot tell a
-	// long worker step from an idle city.
+	// (workflowServeWorkflowInProgress). A running workflow holds the shorter
+	// workflowServeInProgressSleep, however long one of its steps takes: an
+	// empty queue alone cannot tell a long worker step from an idle city.
 	//
 	// Each sweep costs one Ready read per ledger leg (one `bd ready` call on a
 	// bd leg). At the 5s cap a fully idle city pays that ~12x/min per dispatcher
@@ -100,14 +100,26 @@ var (
 	// workflowServeDeepIdleThreshold is the consecutive-empty-sweep count at
 	// which the deep-idle cap engages. ≤0 disables deep idle entirely.
 	workflowServeDeepIdleThreshold = 12
+	// workflowServeInProgressSleep is the sleep cap of a loop that has been
+	// empty for workflowServeDeepIdleThreshold sweeps while a workflow is in
+	// progress. Such a loop is waiting for a step a worker is working on; a
+	// worker's close publishes a city event that wakes the loop at once
+	// (gc bd close announces it), so this poll is the safety net for a close
+	// that published none (a plain bd write). It was the 5s responsive cap,
+	// which kept every dispatcher of a city with an open workflow at twelve
+	// sweeps a minute for as long as the workflow stayed open. 15s is the
+	// longest a step closed by a plain write waits for its next hop once the
+	// loop has gone quiet (it was 5s), a third of the sweeps, and under half
+	// of the 30s a city with no workflow waits.
+	workflowServeInProgressSleep = 15 * time.Second
 	// workflowServeWorkflowInProgress reports whether a workflow is in progress
 	// in the ledgers the dispatcher for a store path reads. Injectable for tests.
 	workflowServeWorkflowInProgress = controlWorkflowInProgress
 	// workflowServeDeepIdleRecheckSweeps is how many sweeps to wait after the
 	// in-progress check answers "yes" or fails before asking again (about 5
-	// minutes at the 5s cap), so a running workflow does not pay for the check
-	// on every sweep.
-	workflowServeDeepIdleRecheckSweeps = 60
+	// minutes at the in-progress cap), so a running workflow does not pay for
+	// the check on every sweep.
+	workflowServeDeepIdleRecheckSweeps = 20
 	// workflowServeWakeDebounce is the coalescing window opened once the first
 	// relevant event wakes the --follow loop. Additional buffered events that
 	// arrive during the window are drained and folded into the same wake so a
@@ -174,7 +186,10 @@ func followSleepDuration(idleSweeps int) time.Duration {
 }
 
 // gatedFollowSleepDuration is followSleepDuration with the deep-idle tier held
-// back to the responsive cap unless no workflow is in progress for storePath.
+// back unless no workflow is in progress for storePath: to
+// workflowServeInProgressSleep while one is, or while whether one is cannot be
+// told (a failed check holds the same cap and is asked again after
+// workflowServeDeepIdleRecheckSweeps).
 // recheckAt is the idle sweep count before which a held answer is not asked
 // again; the caller passes back the value the previous sweep returned.
 func gatedFollowSleepDuration(agentName, storePath string, idleSweeps, recheckAt int) (sleepDur time.Duration, nextRecheckAt int) {
@@ -186,19 +201,28 @@ func gatedFollowSleepDuration(agentName, storePath string, idleSweeps, recheckAt
 		return sleepDur, recheckAt
 	}
 	// The deep tier is only for a city with no workflow in progress. "No" is
-	// asked again before every deep sleep; "yes" and "unknown" hold the
-	// responsive cap.
+	// asked again before every deep sleep; "yes" holds the in-progress cap and
+	// "unknown" the responsive one.
 	if idleSweeps < recheckAt {
-		return workflowServeMaxIdleSleep, recheckAt
+		return heldFollowSleep(sleepDur), recheckAt
 	}
 	inProgress, err := workflowServeWorkflowInProgress(storePath)
 	if err != nil {
 		workflowTracef("serve deep-idle-check agent=%s err=%v", agentName, err)
 	}
 	if inProgress || err != nil {
-		return workflowServeMaxIdleSleep, idleSweeps + workflowServeDeepIdleRecheckSweeps
+		return heldFollowSleep(sleepDur), idleSweeps + workflowServeDeepIdleRecheckSweeps
 	}
 	return sleepDur, recheckAt
+}
+
+// heldFollowSleep is the sleep of a loop whose deep tier is held back: the
+// in-progress cap, or the deep one when a test or override sets it lower.
+func heldFollowSleep(deep time.Duration) time.Duration {
+	if deep < workflowServeInProgressSleep {
+		return deep
+	}
+	return workflowServeInProgressSleep
 }
 
 const workflowServeScanLimit = 20

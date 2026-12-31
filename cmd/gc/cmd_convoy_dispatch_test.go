@@ -8763,6 +8763,7 @@ func installIdleFollowLoop(t *testing.T, inProgress func(string) (bool, error)) 
 	prevDeep := workflowServeDeepIdleSleep
 	prevThreshold := workflowServeDeepIdleThreshold
 	prevRecheck := workflowServeDeepIdleRecheckSweeps
+	prevHeld := workflowServeInProgressSleep
 	prevInProgress := workflowServeWorkflowInProgress
 	t.Cleanup(func() {
 		workflowServeList = prevList
@@ -8775,6 +8776,7 @@ func installIdleFollowLoop(t *testing.T, inProgress func(string) (bool, error)) 
 		workflowServeDeepIdleSleep = prevDeep
 		workflowServeDeepIdleThreshold = prevThreshold
 		workflowServeDeepIdleRecheckSweeps = prevRecheck
+		workflowServeInProgressSleep = prevHeld
 		workflowServeWorkflowInProgress = prevInProgress
 	})
 	workflowServeIdlePollInterval = 0
@@ -8783,17 +8785,19 @@ func installIdleFollowLoop(t *testing.T, inProgress func(string) (bool, error)) 
 	workflowServeMaxIdleSleep = 5 * time.Second
 	workflowServeDeepIdleSleep = 30 * time.Second
 	workflowServeDeepIdleThreshold = 12
-	workflowServeDeepIdleRecheckSweeps = 60
+	workflowServeDeepIdleRecheckSweeps = 20
+	workflowServeInProgressSleep = 15 * time.Second
 	workflowServeOpenEventsProvider = func(io.Writer) (events.Provider, error) { return ep, nil }
 	workflowServeList = func(_, _ string, _ map[string]string) ([]hookBead, error) { return nil, nil }
 	workflowServeWorkflowInProgress = inProgress
 }
 
-// TestRunWorkflowServeFollowHoldsResponsiveCapWhileWorkflowInProgress pins that
+// TestRunWorkflowServeFollowHoldsInProgressCapWhileWorkflowInProgress pins that
 // an empty queue never reaches the deep-idle cap while a workflow is running, or
-// while the check for one fails, and that the held answer is reused for the
-// recheck window instead of being asked on every sweep.
-func TestRunWorkflowServeFollowHoldsResponsiveCapWhileWorkflowInProgress(t *testing.T) {
+// while the check for one fails, that it settles at the in-progress cap (shorter
+// than the deep one, longer than the responsive one), and that the held answer
+// is reused for the recheck window instead of being asked on every sweep.
+func TestRunWorkflowServeFollowHoldsInProgressCapWhileWorkflowInProgress(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		inProgress bool
@@ -8832,8 +8836,13 @@ func TestRunWorkflowServeFollowHoldsResponsiveCapWhileWorkflowInProgress(t *test
 				t.Fatalf("runWorkflowServeFollow err = %v, want %v", err, stopErr)
 			}
 			for i, sleep := range sleeps {
-				if sleep > workflowServeMaxIdleSleep {
-					t.Errorf("sleeps[%d] = %v, want <= responsive cap %v", i, sleep, workflowServeMaxIdleSleep)
+				switch {
+				case i < workflowServeDeepIdleThreshold:
+					if sleep > workflowServeMaxIdleSleep {
+						t.Errorf("sleeps[%d] = %v, want <= responsive cap %v below the deep threshold", i, sleep, workflowServeMaxIdleSleep)
+					}
+				case sleep != workflowServeInProgressSleep:
+					t.Errorf("sleeps[%d] = %v, want the in-progress cap %v", i, sleep, workflowServeInProgressSleep)
 				}
 			}
 			want := []int{workflowServeDeepIdleThreshold, workflowServeDeepIdleThreshold + workflowServeDeepIdleRecheckSweeps}
