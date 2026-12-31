@@ -51,7 +51,7 @@ jobs:
   # pull request is path-routed, and the summary classifies that skip.
   route:
     name: Route kind smoke
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: ${{ github.repository_owner_id == '255961667' && 'blacksmith-2vcpu-ubuntu-2404' || 'ubuntu-24.04' }}
     timeout-minutes: 5
     outputs:
       runner_2vcpu: ${{ steps.policy.outputs.runner_2vcpu }}

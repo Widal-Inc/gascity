@@ -57,6 +57,10 @@ var ciUnionRequiredWorkflows = append(slices.Clone(mergeQueueWorkflows), ciUnion
 // pull_request event covers same-repo and fork pull requests alike.
 var ciUnionEvents = []string{"pull_request", "merge_group"}
 
+// upstreamRepositoryIf: the condition of a job that runs only in the repository
+// whose checks ciUnionRequiredChecks lists (requiredProducerSkip).
+const upstreamRepositoryIf = "github.repository == 'gastownhall/gascity'"
+
 // requiredTriggerTypes: the activity types that a required workflow's
 // trigger must keep when it lists types at all. For pull_request they are
 // GitHub's default set, which runs the checks when a pull request is opened,
@@ -318,6 +322,10 @@ func ciUnionJob(t *testing.T, wf mqWorkflow, id string) mqJob {
 //
 // A needed job that runs and fails also skips a producer with no `if`. That
 // is a run-time result, not a condition, so this test cannot see it.
+//
+// upstreamRepositoryIf is the one exception: it is true for every run in the
+// repository whose checks are required, and keeps a fork, which has no required
+// checks, from running a job it cannot finish.
 func requiredProducerSkip(t *testing.T, wf mqWorkflow, id string) string {
 	t.Helper()
 	producer := ciUnionJob(t, wf, id)
@@ -337,7 +345,7 @@ func requiredProducerSkip(t *testing.T, wf mqWorkflow, id string) string {
 			seen[need] = true
 			needed := ciUnionJob(t, wf, need)
 			switch {
-			case isAlwaysIf(needed.If):
+			case isAlwaysIf(needed.If), needed.If == upstreamRepositoryIf:
 				continue
 			case needed.If != "":
 				return fmt.Sprintf("has no if, so it is skipped whenever job %s is, and job %s has if %q", need, need, needed.If)
