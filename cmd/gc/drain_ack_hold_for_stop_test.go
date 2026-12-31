@@ -611,7 +611,7 @@ func (c *ackToStopCity) claim(title string) beads.Bead {
 func (c *ackToStopCity) ack() {
 	c.t.Helper()
 	var stdout, stderr strings.Builder
-	if code := doRuntimeDrainAck(c.dops, c.env.city, heldClaimTemplate, c.name, c.seat.ID, drainAckCaller{}, false, &stdout, &stderr); code != 0 {
+	if code := doRuntimeDrainAck(c.dops, c.env.city, sessionRuntimeTarget{display: heldClaimTemplate, sessionName: c.name, sessionID: c.seat.ID}, drainAckCaller{}, false, &stdout, &stderr); code != 0 {
 		c.t.Fatalf("gc runtime drain-ack = %d, want 0; stderr:\n%s", code, stderr.String())
 	}
 	if !c.acked() {
