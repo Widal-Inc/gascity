@@ -8763,6 +8763,7 @@ func installIdleFollowLoop(t *testing.T, inProgress func(string) (bool, error)) 
 	prevDeep := workflowServeDeepIdleSleep
 	prevThreshold := workflowServeDeepIdleThreshold
 	prevRecheck := workflowServeDeepIdleRecheckSweeps
+	prevHeld := workflowServeInProgressSleep
 	prevInProgress := workflowServeWorkflowInProgress
 	t.Cleanup(func() {
 		workflowServeList = prevList
@@ -8775,6 +8776,7 @@ func installIdleFollowLoop(t *testing.T, inProgress func(string) (bool, error)) 
 		workflowServeDeepIdleSleep = prevDeep
 		workflowServeDeepIdleThreshold = prevThreshold
 		workflowServeDeepIdleRecheckSweeps = prevRecheck
+		workflowServeInProgressSleep = prevHeld
 		workflowServeWorkflowInProgress = prevInProgress
 	})
 	workflowServeIdlePollInterval = 0
@@ -8783,17 +8785,19 @@ func installIdleFollowLoop(t *testing.T, inProgress func(string) (bool, error)) 
 	workflowServeMaxIdleSleep = 5 * time.Second
 	workflowServeDeepIdleSleep = 30 * time.Second
 	workflowServeDeepIdleThreshold = 12
-	workflowServeDeepIdleRecheckSweeps = 60
+	workflowServeDeepIdleRecheckSweeps = 20
+	workflowServeInProgressSleep = 15 * time.Second
 	workflowServeOpenEventsProvider = func(io.Writer) (events.Provider, error) { return ep, nil }
 	workflowServeList = func(_, _ string, _ map[string]string) ([]hookBead, error) { return nil, nil }
 	workflowServeWorkflowInProgress = inProgress
 }
 
-// TestRunWorkflowServeFollowHoldsResponsiveCapWhileWorkflowInProgress pins that
+// TestRunWorkflowServeFollowHoldsInProgressCapWhileWorkflowInProgress pins that
 // an empty queue never reaches the deep-idle cap while a workflow is running, or
-// while the check for one fails, and that the held answer is reused for the
-// recheck window instead of being asked on every sweep.
-func TestRunWorkflowServeFollowHoldsResponsiveCapWhileWorkflowInProgress(t *testing.T) {
+// while the check for one fails, that it settles at the in-progress cap (shorter
+// than the deep one, longer than the responsive one), and that the held answer
+// is reused for the recheck window instead of being asked on every sweep.
+func TestRunWorkflowServeFollowHoldsInProgressCapWhileWorkflowInProgress(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		inProgress bool
@@ -8832,8 +8836,13 @@ func TestRunWorkflowServeFollowHoldsResponsiveCapWhileWorkflowInProgress(t *test
 				t.Fatalf("runWorkflowServeFollow err = %v, want %v", err, stopErr)
 			}
 			for i, sleep := range sleeps {
-				if sleep > workflowServeMaxIdleSleep {
-					t.Errorf("sleeps[%d] = %v, want <= responsive cap %v", i, sleep, workflowServeMaxIdleSleep)
+				switch {
+				case i < workflowServeDeepIdleThreshold:
+					if sleep > workflowServeMaxIdleSleep {
+						t.Errorf("sleeps[%d] = %v, want <= responsive cap %v below the deep threshold", i, sleep, workflowServeMaxIdleSleep)
+					}
+				case sleep != workflowServeInProgressSleep:
+					t.Errorf("sleeps[%d] = %v, want the in-progress cap %v", i, sleep, workflowServeInProgressSleep)
 				}
 			}
 			want := []int{workflowServeDeepIdleThreshold, workflowServeDeepIdleThreshold + workflowServeDeepIdleRecheckSweeps}
@@ -8882,6 +8891,56 @@ func TestWorkflowEventRelevantAcceptsBeadLifecycleEvents(t *testing.T) {
 	} {
 		if !workflowEventRelevant(evt) {
 			t.Fatalf("workflowEventRelevant(%q) = false, want true", evt.Type)
+		}
+	}
+}
+
+// A bead lifecycle event wakes a control dispatcher only when the bead can
+// matter to the work it finds ready. gc's own bookkeeping (a record of a
+// scheduled run, a session or its wait, a mail, a nudge) never does: no control
+// item depends on one, and each such event would otherwise restart the
+// dispatcher's quiet ladder and make it read every ready item again. An event
+// whose bead cannot be read still wakes, as events without a payload always have.
+func TestWorkflowEventRelevantByBeadClass(t *testing.T) {
+	bead := func(typ string, labels []string, meta map[string]string) json.RawMessage {
+		t.Helper()
+		raw, err := json.Marshal(beads.Bead{ID: "gc-1", Type: typ, Labels: labels, Metadata: meta})
+		if err != nil {
+			t.Fatalf("marshal bead: %v", err)
+		}
+		return raw
+	}
+	cases := []struct {
+		name    string
+		payload json.RawMessage
+		want    bool
+	}{
+		{"order-tracking record", bead("task", []string{"order-tracking"}, nil), false},
+		{"order-tracking record with the outcome mark wisp", bead("task", []string{"order-tracking", "wisp"}, nil), false},
+		{"session", bead("session", []string{"gc:session"}, nil), false},
+		{"session wait", bead("task", []string{"gc:wait"}, nil), false},
+		{"mail", bead("message", nil, nil), false},
+		{"nudge", bead("task", []string{"gc:nudge"}, nil), false},
+		{"nudge queue record", bead("task", []string{"gc:nudge-queue"}, nil), false},
+		{"plain task", bead("task", nil, nil), true},
+		{"convoy", bead("convoy", nil, nil), true},
+		{"control item", bead("task", nil, map[string]string{beadmeta.KindMetadataKey: "check"}), true},
+		{"workflow root", bead("task", nil, map[string]string{beadmeta.KindMetadataKey: beadmeta.KindWorkflow}), true},
+		{"graph step", bead("task", nil, map[string]string{beadmeta.RootBeadIDMetadataKey: "gc-root"}), true},
+		{"wisp root of a formula order", bead("task", []string{"gc:wisp", "order-run:nightly"}, nil), true},
+		{"work that only carries the order-run label", bead("task", []string{"order-run:nightly"}, nil), true},
+		{"empty payload", nil, true},
+		{"payload that is not JSON", json.RawMessage("not json"), true},
+		{"payload without a bead id", json.RawMessage(`{"title":"x"}`), true},
+	}
+	for _, evtType := range []string{events.BeadCreated, events.BeadUpdated, events.BeadClosed} {
+		for _, tc := range cases {
+			t.Run(evtType+"/"+tc.name, func(t *testing.T) {
+				got := workflowEventRelevant(events.Event{Type: evtType, Payload: tc.payload})
+				if got != tc.want {
+					t.Fatalf("workflowEventRelevant(%s, %s) = %v, want %v", evtType, tc.name, got, tc.want)
+				}
+			})
 		}
 	}
 }
@@ -10213,6 +10272,44 @@ func TestWaitForRelevantWorkflowWakeFallsThroughIrrelevantEventsToTimer(t *testi
 	}
 	if eventWake {
 		t.Fatal("eventWake = true, want false (irrelevant event must not wake the loop)")
+	}
+}
+
+// Bookkeeping events (a run record, a session, a mail, a nudge) are read and
+// ignored: only the plain task behind them wakes the loop. It does not depend on
+// time: the burst wait is off and the timer is long, so the wait returns on the
+// task, and the channel is empty only if all four records were read before it.
+// A record that woke the loop would leave the later events in the channel.
+func TestWaitForRelevantWorkflowWakeSkipsBookkeepingEventsUntilWork(t *testing.T) {
+	prevDebounce := workflowServeWakeDebounce
+	workflowServeWakeDebounce = 0
+	defer func() { workflowServeWakeDebounce = prevDebounce }()
+
+	records := []beads.Bead{
+		{ID: "gc-1", Type: "task", Labels: []string{"order-tracking"}},
+		{ID: "gc-2", Type: "session"},
+		{ID: "gc-3", Type: "message"},
+		{ID: "gc-4", Type: "task", Labels: []string{"gc:nudge"}},
+		{ID: "gc-5", Type: "task"},
+	}
+	eventCh := make(chan workflowWatchResult, len(records))
+	for _, bead := range records {
+		raw, err := json.Marshal(bead)
+		if err != nil {
+			t.Fatalf("marshal bead: %v", err)
+		}
+		eventCh <- workflowWatchResult{evt: events.Event{Type: events.BeadCreated, Payload: raw}}
+	}
+
+	eventWake, err := waitForRelevantWorkflowWake(eventCh, 30*time.Second)
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if !eventWake {
+		t.Fatal("eventWake = false, want true for the plain task behind the bookkeeping records")
+	}
+	if leftover := len(eventCh); leftover != 0 {
+		t.Fatalf("%d event(s) still queued, want all four bookkeeping records read and ignored before the task woke the loop", leftover)
 	}
 }
 

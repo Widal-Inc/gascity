@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 
@@ -253,7 +252,7 @@ func startWindowsTestDescendant(t *testing.T) *exec.Cmd {
 
 func writeWindowsTestPID(t *testing.T, path string, pid int) {
 	t.Helper()
-	if err := os.WriteFile(path, []byte(strconv.Itoa(pid)), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte(strconv.Itoa(pid)+"\n"), 0o600); err != nil {
 		t.Fatalf("write descendant pid: %v", err)
 	}
 }
@@ -296,15 +295,11 @@ func waitForWindowsPIDFile[T any](t *testing.T, path string, done <-chan T, desc
 	deadline := time.NewTimer(hangBudget)
 	defer deadline.Stop()
 	for {
-		raw, err := os.ReadFile(path)
-		if err == nil {
-			pid, parseErr := strconv.Atoi(strings.TrimSpace(string(raw)))
-			if parseErr != nil || pid <= 1 {
-				t.Fatalf("descendant pid = %q: %v", raw, parseErr)
-			}
+		pid, err := readTestPIDFile(path)
+		if err == nil && pid != 0 {
 			return pid
 		}
-		if !errors.Is(err, os.ErrNotExist) {
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("read descendant pid: %v", err)
 		}
 		select {

@@ -85,7 +85,7 @@ func openStopgapStore(t *testing.T, s *stopgapServer) beads.Store {
 	if err != nil {
 		t.Fatalf("bdhttp.Open: %v", err)
 	}
-	store := beads.NewNativeDoltStoreOverStorageForTest(storage)
+	store := beads.NewServedNativeDoltStoreOverStorageForTest(storage)
 	t.Cleanup(func() { _ = store.CloseStore() })
 	return store
 }

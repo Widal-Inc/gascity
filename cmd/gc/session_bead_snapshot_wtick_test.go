@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/gastownhall/gascity/internal/beads"
@@ -104,5 +105,51 @@ func TestNewSessionBeadSnapshotFromReconcileRows(t *testing.T) {
 	}
 	if info, ok := snap.FindInfoByID("s-2"); !ok || info.ID != "s-2" {
 		t.Fatalf("FindInfoByID(s-2) failed on a rows-built snapshot: ok=%v info=%+v", ok, info)
+	}
+}
+
+func TestOpenSnapshotForDispatchReflectsReconcileWrites(t *testing.T) {
+	first := sessionpkg.Info{
+		ID: "s-1", AgentName: "worker", Template: "worker",
+		SessionName: "old-name", SessionNameMetadata: "old-name",
+	}
+	second := sessionpkg.Info{
+		ID: "s-2", AgentName: "helper", Template: "helper",
+		SessionName: "closed-name", SessionNameMetadata: "closed-name",
+	}
+	carrier := newSessionBeadSnapshotFromInfos([]sessionpkg.Info{first, second})
+	if got := carrier.FindSessionNameByTemplate("worker"); got != "old-name" {
+		t.Fatalf("initial name index = %q", got)
+	}
+	carrier.WriteBackReconcileInfos(map[string]sessionpkg.Info{
+		first.ID: first.ApplyPatch(sessionpkg.MetadataPatch{
+			"session_name": "new-name", "agent_name": "renamed", "template": "renamed",
+		}),
+		second.ID: second.MarkClosed(),
+	})
+	dispatch := carrier.openSnapshotForDispatch()
+	if _, ok := dispatch.FindInfoByID(second.ID); ok {
+		t.Fatal("closed session remained a dispatch candidate")
+	}
+	if got := dispatch.FindSessionNameByTemplate("renamed"); got != "new-name" {
+		t.Fatalf("folded name index = %q, want new-name", got)
+	}
+	for _, old := range []string{"worker", "helper"} {
+		if got := dispatch.FindSessionNameByTemplate(old); got != "" {
+			t.Errorf("stale template %q retained name %q", old, got)
+		}
+	}
+	if _, ok := dispatch.FindInfoBySessionName("old-name"); ok {
+		t.Fatal("old runtime name remained a dispatch candidate")
+	}
+	if len(carrier.OpenInfos()) != 2 {
+		t.Fatal("dispatch projection removed the trace carrier's closed result")
+	}
+	if got := (*sessionBeadSnapshot)(nil).openSnapshotForDispatch(); got != nil {
+		t.Fatal("missing census became an empty census")
+	}
+	err := errors.New("partial census")
+	if got := newSessionBeadSnapshotWithError(err).openSnapshotForDispatch(); !errors.Is(got.LoadError(), err) {
+		t.Fatal("dispatch projection swallowed the load error")
 	}
 }

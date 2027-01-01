@@ -9,6 +9,11 @@ resource = "test_target"
 calls = 8
 
 [[count]]
+path = ".github/workflows/fork-unit.yml"
+resource = "test_target"
+calls = 1
+
+[[count]]
 path = ".github/workflows/fork-verify.yml"
 resource = "test_target"
 calls = 5
@@ -1444,6 +1449,11 @@ calls = 1
 path = "cmd/gc/sling_remote_test.go"
 resource = "http_test_server"
 calls = 6
+
+[[count]]
+path = "cmd/gc/slow_prepare_lease_test.go"
+resource = "fixed_sleep"
+calls = 1
 
 [[count]]
 path = "cmd/gc/socket_mode_unix_test.go"
@@ -3569,7 +3579,7 @@ calls = 1
 [[count]]
 path = "test/acceptance/beads_adopt_loopback_server_test.go"
 resource = "subprocess"
-calls = 1
+calls = 2
 tagged = true
 
 [[count]]

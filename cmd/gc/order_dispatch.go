@@ -408,8 +408,8 @@ type memoryOrderDispatcher struct {
 	// by cacheMu.
 	poursWorkFailedUntil map[string]time.Time
 	// eventFloors holds, per scoped event order, the event seq its checks have
-	// read through with no match (eventCheckStart). Guarded by cacheMu; memory
-	// only, carried across rebuilds by carryEventFloorsFrom.
+	// read through with no match, or a run has durably consumed. Guarded by
+	// cacheMu; memory only, carried across rebuilds by carryEventFloorsFrom.
 	eventFloors map[string]uint64
 	// eventSeeds holds, per scoped event order, the event seq it was first
 	// watched from (watchEventOrders): the start of an order that has never
@@ -652,6 +652,11 @@ type orderDispatchCandidate struct {
 	// conditionResult is the prefetched verdict, nil for every trigger the
 	// parallel pass does not own.
 	conditionResult *orders.TriggerResult
+
+	// eventResult is a possible fire found before opening stores. Reuse it
+	// only if the live persisted cursor still gives the same starting seq.
+	eventResult *orders.TriggerResult
+	eventStart  uint64
 }
 
 // prefetchConditionResults runs every candidate condition check concurrently,
@@ -794,6 +799,43 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 				continue
 			}
 		}
+		if m.cachedClockNotDue(cityPath, target, a, now) {
+			m.clearOpenWorkSuppression(a.ScopedName())
+			continue
+		}
+
+		// A checked event floor proves a quiet order cannot fire. Check the
+		// local log before opening stores or reading its open-work gate and
+		// cursor. A possible fire still takes every live gate below and reads
+		// the persisted cursor in fireCandidate, including external advances.
+		var eventResult *orders.TriggerResult
+		var eventStart uint64
+		if a.Trigger == "event" {
+			m.cacheMu.Lock()
+			_, checkedBefore := m.eventFloors[a.ScopedName()]
+			m.cacheMu.Unlock()
+			if checkedBefore {
+				opts, optsErr := orderTriggerOptionsForTarget(cityPath, m.cfg, target, a)
+				if optsErr == nil {
+					start, head, err := m.eventCheckStart(a.ScopedName(), 0)
+					if err != nil {
+						logDispatchError(m.stderr, "gc: order dispatch: reading event head for %s: %v", a.ScopedName(), err)
+						continue
+					}
+					result := orders.CheckTriggerWithOptions(a, now, nil, m.ep, func(string) uint64 { return start }, opts)
+					if !result.Due {
+						if result.ReadFailed {
+							logDispatchError(m.stderr, "gc: order dispatch: %s %s", a.ScopedName(), result.Reason)
+						} else {
+							m.advanceEventFloor(a.ScopedName(), head)
+							m.clearOpenWorkSuppression(a.ScopedName())
+						}
+						continue
+					}
+					eventResult, eventStart = &result, start
+				}
+			}
+		}
 
 		storeKey := orderStoreTargetKey(target)
 		store, ok := stores[storeKey]
@@ -851,6 +893,7 @@ func (m *memoryOrderDispatcher) dispatch(ctx context.Context, cityPath string, n
 			idx: idx, order: a, scoped: scoped,
 			target: target, store: store, storeKey: storeKey,
 			gateStores: storesForGate, gateStoreKeys: storeKeysForGate,
+			eventResult: eventResult, eventStart: eventStart,
 		}
 		cand.triggerOpts, cand.triggerErr = orderTriggerOptionsForTarget(cityPath, m.cfg, target, a)
 		// Thread the dispatch tick's context into the condition check so a
@@ -1081,6 +1124,7 @@ func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDi
 	}
 	cursorFn := orders.CursorAcross(orderFrontDoorsForStores(storesForGate))
 	var eventHead uint64
+	var eventResult *orders.TriggerResult
 	if a.Trigger == "event" {
 		cursor, _, err := bdCursorAcrossStores(a.ScopedName(), nil, storesForGate...)
 		if err != nil {
@@ -1093,6 +1137,9 @@ func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDi
 			return false
 		}
 		eventHead = head
+		if cand.eventResult != nil && start == cand.eventStart {
+			eventResult = cand.eventResult
+		}
 		cursorFn = func(string) uint64 {
 			return start
 		}
@@ -1121,9 +1168,12 @@ func (m *memoryOrderDispatcher) fireCandidate(ctx context.Context, cand *orderDi
 	// A condition order's verdict was already computed by the parallel pass;
 	// re-running it here would fork the check a second time.
 	var result orders.TriggerResult
-	if cand.conditionResult != nil {
+	switch {
+	case cand.conditionResult != nil:
 		result = *cand.conditionResult
-	} else {
+	case eventResult != nil:
+		result = *eventResult
+	default:
 		result = orders.CheckTriggerWithOptions(a, now, lastRunFn, m.ep, cursorFn, triggerOpts)
 	}
 	if lastRunErr != nil {
@@ -1642,6 +1692,25 @@ func (m *memoryOrderDispatcher) cachedLastRun(orderName string, storeKeys []stri
 	return last, false, nil
 }
 
+// cachedClockNotDue uses an established last-run time only to rule out a fire.
+// Once due, the normal path still reads the live gates and refreshes history.
+func (m *memoryOrderDispatcher) cachedClockNotDue(cityPath string, target execStoreTarget, a orders.Order, now time.Time) bool {
+	if !a.IsExec() || !orderTriggerUsesLastRun(a) || legacyOrderCityFallbackNeeded(cityPath, target) {
+		return false
+	}
+	// Exec orders do not pour work. Resolve the same gate keys without opening
+	// the target store; a relocated binding is already held by storageRoutes.
+	_, keys := m.gateStoresFor(cityPath, nil, orderStoreTargetKey(target), nil, nil)
+	m.cacheMu.Lock()
+	last, ok := m.lastRunCache[orderHistoryCacheKey(a.ScopedName(), keys)]
+	m.cacheMu.Unlock()
+	if !ok {
+		return false
+	}
+	result := orders.CheckTriggerWithOptions(a, now, func(string) (time.Time, error) { return last, nil }, m.ep, nil, orders.TriggerOptions{})
+	return !result.Due
+}
+
 func (m *memoryOrderDispatcher) rememberLastRun(orderName string, storeKeys []string, last time.Time) {
 	key := orderHistoryCacheKey(orderName, storeKeys)
 	m.cacheMu.Lock()
@@ -1819,10 +1888,9 @@ func (m *memoryOrderDispatcher) watchEventOrders() {
 	}
 }
 
-// advanceEventFloor records that an event order's check matched nothing in
-// the events through head, the head eventCheckStart read before the check:
-// the order's next check starts there. Call it only for a check that read the
-// log; one that failed (TriggerResult.ReadFailed) proves nothing.
+// advanceEventFloor records the head a successful check found no match through,
+// or a run cursor that was successfully persisted. The next check starts there.
+// A failed log read or an unconfirmed cursor write proves nothing.
 func (m *memoryOrderDispatcher) advanceEventFloor(scoped string, head uint64) {
 	m.cacheMu.Lock()
 	defer m.cacheMu.Unlock()
@@ -2299,6 +2367,7 @@ func (m *memoryOrderDispatcher) dispatchExec(ctx context.Context, front *orders.
 			})
 			return fmt.Sprintf("event cursor label failed for seq=%d: %v", headSeq, err)
 		}
+		m.advanceEventFloor(scoped, headSeq)
 	}
 
 	env, err := orderExecEnvWithError(cityPath, m.cfg, target, a, vars)
@@ -3027,6 +3096,9 @@ func (m *memoryOrderDispatcher) dispatchWisp(ctx context.Context, store beads.St
 		m.markTrackingFailure(store, trackingID, scoped, a, headSeq)
 		return
 	}
+	if a.Trigger == "event" && m.ep != nil {
+		m.advanceEventFloor(scoped, headSeq)
+	}
 
 	m.rec.Record(events.Event{
 		Type:    events.OrderCompleted,
@@ -3175,7 +3247,7 @@ func storeHasOpenDescendants(store beads.Store, rootID string, skip func(beads.B
 // every descendant created by any growth path (initial pour, convoy Attach,
 // fanout fragments, retry attempts) carries gc.root_bead_id == rootID, an
 // invariant enforced in internal/molecule. A single metadata-filtered List
-// therefore returns the whole membership set in one store round-trip, instead
+// therefore returns the open membership set in one store round-trip, instead
 // of the O(tree) per-node ParentID/DepList walk that spawned a bd subprocess
 // per node and blew past the dispatch gate's time bound under Dolt write
 // contention (#2893). The membership query's ownership predicate is exactly
@@ -3196,10 +3268,14 @@ func storeHasOpenDescendants(store beads.Store, rootID string, skip func(beads.B
 // single-flight is never weakened for un-stamped or partial-stamp data.
 func storeOpenDescendantIDs(store beads.Store, rootID string, skip func(beads.Bead) bool) ([]string, error) {
 	reader := beads.HandlesFor(store).Live
+	// Only open members matter here: the loop below skips every closed row, and
+	// when no open one is left the walk runs whether closed members were found or
+	// not (it needs the closed rows between, which orderWispParentChildren
+	// lists). Asking for closed members too only made the list as long as the
+	// root's whole history.
 	members, err := reader.List(beads.ListQuery{
-		Metadata:      map[string]string{beadmeta.RootBeadIDMetadataKey: rootID},
-		IncludeClosed: true,
-		TierMode:      beads.TierBoth,
+		Metadata: map[string]string{beadmeta.RootBeadIDMetadataKey: rootID},
+		TierMode: beads.TierBoth,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("listing wisp members of %s: %w", rootID, err)

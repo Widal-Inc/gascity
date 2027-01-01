@@ -11,6 +11,72 @@ import (
 	"github.com/gastownhall/gascity/internal/beads"
 )
 
+// The real CLI's default list excludes pinned rows, unlike its ephemeral
+// query. Exercise both adapters against the same isolated database so a
+// capability flag alone cannot hide a change in status visibility.
+func TestBdStoreUnifiedListStatusVisibilityAgainstRealBd(t *testing.T) {
+	seed, dir := newConditionalIntegrationBdStore(t)
+	realBd := newConditionalIntegrationRunner(t, dir)
+	help, err := realBd(dir, "bd", "list", "--help")
+	if err != nil {
+		t.Fatalf("bd list --help: %v\n%s", err, help)
+	}
+	if !strings.Contains(string(help), "--include-ephemeral") {
+		t.Skip("installed bd has no mixed-tier list support")
+	}
+	for _, status := range []string{"open", "pinned", "closed"} {
+		// BdStore.Create starts new work open regardless of Bead.Status.
+		// Seed raw bd statuses so this probes the installed CLI's suppression.
+		if out, err := realBd(dir, "bd", "create", "mixed-tier status "+status,
+			"--type", "task", "--status", status, "--ephemeral", "--json"); err != nil {
+			t.Fatalf("bd create %s: %v\n%s", status, err, out)
+		}
+	}
+
+	calls := 0
+	combined := beads.NewBdStore(dir, func(d, name string, args ...string) ([]byte, error) {
+		calls++
+		return realBd(d, name, args...)
+	}, beads.WithBdStoreEphemeralListProbe(func() (bool, error) { return true, nil }))
+	for _, tier := range []beads.TierMode{beads.TierBoth, beads.TierWisps} {
+		tierName := "both"
+		if tier == beads.TierWisps {
+			tierName = "wisps"
+		}
+		for _, tc := range []struct {
+			name          string
+			status        string
+			includeClosed bool
+			want          int
+		}{
+			{name: "default", want: 2},
+			{name: "all", includeClosed: true, want: 3},
+			{name: "open", status: "open", want: 1},
+			{name: "pinned", status: "pinned", want: 0}, // toBead folds pinned to open before Matches
+			{name: "closed", status: "closed", want: 1},
+		} {
+			t.Run(tierName+"/"+tc.name, func(t *testing.T) {
+				q := beads.ListQuery{Type: "task", TierMode: tier, Status: tc.status, IncludeClosed: tc.includeClosed}
+				legacyRows, err := seed.List(q)
+				if err != nil {
+					t.Fatalf("legacy List: %v", err)
+				}
+				calls = 0
+				rows, err := combined.List(q)
+				if err != nil {
+					t.Fatalf("combined List: %v", err)
+				}
+				got, want := fanoutIDs(rows), fanoutIDs(legacyRows)
+				slices.Sort(got)
+				slices.Sort(want)
+				if len(want) != tc.want || calls != 1 || !slices.Equal(got, want) {
+					t.Fatalf("combined ids = %v (%d calls), legacy = %v; want %d matching rows in one call", got, calls, want, tc.want)
+				}
+			})
+		}
+	}
+}
+
 // The wisp-leg bd query carries a value outside the bare-token set as a quoted
 // string. This runs the real bd on PATH: for a slash assignee, a slash label
 // and an assignee holding a quote and a backslash, the rows bd's raw output

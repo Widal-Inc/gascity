@@ -16,7 +16,7 @@ import (
 )
 
 // A city's nudge pollers must not outlive the city (#6857). A poller is a
-// detached `gc nudge poll` sidecar, and each observation it makes reads the
+// detached `gc nudge poll` sidecar, and its delivery observations read the
 // city bead store. With the proxied bd transport any read restarts the bd
 // proxy and its Dolt child, so a poller left running after `gc stop` brings
 // back the store the stop just retired. Two guards close that:

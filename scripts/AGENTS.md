@@ -1,5 +1,15 @@
 # scripts — change guide
 
+## Codex setup must accept the builtin arguments
+
+The Codex setup pin is tested at 0.174.0. Keep it compatible with the builtin
+profile's `--no-daemon` launch, generated resume and exec forms. Setup runs
+auth-free parser checks for all three after installation and for a binary
+already on PATH, including version overrides. Preserve the check before an
+existing-binary early return; accepting an incompatible CLI breaks every worker
+start. An incompatible install is reported with an explicit upgrade command,
+rather than silently removing the lifetime-protection flag.
+
 ## Hermetic Git test config is mirrored
 
 `Makefile`'s `TEST_ENV` and the nested `env -i` wrappers in

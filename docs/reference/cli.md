@@ -2397,7 +2397,8 @@ gc hook [agent] [flags]
 
 ## gc hook current
 
-Prints the work bead this session most recently claimed with gc hook --claim.
+Prints the work bead this session most recently claimed with gc hook --claim,
+while that bead is still the session's own.
 
 The claim protocol stamps the claimed bead id onto the calling session's own
 bead, because the environment cannot name it: $GC_BEAD_ID exists only in the
@@ -2409,9 +2410,22 @@ it is running reads the stamp back here:
 
     BEAD_ID="$&#123;GC_BEAD_ID:-$(gc hook current --id-only)&#125;"
 
+The stamp is checked against the bead it names before it is printed. Handing
+the bead on (gc bd update &lt;bead&gt; --status=open --assignee=&lt;other&gt;) does not
+clear the stamp, so a bead that is no longer the session's own is refused: one
+assigned to an identity that is none of the session's, one released to the
+queue (open, with no assignee), and one another session has claimed since. A
+closed claim is finished, not taken, and is still printed, unless another
+session claimed it before it closed. A bead handed to a name the session
+shares with other sessions (its pool's template, say) still reads as its own
+until another session claims it.
+
 The calling session is taken from $GC_SESSION_ID. Exits 1 when there is no
-session identity and when the session has claimed nothing, so a caller that
-cannot name its bead fails loudly instead of skipping its own work.
+session identity, when the session has claimed nothing, when the claimed bead
+cannot be read, when it is no longer the session's own, and when the city
+config, which names some of the session's identities, does not load and the
+bead is assigned to none of the others, so a caller that cannot name its bead
+fails loudly instead of skipping its own work or closing someone else's.
 
 ```
 gc hook current [flags]
@@ -4177,6 +4191,15 @@ Shows the HQ rig (the city itself) and all configured rigs. Each rig
 displays its bead ID prefix, recorded default branch when set, and whether
 its beads database is initialized.
 
+With --no-running the list is read from city.toml and the suspension state
+alone: no session of any rig is probed and the controller is not asked, so
+the answer takes the same short time on a busy host as on an idle one. Use it
+when only the rigs' names, paths and suspension are needed. "running" is then
+false for every rig, the HQ entry included, and summary.running is 0.
+"suspended" is then taken from the suspension state and suspended_on_start
+alone: the default list also reports a rig as suspended when every agent
+session of the rig is suspended, and --no-running does not.
+
 ```
 gc rig list [flags]
 ```
@@ -4184,6 +4207,7 @@ gc rig list [flags]
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--json` | bool |  | Output in JSON format |
+| `--no-running` | bool |  | do not probe running state: read names, paths and suspension from city.toml only ("running" is false) |
 
 ## gc rig remove
 
@@ -4479,6 +4503,14 @@ Sets GC_DRAIN_ACK metadata on the session, then pokes the controller
 socket so the reconciler stops the session immediately rather than on
 its next patrol tick. Call this after the session has finished its
 current work in response to a drain signal.
+
+The ack gives up an in-progress claim the session still holds and never
+started. That claim stays assigned to the session, marked
+gc.release_on_stop, until the orchestrator has confirmed the session's
+runtime stopped. It is released then, and gc.released_from and
+gc.released_at record the move on the bead, so no other session takes
+the work while this one still runs. A session acking itself is refused
+while it holds a claim it started.
 
 Under the v2 session reconciler the ack is first written to the session
 row, bound to its current incarnation. A session acking itself must

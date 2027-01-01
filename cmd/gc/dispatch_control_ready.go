@@ -341,12 +341,14 @@ func controlReadyLegReady(dir string, binding beads.Store) ([]beads.Bead, error)
 // other reader was an external `bd ready`, which is blind to the
 // gc.work_outcome=blocked veto.
 //
-// Every call reads afresh; nothing is reused by a later scan. The serve loop
+// Every call reads afresh; no row is kept for a later scan. The serve loop
 // re-scans only after it has written (processed a control bead) or after it has
 // waited for another writer (idle re-poll, event wake, follow sweep), so a
 // reused answer is stale on both arms: it re-offers the control bead the loop
 // just closed, and it hides the control bead a worker's close just made ready
-// (ga-vnycm2.9).
+// (ga-vnycm2.9). The one scan that does not get here is the one whose ledger
+// reports no write since a scan that found the queue empty
+// (tryControlReadyScan, dispatch_control_ready_unchanged.go).
 //
 // One Ready read per leg is the whole cost of a scan (ga-vnycm2.19): one
 // `bd ready` call on a bd leg, in-process on file, SQLite and native legs. Each
@@ -397,9 +399,21 @@ func controlReadyLegsReady(dir, cityPath string, cfg *config.City) (ready []bead
 
 // controlWorkflowInProgress reports whether any ledger the control scan for
 // dir reads holds a workflow root that is not closed. An error means unknown:
-// the caller must not treat it as "none".
+// the caller must not treat it as "none". A scope whose database gc can ask
+// over its own connection is asked there, with no process
+// (dispatch_control_inprogress.go); any other scope reads its legs.
 func controlWorkflowInProgress(dir string) (bool, error) {
 	cityPath := cityForStoreDir(dir)
+	if inProgress, answered := controlWorkflowInProgressBySQL(dir, cityPath); answered {
+		return inProgress, nil
+	}
+	return controlWorkflowInProgressInLegs(dir, cityPath)
+}
+
+// controlWorkflowInProgressInLegs is controlWorkflowInProgress read through
+// the legs' stores: on a bd leg, one `bd list` process that lists every
+// workflow root, closed ones included.
+func controlWorkflowInProgressInLegs(dir, cityPath string) (bool, error) {
 	cfg, _ := loadCityConfig(cityPath, io.Discard)
 	sources, owned, err := controlReadyLegSourcesFn(dir, cityPath, cfg)
 	if err != nil {
@@ -500,6 +514,15 @@ var controlReadyLegSourcesFn = controlReadyLegSources
 // logic (ga-ak6rt1): candidate precedence, legacy/bare route aliasing, and the
 // instantiating-metadata dedup filter are reproduced exactly by
 // evaluateControlReady.
+//
+// A scan reads the ledger's whole ready list afresh in every case but two. The
+// scope's database reports the working set under which an earlier scan found
+// this dispatcher's queue empty, and that scan is younger than
+// controlReadyUnchangedCeiling (dispatch_control_ready_unchanged.go): the queue
+// is then still empty, and the scan says so without loading the config or
+// opening a store. Or the database, asked for the open items a dispatcher could
+// own, shows none of its own and a whole read is not due
+// (dispatch_control_ready_own.go).
 func tryControlReadyScan(workQuery, dir string, env map[string]string) (queue []hookBead, handled bool, err error) {
 	parsed, ok := parseControlReadyQuery(workQuery)
 	if !ok {
@@ -510,15 +533,74 @@ func tryControlReadyScan(workQuery, dir string, env map[string]string) (queue []
 	}
 
 	cityPath := cityForStoreDir(dir)
-	cfg, _ := loadCityConfig(cityPath, io.Discard)
 	envList := mergeRuntimeEnv(os.Environ(), env)
 
+	// The ledger is asked whether it changed before it is asked what is ready,
+	// in that order: a write that lands during the read below then moves the
+	// token the next scan compares.
+	asked := time.Now()
+	key := controlReadyScanKey(dir, workQuery, envList)
+	reading, unchanged := controlReadyIdle.reading(key, dir, cityPath, controlReadyNow())
+	if unchanged {
+		workflowTracef("control-ready scan source=unchanged ready=0 queue=0 dur=%s", time.Since(asked))
+		return []hookBead{}, true, nil
+	}
+	// From here the scan reads the ledger, and how it comes out replaces what
+	// the last one left behind, on every return.
+	emptyQueue := false
+	defer func() { controlReadyIdle.settle(key, reading, emptyQueue) }()
+
+	// The small question comes before the whole list: only a scope with a
+	// token has a database this process can ask, and every other scope reads
+	// the whole list as it always did.
+	var shown map[string]struct{}
+	now := controlReadyNow()
+	if reading.token != "" && controlReadyIdle.ownQuestionWanted(key, now) {
+		items, err := controlReadyOpenItemsFn(reading.ledger)
+		controlReadyIdle.noteOwnQuestion(key, now, err != nil)
+		if err != nil {
+			// Not asked again for a minute (noteOwnQuestion), so this line
+			// comes at most once a minute per scan.
+			log.Printf("control-ready scan: the own-items question for %s failed; reading the whole ready list instead: %v", dir, err)
+			workflowTracef("control-ready scan own-items=failed dir=%s reason=%v", dir, err)
+		} else {
+			shown = controlReadyShownIDs(items, parsed, envList)
+			if len(shown) == 0 && !controlReadyIdle.fullReadDue(key, now) {
+				emptyQueue = true
+				workflowTracef("control-ready scan source=own items=%d queue=0 dur=%s", len(items), time.Since(asked))
+				return []hookBead{}, true, nil
+			}
+		}
+	}
+
+	cfg, _ := loadCityConfig(cityPath, io.Discard)
 	start := time.Now()
 	ready, err := controlReadyLegsReady(dir, cityPath, cfg)
 	if err != nil {
 		return nil, true, err
 	}
 	queue = beadsToHookBeads(evaluateControlReady(ready, parsed, envList))
-	workflowTracef("control-ready scan ready=%d queue=%d dur=%s", len(ready), len(queue), time.Since(start))
+	controlReadyIdle.noteFullRead(key, now)
+	if shown != nil {
+		missed := controlReadyMissedIDs(queue, shown)
+		if len(missed) > 0 {
+			// A step that became ready while the whole list was being read is
+			// not a gap: the question is asked again, and only what its second
+			// answer does not show either is reported.
+			missed = controlReadyStillMissed(missed, reading.ledger, parsed, envList)
+		}
+		if len(missed) > 0 {
+			// The queue is returned whole: the dispatcher works on what the
+			// question did not show too. Saying so is what keeps a gap in the
+			// question visible.
+			log.Printf("control-ready scan: the own-items question for %s did not show %d item(s) that the full ready read returned for this dispatcher (%s); they are worked on now, and the question's rules need a look", dir, len(missed), strings.Join(missed, ", "))
+			workflowTracef("control-ready scan own-items=missed dir=%s ids=%s", dir, strings.Join(missed, ","))
+		}
+	}
+	// Only an empty queue drawn from the legs' whole ready set is remembered: a
+	// leg's ready read that reached the item limit may be a truncated one, and
+	// the union is at least as long as its longest leg.
+	emptyQueue = len(queue) == 0 && len(ready) < controlReadyScanLimit
+	workflowTracef("control-ready scan source=ready ready=%d queue=%d dur=%s", len(ready), len(queue), time.Since(start))
 	return queue, true, nil
 }

@@ -322,7 +322,7 @@ func TestRelaunchCallKeepsTheRecordedPermissions(t *testing.T) {
 	if err != nil || !out.OK || out.WorkPermissions != record {
 		t.Fatalf("relaunch %+v (%v), want it landed with %s", out, err, record)
 	}
-	if calls := fake.SnapshotCalls(); calls[len(calls)-1].Config.Command != readOnlyCodex {
+	if calls := fake.SnapshotCalls(); withoutForkArgs(calls[len(calls)-1].Config.Command) != readOnlyCodex {
 		t.Errorf("relaunched %q, want %q", calls[len(calls)-1].Config.Command, readOnlyCodex)
 	}
 }
