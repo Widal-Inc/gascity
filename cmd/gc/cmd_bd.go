@@ -652,6 +652,12 @@ func doBd(args []string, stdout, stderr io.Writer) int {
 	if code, handled := maybeRouteBdByID(cityPath, rigName, bdArgs, stdout, stderr); handled {
 		return code
 	}
+	// A dependency read of a work bead, answered from the scope's own store
+	// when it opens natively, so the core pack's cascade order does not start
+	// bd for every close. See bd_dep_list_scope_store.go.
+	if code, handled := maybeServeBdDepListFromScopeStore(cityPath, cfg, target, bdArgs, stdout, stderr); handled {
+		return code
+	}
 	if id, expectedAssignee, ok, err := parseBdReleaseIfCurrentArgs(bdArgs); ok || err != nil {
 		if err != nil {
 			fmt.Fprintf(stderr, "gc bd: %v\n", err) //nolint:errcheck // best-effort stderr

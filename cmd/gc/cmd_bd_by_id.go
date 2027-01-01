@@ -601,6 +601,16 @@ func parseBdDepListArgs(args []string) (bdByIDOp, bool) {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
+		case arg == "--":
+			// The end-of-flags marker: the core pack's scripts write their bead
+			// ids after it, so a word after it is the subject, never a flag.
+			for _, operand := range args[i+1:] {
+				if op.ID != "" || operand == "" {
+					return bdByIDOp{}, false
+				}
+				op.ID = operand
+			}
+			i = len(args)
 		case arg == "--json":
 			op.JSON = true
 		case strings.HasPrefix(arg, "--direction="):
@@ -2001,10 +2011,22 @@ type bdByIDDepRow struct {
 // would be a federated cross-store dependency read, and dropping the edge would
 // misreport a declared reference as absent.
 func doBdByIDDepList(graph storebinding.GraphStore, op bdByIDOp, stdout, stderr io.Writer) int {
+	rows, err := bdByIDDepRows(graph, op)
+	if err != nil {
+		fmt.Fprintf(stderr, "gc bd dep list: %v\n", err) //nolint:errcheck // best-effort stderr
+		return 1
+	}
+	return printBdByIDDepRows(rows, op, stdout, stderr)
+}
+
+// bdByIDDepRows reads the edges of op.ID in op.Direction from the closed
+// contract, keeps those of op.DepType (every type when it is empty), and reads
+// the bead at each edge's far end. A far end the store does not hold is an
+// external row, not an error.
+func bdByIDDepRows(graph storebinding.GraphStore, op bdByIDOp) ([]bdByIDDepRow, error) {
 	deps, err := graph.DepList(op.ID, op.Direction)
 	if err != nil {
-		fmt.Fprintf(stderr, "gc bd dep list: listing %s dependencies of %s: %v\n", op.Direction, op.ID, err) //nolint:errcheck // best-effort stderr
-		return 1
+		return nil, fmt.Errorf("listing %s dependencies of %s: %w", op.Direction, op.ID, err)
 	}
 	rows := make([]bdByIDDepRow, 0, len(deps))
 	for _, dep := range deps {
@@ -2022,10 +2044,15 @@ func doBdByIDDepList(graph storebinding.GraphStore, op bdByIDOp, stdout, stderr 
 		case errors.Is(err, beads.ErrNotFound):
 			rows = append(rows, bdByIDDepRow{Bead: beads.Bead{ID: related}, DepType: dep.Type, External: true})
 		default:
-			fmt.Fprintf(stderr, "gc bd dep list: reading %s: %v\n", related, err) //nolint:errcheck // best-effort stderr
-			return 1
+			return nil, fmt.Errorf("reading %s: %w", related, err)
 		}
 	}
+	return rows, nil
+}
+
+// printBdByIDDepRows writes rows as `bd dep list` does: a JSON array under
+// --json, else one tab-separated line per row.
+func printBdByIDDepRows(rows []bdByIDDepRow, op bdByIDOp, stdout, stderr io.Writer) int {
 	if op.JSON {
 		out, err := json.MarshalIndent(rows, "", "  ")
 		if err != nil {
