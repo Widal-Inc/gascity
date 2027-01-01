@@ -42,6 +42,36 @@ func newBeadsPreflightChecker(cityPath, provider string, cfg *config.City) contr
 	}
 }
 
+// preflightCheckerForOpen picks the preflight an open runs: the full one, or
+// the one that does not start bd when skipBDContext is set.
+func preflightCheckerForOpen(cityPath, provider string, cfg *config.City, skipBDContext bool) contract.PreflightChecker {
+	if skipBDContext {
+		return newBeadsPreflightCheckerWithoutBDContext(cityPath, provider, cfg)
+	}
+	return newBeadsPreflightChecker(cityPath, provider, cfg)
+}
+
+// errPreflightBDContextNotStarted is what the bd-context reader reports when
+// the caller chose not to start bd for the probe.
+var errPreflightBDContextNotStarted = errors.New("bd context not started for this open")
+
+// newBeadsPreflightCheckerWithoutBDContext is newBeadsPreflightChecker for an
+// open whose caller reads through the store only when it opens natively and
+// otherwise leaves the work to bd. Its bd-context reader reports the probe as
+// unreachable without starting bd, which the preflight already tolerates (a
+// city root bd cannot resolve a repo for): every check that would have read
+// bd's answer warns instead of passing, and the scope stays native-eligible
+// only when gc itself verified the database's project identity over SQL,
+// which it still does. A scope that cannot prove that degrades to the bd
+// fallback, as it does today.
+func newBeadsPreflightCheckerWithoutBDContext(cityPath, provider string, cfg *config.City) contract.PreflightChecker {
+	checker := newBeadsPreflightChecker(cityPath, provider, cfg)
+	checker.BDContext = func(string) (contract.PreflightBDContext, error) {
+		return contract.PreflightBDContext{}, errPreflightBDContextNotStarted
+	}
+	return checker
+}
+
 // preflightBDContextReader parses `bd context --json` for the fields gc can
 // actually trust from it: backend, dolt_mode and bd's own semver. It
 // deliberately does NOT read the envelope's "schema_version" field into

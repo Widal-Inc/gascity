@@ -43,7 +43,9 @@ import (
 // bdDepListOpenScopeStore opens the work scope's store for the dependency
 // read. It is a variable only so tests can supply a store without a database.
 var bdDepListOpenScopeStore = func(scopeRoot, cityPath string, cfg *config.City) (beads.StoreOpenResult, error) {
-	return openStoreResultAtForCityWithConfig(scopeRoot, cityPath, cfg, gate.ModeUnset, false, false, false, nil)
+	// The dependency read falls back to bd on any open that is not native, so
+	// the preflight need not start `bd context` to cross-check the backend.
+	return openStoreResultAtForCityScopedPreflight(scopeRoot, cityPath, cfg, gate.ModeUnset, false, false, false, false, true, nil)
 }
 
 // maybeServeBdDepListFromScopeStore serves a `gc bd dep list --json <id>` of

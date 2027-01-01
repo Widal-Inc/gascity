@@ -1853,6 +1853,14 @@ func openWorkStoreResultAtForCityScoped(storePath, cityPath string, cfg *config.
 // reports that cfg is this one-shot invocation's own fresh load, which lets
 // the bd city-scope open reuse it; see openOneShotStoreAtForCityWithConfig.
 func openStoreResultAtForCityScoped(storePath, cityPath string, cfg *config.City, modeOverride gate.Mode, haveMode, authoritative, longLived, oneShotConfig bool, nativeOverride *beads.NativeTransportMode) (beads.StoreOpenResult, error) {
+	return openStoreResultAtForCityScopedPreflight(storePath, cityPath, cfg, modeOverride, haveMode, authoritative, longLived, oneShotConfig, false, nativeOverride)
+}
+
+// openStoreResultAtForCityScopedPreflight is openStoreResultAtForCityScoped
+// with the choice of whether the native-store preflight starts `bd context`.
+// skipBDContext is for a caller that only reads and will fall back to bd on
+// anything but a native open; see newBeadsPreflightCheckerWithoutBDContext.
+func openStoreResultAtForCityScopedPreflight(storePath, cityPath string, cfg *config.City, modeOverride gate.Mode, haveMode, authoritative, longLived, oneShotConfig, skipBDContext bool, nativeOverride *beads.NativeTransportMode) (beads.StoreOpenResult, error) {
 	runtimeCityPath := cityPath
 	if runtimeCityPath == "" {
 		runtimeCityPath = cityForStoreDir(storePath)
@@ -1924,7 +1932,7 @@ func openStoreResultAtForCityScoped(storePath, cityPath string, cfg *config.City
 		ScopeRoot:                  scopeRoot,
 		CityPath:                   runtimeCityPath,
 		Provider:                   provider,
-		PreflightChecker:           newBeadsPreflightChecker(runtimeCityPath, provider, cfg),
+		PreflightChecker:           preflightCheckerForOpen(runtimeCityPath, provider, cfg, skipBDContext),
 		Logger:                     slog.Default(),
 		ConditionalWrites:          mode,
 		ConditionalWritesDefaulted: conditionalWritesOpenDefaulted(cfg, mode),

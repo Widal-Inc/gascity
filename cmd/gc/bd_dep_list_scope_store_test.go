@@ -236,3 +236,18 @@ func TestParseBdDepListArgsTakesTheSubjectAfterTheEndOfFlags(t *testing.T) {
 		t.Fatalf("op=%+v ok=%v, want --json taken as the subject", op, ok)
 	}
 }
+
+// TestPreflightCheckerWithoutBDContextNeverStartsBD pins that the checker the
+// dependency read opens with reports bd context as unreachable without
+// running anything, and that the default checker still reads it.
+func TestPreflightCheckerWithoutBDContextNeverStartsBD(t *testing.T) {
+	cityPath := t.TempDir()
+	skipped := preflightCheckerForOpen(cityPath, "bd", nil, true)
+	if _, err := skipped.BDContext(cityPath); !errors.Is(err, errPreflightBDContextNotStarted) {
+		t.Fatalf("skipped checker's bd context = %v, want errPreflightBDContextNotStarted", err)
+	}
+	full := preflightCheckerForOpen(cityPath, "bd", nil, false)
+	if full.BDContext == nil {
+		t.Fatal("default checker lost its bd context reader")
+	}
+}
